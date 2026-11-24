@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.39] 2026-11-24 09:45
+
+图生图上传损坏 PNG 时返回 400（修复 00:30 的 11 笔 HTTP 500 `internal_error`）。
+
+### 背景（运营机实测）
+
+- 2026-11-24 00:30:12–00:30:13，同一客户端（172.19.0.1:45572）在 2 秒内重试 11 次 `/v1/images/edits`，全部 500 `internal_error`，耗时仅 6–20ms、`account_email` 为空
+- 容器日志定位到真实异常：`broken PNG file (bad header checksum in b'IDAT')`——Pillow 的 PNG 插件把损坏的 IDAT 块校验和报成 **`SyntaxError`**
+- `_validate_image_bytes()` 只捕获 `(UnidentifiedImageError, OSError, ValueError, TypeError)`，`SyntaxError` 漏网 → 原始异常冒泡到 handler → 500
+- 影响面：仅客户端上传损坏文件时触发；正常请求、上游长尾均无影响（当日其余 414 笔成功）
+
+### 修复
+
+- `services/protocol/openai_v1_image_edit.py`：
+  - `_validate_image_bytes()` 改为捕获 `Exception`（注释说明 Pillow 各插件会抛 `OSError`/`ValueError`/`SyntaxError`），损坏图/掩码统一转 400 `invalid_image_input`，不再切换账号、不再返回 500
+  - `_composite_mask()` 的解码/合成整段加 `try/except`：`verify()` 对部分插件只是浅校验，像素解码仍可能失败，统一转 400
+- `tests/test_image_edit_input_validation.py`：新增「IDAT CRC 损坏的 PNG」与「掩码损坏」两个用例，断言 `invalid_image_input` / 400
+
+### 验证
+
+- 全量测试：`716 passed, 1 skipped`（新增 2 用例）
+- 运营机 1.9.39 实测：损坏 PNG → 400 `invalid_image_input`（原为 500 `internal_error`）；正常图生图 → 200
+
 ## [1.9.38] 2026-11-20 02:40
 
 网关 token 批量吊销期自动绕开网关、回落到本地可刷新号池（修复 02:31–02:33 的全量 401 风暴）。

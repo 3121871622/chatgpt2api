@@ -3,7 +3,7 @@ from __future__ import annotations
 from io import BytesIO
 from typing import Any, Iterator
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image
 
 from services.image_failure import image_failure
 from services.protocol.conversation import (
@@ -34,7 +34,12 @@ def _validate_image_bytes(
         try:
             with Image.open(BytesIO(data)) as image:
                 image.verify()
-        except (UnidentifiedImageError, OSError, ValueError, TypeError) as exc:
+        except Exception as exc:
+            # Pillow raises plugin-specific types for broken payloads: OSError
+            # for truncated files, ValueError for bad modes, but a corrupt PNG
+            # chunk checksum arrives as SyntaxError("broken PNG file ...").
+            # Catching only the first group let that one escape as a 500, so
+            # keep the catch-all: every decode failure here is client input.
             raise ImageGenerationError(
                 f"{field} is not a supported image file",
                 failure=image_failure(
@@ -59,18 +64,30 @@ def _composite_mask(
     result: list[tuple[bytes, str, str]] = []
     for i, (data, filename, mime_type) in enumerate(images):
         mask_data = masks[i][0] if i < len(masks) else masks[-1][0]
-        img = Image.open(BytesIO(data)).convert("RGBA")
-        mask_img = Image.open(BytesIO(mask_data))
-        if mask_img.mode == "RGBA":
-            alpha = mask_img.split()[3]
-        elif mask_img.mode == "L":
-            alpha = mask_img
-        else:
-            alpha = mask_img.convert("L")
-        alpha = alpha.resize(img.size, Image.LANCZOS)
-        img.putalpha(alpha)
-        buf = BytesIO()
-        img.save(buf, format="PNG")
+        try:
+            img = Image.open(BytesIO(data)).convert("RGBA")
+            mask_img = Image.open(BytesIO(mask_data))
+            if mask_img.mode == "RGBA":
+                alpha = mask_img.split()[3]
+            elif mask_img.mode == "L":
+                alpha = mask_img
+            else:
+                alpha = mask_img.convert("L")
+            alpha = alpha.resize(img.size, Image.LANCZOS)
+            img.putalpha(alpha)
+            buf = BytesIO()
+            img.save(buf, format="PNG")
+        except Exception as exc:
+            # ``verify()`` is a shallow container check for several plugins, so
+            # a payload that survives validation can still explode here while
+            # the pixels are decoded.  Keep it a client error instead of a 500.
+            raise ImageGenerationError(
+                "image or mask is not a supported image file",
+                failure=image_failure(
+                    "invalid_image_input",
+                    raw_detail=f"cannot decode image/mask: {exc}",
+                ),
+            ) from exc
         result.append((buf.getvalue(), filename, "image/png"))
     return result
 
