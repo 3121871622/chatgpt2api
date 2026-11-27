@@ -332,6 +332,13 @@ class AccountService:
             "account",
             slow_seconds=1.0,
             on_slow=self._on_account_lock_slow,
+            # FIFO hand-off: token-refresh/account-check writers arrive
+            # continuously and a plain lock let them barge ahead of readers
+            # indefinitely (2026-11-28: max_wait 87s, 20k slow waits, image
+            # requests failing with 503 task_interrupted after waiting for a
+            # pool read).  Fair hand-off bounds a waiter to the holders queued
+            # ahead of it instead of starving it.
+            fair=True,
         )
         self._oauth_refresh_flights_lock = Lock()
         self._oauth_refresh_flights: dict[_CredentialGeneration, Future[str]] = {}

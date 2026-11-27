@@ -7,6 +7,27 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.40] 2026-11-28 02:40
+
+account 全局锁改为 FIFO 公平锁，修复死号批量清理期读路径被饿死导致的 503 `task_interrupted`。
+
+### 背景（运营机实测）
+
+- 11/28 00:16–02:16：account 锁 `max_wait_ms` 1,400 → 57,459 → 87,772，`slow_waits` 8 → 20,190
+- 同窗口出现 3 笔 503 `task_interrupted`（54.4s / 79.4s，`account_email` 为空、`attempt_count=0`）——死在选号阶段的锁等待上
+- `recent_slow` 里等待方全是**读路径**：`_refresh_accounts_snapshot_if_stale`、`get_account`、`resolve_access_token`；而 `max_hold_ms` 始终只有 1,564ms —— 说明不是某次长持有，而是**大量短持有把读路径饿死**（`threading.Lock` 不公平，新来的写者可以插队）
+- 触发源：01:18 前后 refresh_token 批量刷新 + 死号 401 集中的写入风暴（账户日志 3 秒内 7+ 笔刷新）
+
+### 修复
+
+- `services/lock_diagnostics.py`：`InstrumentedLock` 新增 `fair=True` 模式（FIFO 票据队列 + 元锁 + 单持有者位），保留原有计时/慢事件诊断；超时路径会把队头事件重新唤醒，避免漏唤醒；`Condition(lock)` 语义保持不变（acquire/release/_is_owned 兼容）
+- `services/account_service.py`：account 锁启用 `fair=True`
+- `tests/test_lock_diagnostics_fair.py`：新增 6 个用例（互斥计数、FIFO 顺序、超时返回 False 且不留悬挂所有权、非阻塞获取、作为 Condition 使用、诊断计数）
+
+### 验证
+
+- 全量测试：`722 passed, 1 skipped`（新增 6 用例）
+- 运营机 1.9.40 实测：`/api/system/load` 的 account_lock 带 `fifo: true`；死号清理期 `max_wait_ms` 与 `slow_waits` 不再暴涨；同期 503 `task_interrupted` 归零
 ## [1.9.39] 2026-11-24 09:45
 
 图生图上传损坏 PNG 时返回 400（修复 00:30 的 11 笔 HTTP 500 `internal_error`）。
