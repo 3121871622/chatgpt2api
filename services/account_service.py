@@ -4174,6 +4174,68 @@ class AccountService:
             "sample": sample,
         }
 
+    def auto_cleanup_strict_credentials(
+        self,
+        *,
+        min_candidates: int = 20,
+        scan_limit: int = 5000,
+    ) -> dict[str, Any]:
+        """Delete dead accounts whose access token and refresh token both failed.
+
+        The admin endpoint does the same thing behind a confirmation gate, but a
+        batch revocation wave can strand dozens of dead rows long before an
+        operator clicks it (measured 2026-11-28: 71 then 90 then 70 dead accounts
+        within hours, with the API cleanup only removing one or two per watcher
+        cycle).  Only the strict class is touched here: an account whose refresh
+        token is merely missing or unconfirmed stays for the manual review path.
+        """
+        threshold = max(1, int(min_candidates))
+        try:
+            scan = self.scan_credential_cleanup_candidates(limit=max(threshold, int(scan_limit)))
+        except Exception as exc:  # noqa: BLE001 - a scan failure must not stop the scheduler
+            return {"candidates": 0, "removed": 0, "error": str(exc)}
+        candidates = int(scan.get("strict_cleanup") or 0)
+        if candidates < threshold:
+            return {"candidates": candidates, "removed": 0, "skipped": True}
+        candidate_ids = {
+            str(item or "").strip().lower()
+            for item in (scan.get("strict_cleanup_ids") or [])
+            if str(item or "").strip()
+        }
+        tokens: list[str] = []
+        for account in self.iter_account_records():
+            account_id = str(account.get("management_id") or "").strip().lower()
+            if not account_id or account_id not in candidate_ids:
+                continue
+            # Re-verify right before deleting: a credential that recovered since
+            # the scan must survive even if the scan list is stale.
+            projection = self._credential_projection(account)
+            if projection.status != "unavailable":
+                continue
+            if projection.refresh_status != "invalid":
+                continue
+            token = str(account.get("access_token") or "").strip()
+            if token:
+                tokens.append(token)
+        tokens = list(dict.fromkeys(tokens))
+        if not tokens:
+            return {"candidates": candidates, "removed": 0, "skipped": True}
+        result = self.delete_accounts(tokens, return_items=False)
+        removed = int(result.get("removed") or 0)
+        logger.info(
+            {
+                "event": "account_strict_cleanup_done",
+                "candidates": candidates,
+                "removed": removed,
+                "missing_tokens": len(result.get("missing_tokens") or []),
+            }
+        )
+        return {
+            "candidates": candidates,
+            "removed": removed,
+            "missing_tokens": len(result.get("missing_tokens") or []),
+        }
+
     def list_limited_tokens(self) -> list[str]:
         """Limited accounts worth re-checking now.
 

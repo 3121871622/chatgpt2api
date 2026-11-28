@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.41] 2026-11-29 01:45
+
+死号自动清理定时任务 + 可编辑文件任务失败原因落日志。
+
+### 背景（运营机实测）
+
+- 11/28 一天内出现三轮 token 吊销潮，分别堆积 **71 / 90 / 70** 个 `at_invalid_rt_invalid` 死号（AT+RT 双失效）
+- 宿主自动清理节奏太慢（生命周期 watcher 每轮只确认并移除 1–2 个），可用账号从 8,599 掉到 8,436，三次都要人工调 `POST /api/accounts/credential-cleanup` 才恢复满员
+- 另有 11/24 一笔 15.4 分钟的 PPT 任务失败，`editable_file_task_service` 失败分支不写服务端日志，只留通用文案，无法定位真实原因
+
+### 修复
+
+- `services/account_cleanup_service.py`（新增）：每 10 分钟扫描一次 strict 死号（AT+RT 双确认失效），候选 ≥20 个时批量删除并记 `account_strict_cleanup_done`；启动延迟 90s，随 lifespan 启动/停止，异常不打断调度
+- `services/account_service.py`：新增 `auto_cleanup_strict_credentials(min_candidates=20)`——扫描后**逐条二次校验**再删，避免用过期的扫描结果误删已恢复的账号；只处理 strict 类，RT 缺失/未确认的仍留给人工接口
+- `services/editable_file_task_service.py`：失败分支补 `editable_file_task_failed` 日志（含 `elapsed_ms`、`exc_type`、原始 error），不再只留公开文案
+- `api/app.py`：lifespan 启动/停止该调度线程
+- `tests/test_account_auto_cleanup.py`：新增 4 个用例（低于阈值跳过、批量删除且不误删活号、异常不抛出、调度线程可启停）
+
+### 验证
+
+- 全量测试：`726 passed, 1 skipped`（新增 4 用例）
+- 运营机 1.9.41 实测：死号堆积后 10 分钟内自动清理，`unavailable` 回到 0；`account_strict_cleanup_done` 日志可见
+
 ## [1.9.40] 2026-11-28 02:40
 
 account 全局锁改为 FIFO 公平锁，修复死号批量清理期读路径被饿死导致的 503 `task_interrupted`。

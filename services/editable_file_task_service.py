@@ -21,6 +21,7 @@ from services.openai_backend_api import EDITABLE_FILE_MODEL, OpenAIBackendAPI
 from services.storage.editable_file_task_repository import EditableFileTaskRepository
 from utils.file_names import is_safe_public_filename
 from utils.helper import new_uuid
+from utils.log import logger
 from utils.timezone import beijing_from_timestamp, beijing_now_str
 
 TASK_STATUS_QUEUED = "queued"
@@ -332,6 +333,18 @@ class EditableFileTaskService:
             error = str(exc) or "editable file task failed"
             if not cleanup_succeeded:
                 error = f"{error}; generated files could not be removed"
+            # The call log only keeps the public projection ("The editable file
+            # task failed"), which made a 15-minute PPT failure impossible to
+            # diagnose from the container logs; keep the raw cause here.
+            logger.warning(
+                {
+                    "event": "editable_file_task_failed",
+                    "kind": kind,
+                    "elapsed_ms": round((time.time() - started) * 1000),
+                    "error": error,
+                    "exc_type": type(exc).__name__,
+                }
+            )
             self._update_task(key, status=TASK_STATUS_ERROR, error=error, account_email=account_email, ended_ts=time.time())
             self._log_call(identity, kind, started, request_text(prompt), status="failed", error=error, account_email=account_email)
 
