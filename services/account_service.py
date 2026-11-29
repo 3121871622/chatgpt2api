@@ -281,7 +281,13 @@ class AccountService:
     _REFRESH_PROGRESS_PRUNE_INTERVAL_SECONDS = 60
     _REFRESH_PROGRESS_EVENT_LIMIT = ACCOUNT_OPERATION_EVENT_LIMIT
     _STORAGE_MUTATION_MAX_ATTEMPTS = 4
-    _ACCOUNT_SNAPSHOT_TTL_SECONDS = 5.0
+    # Snapshot rebuild interval for external (pool-manager) writes.  Each
+    # rebuild re-applies the whole view under the account lock (~85ms for 8.3k
+    # accounts) and the read path waited behind those applies (2026-11-29:
+    # 834 waits over 1s in one hour while no single hold reached 1s).  A 15s
+    # interval cuts the apply rate threefold; revoked tokens seen a few seconds
+    # late only cost one cross-account retry, which the retry loop absorbs.
+    _ACCOUNT_SNAPSHOT_TTL_SECONDS = 15.0
     _GIT_ACCOUNT_SNAPSHOT_TTL_SECONDS = 60.0
     # Operational totals only; resettable state such as invalid_count stays LWW.
     _ADDITIVE_ACCOUNT_COUNTER_FIELDS = frozenset({"success", "fail"})
@@ -783,12 +789,15 @@ class AccountService:
     ) -> bool:
         now = time.monotonic()
         ttl = self._account_snapshot_ttl_seconds()
-        with self._lock:
-            if (
-                now - self._account_snapshot_checked_at
-                < ttl
-            ):
-                return False
+        # Fast path without the account lock.  Every selection/read calls this
+        # helper, so taking the global lock just to compare a timestamp doubled
+        # the acquire rate and put a FIFO queue behind every request (measured
+        # 2026-11-29: 834 waits over 1s while the longest single hold was 848ms,
+        # i.e. pure acquire churn rather than one long holder).  The timestamp
+        # is a float written under the lock; an unlocked read may be stale by
+        # one value, which at worst delays a refresh to the next call.
+        if now - self._account_snapshot_checked_at < ttl:
+            return False
 
         if not self._account_snapshot_refresh_lock.acquire(blocking=wait_for_refresh):
             return False
@@ -1660,6 +1669,12 @@ class AccountService:
     def resolve_access_token(self, access_token: str) -> str:
         if not access_token:
             return ""
+        # Hot path: the caller already holds a live token, so no alias walk and
+        # no account lock is needed.  The membership test is a plain dict read
+        # (atomic under the GIL); a token that was just rotated falls through to
+        # the locked resolver and gets the alias mapping.
+        if access_token in self._accounts:
+            return access_token
         with self._lock:
             return self._resolve_access_token_locked(access_token)
 

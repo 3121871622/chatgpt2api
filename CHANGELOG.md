@@ -7,6 +7,28 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.42] 2026-11-29 10:40
+
+降低 account 锁瞬间排队：快照 TTL 5s→15s、TTL 判定与 token 解析改无锁快路径。
+
+### 背景（运营机实测）
+
+- 11/29 08:16–10:16：`slow_waits` 157 → 834（每小时 +300），`max_wait` 4.8s → 6.3s，而 `max_hold` 始终只有 848ms
+- 慢等待调用方集中在 `_refresh_accounts_snapshot_if_stale`、`get_account`、`__enter__:304`（快照重建持锁）；本地基准 `_build_account_store`（8.3k 账号）仅 85ms
+- 结论：不是长持有，而是**高频短持有把读路径排队**——每次账号操作都要为「TTL 是否过期」拿一次全局锁，快照重建又在 5s 周期上反复触发
+- 诱因：生命周期 watcher 每轮批量续期 10–25 个 expiring token（每笔写库都会 bump revision，触发整视图重建）
+
+### 修复
+
+- `services/account_service.py`：
+  - `_refresh_accounts_snapshot_if_stale()` 的 TTL 快速判定改**无锁读**（浮点在 GIL 下原子；最坏情况只把刷新推迟到下一次调用），去掉每操作 1–2 次锁获取
+  - `resolve_access_token()` 增加无锁快路径：token 已在号池内直接返回，只有需要走 alias 映射时才加锁
+  - `_ACCOUNT_SNAPSHOT_TTL_SECONDS` 5.0 → 15.0：整视图重建频率降为 1/3，减少锁持有窗口（外部变更最多晚 15s 生效，被吊销 token 至多多一次跨账号重试）
+
+### 验证
+
+- 全量测试：`726 passed, 1 skipped`
+- 运营机 1.9.42 实测：`slow_waits` 增速与 `max_wait` 明显回落（对比 1.9.41 的 6.3s/834 次），零失败
 ## [1.9.41] 2026-11-29 01:45
 
 死号自动清理定时任务 + 可编辑文件任务失败原因落日志。
