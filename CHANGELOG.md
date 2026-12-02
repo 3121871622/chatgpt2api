@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.43] 2026-12-02 17:30
+
+修复文本流式缓存持锁跨 yield 导致的 `RuntimeError: cannot release un-acquired lock`。
+
+### 背景（运营机实测）
+
+- 12/02 16:57 一笔 `/v1/chat/completions`（gpt-6 流式）失败，`public_error` = `cannot release un-acquired lock`，容器日志同栈：`sse_stream_error RuntimeError: cannot release un-acquired lock`
+- 定位：`services/protocol/chat_completion_cache.py` 的 `get_or_compute_stream()` **在 `with self._lock:` 内 `yield from` 缓存结果**
+  - 该锁是 `threading.RLock`，必须由持有线程释放；SSE 生成器会被线程池任意线程恢复，`with` 退出时在别的线程 release → 报错
+  - 同时缓存命中路径把整个 yield 过程包在锁内，会阻塞其他缓存调用
+- 本地复现：线程 A 取首个 chunk、线程 B 继续消费 → 旧代码稳定抛 `RuntimeError('cannot release un-acquired lock')`
+
+### 修复
+
+- `services/protocol/chat_completion_cache.py`：`get_or_compute_stream()` 改为「锁内只做读取/复制/登记 inflight，锁外 yield」
+  - 缓存命中：锁内 `deepcopy` 出快照后退出锁，再 `yield from`
+  - inflight 跟随者：`Condition` 等待完成后取出快照、锁外 yield
+- `tests/test_chat_completion_cache_stream_locking.py`：新增 2 个用例（跨线程恢复缓存流不抛错、持锁不阻塞其他调用）
+
+### 验证
+
+- 修复前：新用例稳定复现 `RuntimeError: cannot release un-acquired lock`
+- 修复后：全量测试 `728 passed, 1 skipped`
+- 运营机 1.9.43 实测：流式文本请求正常，容器日志不再出现该 RuntimeError
 ## [1.9.42] 2026-11-29 10:40
 
 降低 account 锁瞬间排队：快照 TTL 5s→15s、TTL 判定与 token 解析改无锁快路径。

@@ -206,20 +206,33 @@ class ChatCompletionCache:
 
         now = time.time()
         max_entries = int(settings.get("max_entries") or 1)
+        cached: list[dict[str, Any]] | None = None
         with self._lock:
             self._prune_locked(now, max_entries)
             entry = self._entries.get(key)
             if entry and entry.expires_at > now:
-                yield from self._copy(entry.value)
-                return
-            inflight = self._inflight.get(key) if settings.get("dedupe_inflight") else None
-            if inflight is None:
-                inflight = InflightCall()
-                if settings.get("dedupe_inflight"):
-                    self._inflight[key] = inflight
-                owner = True
-            else:
+                # Deep-copy inside the lock but yield outside: an SSE generator
+                # is resumed by whichever threadpool thread the response loop
+                # picks, and a plain ``threading.RLock`` released from another
+                # thread raises "cannot release un-acquired lock" (measured
+                # 2026-12-02 16:57 on /v1/chat/completions).  Holding the lock
+                # across yields also stalled every other cached caller.
+                cached = self._copy(entry.value)
+                inflight = None
                 owner = False
+            else:
+                inflight = self._inflight.get(key) if settings.get("dedupe_inflight") else None
+                if inflight is None:
+                    inflight = InflightCall()
+                    if settings.get("dedupe_inflight"):
+                        self._inflight[key] = inflight
+                    owner = True
+                else:
+                    owner = False
+
+        if cached is not None:
+            yield from cached
+            return
 
         if not owner:
             with inflight.condition:
@@ -227,8 +240,9 @@ class ChatCompletionCache:
                     inflight.condition.wait()
                 if inflight.error:
                     raise inflight.error
-                yield from self._copy(inflight.value)
-                return
+                replay = self._copy(inflight.value)
+            yield from replay
+            return
 
         chunks: list[dict[str, Any]] = []
         try:
