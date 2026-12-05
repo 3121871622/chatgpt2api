@@ -15,6 +15,7 @@ from services.protocol.conversation import (
     stream_image_chunks,
     stream_image_outputs_with_pool,
 )
+from utils.image_payload_policy import compress_edit_inputs, resolve_output_defaults
 from utils.image_tokens import count_image_inputs_tokens, count_image_output_items_tokens, image_usage
 
 
@@ -105,13 +106,18 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     if masks:
         _validate_image_bytes(masks, field="mask")
     images = _composite_mask(images, masks)
+    # Oversized inputs are downscaled/re-encoded before the upstream upload:
+    # the production host's egress to the US proxies runs at ~1.4 Mbps, so a
+    # multi-MB edit body stalled until the 120 s upstream stream timeout.
+    images = compress_edit_inputs(images)
     model = str(body.get("model") or "gpt-image-2")
     n = int(body.get("n") or 1)
     size = body.get("size")
     quality = str(body.get("quality") or "auto")
     response_format = str(body.get("response_format") or "b64_json")
-    output_format = str(body.get("output_format") or "")
-    output_compression = body.get("output_compression")
+    # Same compressed-raster default as /v1/images/generations; an explicit
+    # caller format/quality always wins.
+    output_format, output_compression = resolve_output_defaults(body)
     base_url = str(body.get("base_url") or "") or None
     progress_callback = body.get("progress_callback")
     encoded_images = encode_images(images)

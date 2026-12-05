@@ -9,6 +9,7 @@ from services.protocol.conversation import (
     stream_image_chunks,
     stream_image_outputs_with_pool,
 )
+from utils.image_payload_policy import resolve_output_defaults
 from utils.image_tokens import count_image_output_items_tokens, image_usage
 
 
@@ -19,8 +20,10 @@ def handle(body: dict[str, Any]) -> dict[str, Any] | Iterator[dict[str, Any]]:
     size = body.get("size")
     quality = str(body.get("quality") or "auto")
     response_format = str(body.get("response_format") or "b64_json")
-    output_format = str(body.get("output_format") or "")
-    output_compression = body.get("output_compression")
+    # Default to a compressed raster when the caller does not pick a format:
+    # the production uplink to overseas callers is narrow enough that a 2.3 MB
+    # PNG response dominates end-to-end latency (see utils/image_payload_policy).
+    output_format, output_compression = resolve_output_defaults(body)
     base_url = str(body.get("base_url") or "") or None
     progress_callback = body.get("progress_callback")
     outputs = stream_image_outputs_with_pool(ConversationRequest(

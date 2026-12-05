@@ -7,6 +7,36 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.44] 2026-12-05 16:30
+
+降低图片响应体积与编辑上传体积（默认输出 JPEG、编辑输入图自动压缩），解决迁移法兰克福后「出图慢 / 图生图 120s 流超时」。
+
+### 背景（迁移后实测）
+
+- 12/04 机房从美西迁到法兰克福，出口代理节点仍全在美国（LA/Houston），国际上行严重不足：新机 `iperf3` 到美西仅 **1.14–1.57 Mbps**，而本机 Ookla 上行 34–45 Mbps、下行 900+ Mbps
+- 同一出口节点上传 5MB：旧机 **0.64s**（8.15 MB/s），新机 **>180s**（13 KB/s，超时）
+- 后果 1：`/v1/images/edits` 上传多 MB 图片超时，12/05 14:36–15:20 集中出现 `image_stream_timeout` 502（单笔 246s）
+- 后果 2：1024×1024 默认 PNG 响应约 **2.3 MB**，国际链路慢时客户端下载即「出图时间」大幅拉长
+- 同 prompt 实测输出：PNG 2.29MB / JPEG q85 175KB / JPEG q92 293KB / WebP q85 81KB
+
+### 优化
+
+- `utils/image_payload_policy.py`（新增）
+  - `resolve_output_defaults()`：请求未指定 `output_format` 时默认 `jpeg`，未指定 `output_compression` 时默认 88；显式传参（含 `output_format="png"`）行为完全不变
+  - `compress_edit_inputs()`：编辑输入图 >900KB 时等比缩到长边 ≤2048 并重编码 JPEG(q90)；解码失败或无收益时保留原图，绝不因优化导致请求失败
+- `services/protocol/openai_v1_image_generations.py` / `openai_v1_image_edit.py`：接入默认值（生成与编辑同策略）
+- 可选环境变量：`IMAGE_DEFAULT_OUTPUT_FORMAT`（jpeg/webp/png/空=关闭）、`IMAGE_DEFAULT_OUTPUT_COMPRESSION`、`IMAGE_EDIT_INPUT_MAX_BYTES`、`IMAGE_EDIT_INPUT_MAX_EDGE`、`IMAGE_EDIT_INPUT_QUALITY`
+
+### 预期效果
+
+- 图片响应体积 2.29MB → 约 0.17–0.3MB（8–13x），客户端下载时间同比缩短
+- 编辑上传体积下降，降低 120s 流超时失败率
+
+### 验证
+
+- 新增 `tests/test_image_payload_policy.py` 8 个用例；全量测试 `736 passed, 1 skipped`
+- 部署后实测：`/v1/images/generations` 响应体积 ~175KB（jpeg q88），图生图成功率恢复、单笔耗时下降
+
 ## [1.9.43] 2026-12-02 17:30
 
 修复文本流式缓存持锁跨 yield 导致的 `RuntimeError: cannot release un-acquired lock`。
