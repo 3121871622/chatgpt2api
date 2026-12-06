@@ -57,6 +57,7 @@ from utils.image_tokens import (
     image_mime_type,
     image_output_metadata,
     image_size_from_bytes,
+    is_animated_image,
 )
 from utils.log import logger
 from utils.diagnostics import diagnostic_excerpt
@@ -623,7 +624,10 @@ def format_image_result(
         stage_started = time.perf_counter()
         image_bytes = upscale_image_if_needed(image_bytes, requested_size)
         upscale_ms += _elapsed_ms(stage_started)
-        if output_format:
+        # Animated payloads (GIF / animated WebP / APNG) stay animated: the
+        # still-raster default added in 1.9.44 must not flatten Images 2.6
+        # 动图 responses into their first frame.
+        if output_format and not is_animated_image(image_bytes):
             stage_started = time.perf_counter()
             image_bytes = convert_image_output(
                 image_bytes,

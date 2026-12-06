@@ -74,6 +74,28 @@ def image_mime_type(data: bytes) -> str:
     return "image/png"
 
 
+def is_animated_image(data: bytes) -> bool:
+    """Detect GIF / animated WebP / APNG payloads from their headers.
+
+    Animated payloads must never be re-encoded into a still raster: converting
+    a GIF to JPEG keeps only the first frame.  The 1.9.44 JPEG output default
+    flattened Images 2.6 动图 responses into a static JPEG, so this guard keeps
+    animation intact even when a format default (or an explicit still format)
+    asks for a conversion.
+    """
+    if not data:
+        return False
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return True
+    if len(data) >= 21 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        # Animated WebP carries an ANIM chunk; VP8X flags bit 1 marks animation.
+        return b"ANIM" in data[:64] or bool(data[20] & 0x02)
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        # APNG declares an acTL chunk before the first IDAT.
+        return b"acTL" in data[:4096]
+    return False
+
+
 def image_extension_for_mime(mime_type: str) -> str:
     normalized = str(mime_type or "").strip().lower()
     if normalized == "image/gif":

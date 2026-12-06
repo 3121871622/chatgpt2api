@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.45] 2026-12-06 20:20
+
+修复 1.9.44 默认 JPEG 输出把 Images 2.6 「动图 / GIF」响应压成单帧静态 JPEG 的问题。
+
+### 背景（运营机实测）
+
+- 12/06 20:05 用户反馈「无法绘画 GIF 动态图片」；同 prompt 对照：
+  - 旧机 1.9.43：返回 `image/gif`（101KB，动图正常）
+  - 新机 1.9.44：返回 `image/jpeg`（7KB，只剩首帧，动图丢失）
+- 根因：1.9.44 引入 `output_format` 默认 `jpeg`，`format_image_result()` 对 GIF 也执行 `convert_image_output()`，Pillow 转 JPEG 时只保留第一帧
+
+### 修复
+
+- `utils/image_tokens.py`：新增 `is_animated_image()`（GIF / 动画 WebP(ANIM/VP8X) / APNG(acTL) 头部识别）
+- `services/protocol/conversation.py`：输出转换增加动画保护——`is_animated_image()` 为真时跳过 `convert_image_output()`，动画资源原样返回（含显式要求 jpeg 的情况；静态图仍按默认 JPEG 压缩）
+- `utils/image_payload_policy.py`：`compress_edit_inputs()` 对动画 GIF 输入跳过压缩，避免编辑上传时把动图压成静态 JPEG
+- 测试：`tests/test_image_26_gif.py` 新增「显式 jpeg 仍保留 GIF」回归用例；`tests/test_image_payload_policy.py` 新增动画识别与输入保护用例
+
+### 验证
+
+- 新增 3 个用例；全量测试 `739 passed, 1 skipped`
+- 部署后复测：GIF 动图请求返回 `image/gif`（动画），静态图默认仍为 JPEG（~185KB）
+
 ## [1.9.44] 2026-12-05 16:30
 
 降低图片响应体积与编辑上传体积（默认输出 JPEG、编辑输入图自动压缩），解决迁移法兰克福后「出图慢 / 图生图 120s 流超时」。

@@ -33,6 +33,8 @@ from typing import Any
 
 from PIL import Image
 
+from utils.image_tokens import is_animated_image
+
 _OUTPUT_FORMATS = {"png", "jpeg", "webp"}
 _DISABLED_VALUES = {"", "0", "off", "none", "false", "disabled"}
 
@@ -129,7 +131,9 @@ def compress_edit_inputs(
 
     result: list[tuple[bytes, str, str]] = []
     for data, filename, mime_type in images:
-        if len(data) <= limit:
+        # Animated inputs are left untouched: flattening a GIF to JPEG would
+        # destroy the frames the caller asked the model to animate.
+        if len(data) <= limit or is_animated_image(data):
             result.append((data, filename, mime_type))
             continue
         try:
