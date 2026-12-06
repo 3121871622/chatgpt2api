@@ -289,6 +289,12 @@ class AccountService:
     # late only cost one cross-account retry, which the retry loop absorbs.
     _ACCOUNT_SNAPSHOT_TTL_SECONDS = 15.0
     _GIT_ACCOUNT_SNAPSHOT_TTL_SECONDS = 60.0
+    # Guardrail for pasted credentials.  The SQL store now keeps access_token as
+    # TEXT, but a token far beyond any real OAuth length means the operator
+    # pasted a whole JSON/lines block: reject it before the account lock instead
+    # of failing inside the storage write (2026-12-07: 4 such retries held the
+    # lock ~5s each, produced 500s and ~10k slow waits).
+    _MAX_ACCESS_TOKEN_CHARS = 8192
     # Operational totals only; resettable state such as invalid_count stays LWW.
     _ADDITIVE_ACCOUNT_COUNTER_FIELDS = frozenset({"success", "fail"})
     _OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
@@ -4947,6 +4953,23 @@ class AccountService:
             if return_item_results:
                 result["item_results"] = []
             return result
+
+        # Reject absurd pasted credentials before taking the account lock.  The
+        # add path writes under that global lock, so a token the storage layer
+        # refuses used to hold every selection/read for seconds and surface as a
+        # bare 500 (see the StringDataRightTruncation incident on 2026-12-07).
+        oversized = [
+            token
+            for token in deduped
+            if len(token) > self._MAX_ACCESS_TOKEN_CHARS
+        ]
+        if oversized:
+            longest = max(len(token) for token in oversized)
+            raise ValueError(
+                f"access_token 共 {len(oversized)} 条超过 "
+                f"{self._MAX_ACCESS_TOKEN_CHARS} 个字符（最长 {longest}），"
+                "可能粘贴了多余内容，请检查后重试"
+            )
 
         with self._lock:
             added = 0

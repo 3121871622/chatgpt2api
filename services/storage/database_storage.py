@@ -28,7 +28,10 @@ class AccountModel(DatabaseBase):
     __tablename__ = "accounts"
 
     id = Column(Integer, primary_key=True, autoincrement=True)
-    access_token = Column(String(2048), unique=True, nullable=False, index=True)
+    # OAuth access tokens grew to ~2k chars and occasionally exceed the old
+    # varchar(2048): a single longer token made the whole add fail with
+    # psycopg2 StringDataRightTruncation while the batch held the account lock.
+    access_token = Column(Text, unique=True, nullable=False, index=True)
     data = Column(Text, nullable=False)
 
 

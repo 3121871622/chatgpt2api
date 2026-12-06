@@ -7,6 +7,33 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.46] 2026-12-07 01:45
+
+修复「添加账号」时访问令牌超长导致 500、并持全局账号锁约 5 秒阻塞全池的问题。
+
+### 背景（运营机实测）
+
+- 12/07 00:03–00:57 用户在 Web 后台添加账号 4 次失败：`POST /api/accounts` 返回 500，
+  容器日志为 `psycopg2.errors.StringDataRightTruncation: value too long for type character varying(2048)`
+- 加号路径在持有全局 account 锁时执行全池去重索引 + `_save_accounts()` 落库：
+  每次失败的尝试持锁 4.9–5.3 秒，期间所有图片请求的账号查询排队
+  （slow_waits 由 1,704 涨到 8,883，慢等峰值 740 次/分钟），仅因发生在凌晨低峰才没有产生 503
+- 物理根因：`accounts.access_token` 为 `varchar(2048)`，真实 OAuth 令牌已达 ~1.99k 且偶尔超限
+
+### 修复
+
+- `services/storage/database_storage.py`：`AccountModel.access_token` 由 `String(2048)` 改为 `Text`
+- `services/account_service.py`：新增 `_MAX_ACCESS_TOKEN_CHARS = 8192` 守卫，
+  在获取账号锁**之前**校验 token 长度；超长直接抛 `ValueError`，
+  API 层将其映射为 400 并返回可读中文提示，不再进入落库、不再长时间持锁
+- 生产库同步执行 `ALTER TABLE accounts ALTER COLUMN access_token TYPE text`（唯一索引保留）
+
+### 验证
+
+- 新增 `tests/test_bulk_import.py::test_oversized_access_token_is_rejected_before_storage`
+  （超长拒绝 + 拒绝后正常加号仍可用）；全量测试 `741 passed, 1 skipped`
+- 部署后验证：超长 token 提交返回 400 可读错误；正常加号 200；account 锁 slow_waits 停止增长
+
 ## [1.9.45] 2026-12-06 20:20
 
 修复 1.9.44 默认 JPEG 输出把 Images 2.6 「动图 / GIF」响应压成单帧静态 JPEG 的问题。
