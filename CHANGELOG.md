@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.47] 2026-12-07 02:50
+
+限制账号后台维护（token 续期 / 额度同步）的并发池，消除其占满全局账号锁导致的查询排队。
+
+### 背景（运营机实测）
+
+- 12/07 01:39–02:26（1.9.46 刚上线、期间无加号操作）account 锁 `slow_waits` 从 0 涨到 3,479，`max_wait` 9.0s，但 `slow_holds=0`（没有任何单次长持锁）
+- 日志显示 account-watcher 每轮 `renewing 92–268 expiring access tokens`，续期线程池按全局 512 槽位开满，
+  数百线程同时刷新令牌并回写账号，全部争抢同一把账号锁；该时段只有 42 笔图片请求，慢等全部来自维护任务
+- 这种排队会和白天高峰流量叠加，抬高选号等待
+
+### 优化
+
+- `services/account_processing.py`：新增 `MAINTENANCE_WORKER_CAP = 16` 与 `maintenance_worker_count()`，
+  后台维护池上限 16，前台批量仍使用全局上限
+- `services/account_service.py`：`_exchange_access_tokens()`（令牌续期）与 `sync_accounts_and_quota()`（额度同步）
+  改用有界并发
+- `tests/test_maintenance_worker_count.py`：2 个用例（维护池上限、前台池不受影响）
+
+### 验证
+
+- 全量测试 `743 passed, 1 skipped`
+- 部署后观察下一轮 watcher 续期：slow_waits 增量应大幅下降、max_wait 回落
+
 ## [1.9.46] 2026-12-07 01:45
 
 修复「添加账号」时访问令牌超长导致 500、并持全局账号锁约 5 秒阻塞全池的问题。

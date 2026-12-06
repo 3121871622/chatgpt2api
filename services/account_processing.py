@@ -49,6 +49,27 @@ def account_processing_worker_count(item_count: int) -> int:
     return min(count, account_processing_concurrency())
 
 
+# Background maintenance (token renewal / quota sync) also goes through the
+# single global account lock.  Sizing those pools by the full 512-slot limit
+# made a 200-token renewal wave queue every foreground selection: on
+# 2026-12-07 02:00 the watcher renewed 92-268 tokens per wave and produced
+# 3,479 waits >1s (max_wait 9s) while no single holder reached 1s.  Bounding
+# the pool keeps the lock queue short; renewal waves stay well under a minute.
+MAINTENANCE_WORKER_CAP = 16
+
+
+def maintenance_worker_count(item_count: int) -> int:
+    """Size a background maintenance pool (renewal / quota sync).
+
+    Foreground work keeps the global limit; maintenance is capped so its lock
+    traffic cannot starve image/text account selection.
+    """
+    count = max(0, int(item_count or 0))
+    if count == 0:
+        return 0
+    return max(1, min(count, MAINTENANCE_WORKER_CAP))
+
+
 def foreground_reserve(limit: int) -> int:
     """Slots kept free for foreground image/text work.
 

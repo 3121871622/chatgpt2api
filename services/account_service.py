@@ -37,6 +37,7 @@ from services.account_processing import (
     account_processing_priority_slot,
     account_processing_slot,
     account_processing_worker_count,
+    maintenance_worker_count,
 )
 from services.account_operation_events import (
     ACCOUNT_OPERATION_EVENT_LIMIT,
@@ -6971,7 +6972,10 @@ class AccountService:
             )
             return refreshed_token, result_account, exchanged, None
 
-        max_workers = account_processing_worker_count(len(targets))
+        # Token exchange is a background maintenance job: every exchange touches
+        # the global account lock, so keep this pool small (see
+        # maintenance_worker_count for the 2026-12-07 queueing incident).
+        max_workers = maintenance_worker_count(len(targets))
         executor = ThreadPoolExecutor(max_workers=max_workers) if max_workers else None
         try:
             futures = {
@@ -7079,7 +7083,9 @@ class AccountService:
 
         synced = 0
         errors = []
-        max_workers = account_processing_worker_count(len(access_tokens))
+        # Background quota sync shares the global account lock with foreground
+        # selection; keep its worker pool bounded (maintenance_worker_count).
+        max_workers = maintenance_worker_count(len(access_tokens))
 
         if progress_id and self.get_refresh_progress(progress_id) is None:
             self.init_refresh_progress(progress_id, len(access_tokens))
