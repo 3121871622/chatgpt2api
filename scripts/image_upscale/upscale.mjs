@@ -2,6 +2,10 @@ import sharp from 'sharp'
 
 const width = Number.parseInt(process.argv[2] || '', 10)
 const height = Number.parseInt(process.argv[3] || '', 10)
+// "fill" is the plain resize (same source/target aspect); "cover" scales so
+// both axes cover the target and centre-crops, which keeps circles round when
+// the requested size and the upstream output disagree on aspect ratio.
+const fit = process.argv[4] === 'cover' ? 'cover' : 'fill'
 
 if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
   process.stderr.write('Invalid target size')
@@ -18,7 +22,8 @@ try {
   const output = await sharp(input)
     .rotate()
     .resize(width, height, {
-      fit: 'fill',
+      fit,
+      position: 'centre',
       kernel: sharp.kernel.lanczos3,
       withoutEnlargement: false,
     })

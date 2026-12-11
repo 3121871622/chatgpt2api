@@ -82,11 +82,46 @@ def _target_size(value: object) -> tuple[int, int] | None:
     return width, height
 
 
-def _pillow_lanczos(image_data: bytes, target: tuple[int, int]) -> bytes:
+def _aspect_fit(source: tuple[int, int], target: tuple[int, int]) -> str:
+    """Pick how to reach ``target`` without distorting the picture.
+
+    A square 1024x1024 request that upstream fills with a 1536x1024 landscape
+    (or the reverse) used to be resized with ``fit: fill`` / ``resize()``:
+    both axes are forced independently, so the content was visibly squashed.
+    Matching aspect ratios keep the plain resize; mismatched ones switch to a
+    cover-then-centre-crop so the pixel aspect stays 1:1 (at most a few percent
+    of the edges are cropped, nothing is stretched).
+    """
+
+    if source[0] <= 0 or source[1] <= 0:
+        return "fill"
+    source_ratio = source[0] / source[1]
+    target_ratio = target[0] / target[1]
+    if abs(source_ratio - target_ratio) / target_ratio <= 0.01:
+        return "fill"
+    return "cover"
+
+
+def _pillow_lanczos(
+    image_data: bytes, target: tuple[int, int], fit: str = "fill"
+) -> bytes:
     with Image.open(io.BytesIO(image_data)) as source:
         image_format = str(source.format or "PNG").upper()
         image = ImageOps.exif_transpose(source)
-        resized = image.resize(target, Image.Resampling.LANCZOS, reducing_gap=3.0)
+        if fit == "cover":
+            # Scale so both axes cover the target, then crop the centre: the
+            # result has the requested dimensions with the original aspect.
+            scale = max(target[0] / image.width, target[1] / image.height)
+            scaled = (
+                max(target[0], round(image.width * scale)),
+                max(target[1], round(image.height * scale)),
+            )
+            image = image.resize(scaled, Image.Resampling.LANCZOS, reducing_gap=3.0)
+            left = max(0, (image.width - target[0]) // 2)
+            top = max(0, (image.height - target[1]) // 2)
+            resized = image.crop((left, top, left + target[0], top + target[1]))
+        else:
+            resized = image.resize(target, Image.Resampling.LANCZOS, reducing_gap=3.0)
         output = io.BytesIO()
         save_options: dict[str, object] = {}
         if image_format in {"JPG", "JPEG"}:
@@ -113,12 +148,14 @@ def _pillow_lanczos(image_data: bytes, target: tuple[int, int]) -> bytes:
         return output.getvalue()
 
 
-def _sharp_lanczos3(image_data: bytes, target: tuple[int, int]) -> bytes:
+def _sharp_lanczos3(
+    image_data: bytes, target: tuple[int, int], fit: str = "fill"
+) -> bytes:
     node = shutil.which("node")
     if not node or not _SHARP_SCRIPT.is_file():
         raise RuntimeError("Sharp runtime is unavailable")
     completed = subprocess.run(
-        [node, str(_SHARP_SCRIPT), str(target[0]), str(target[1])],
+        [node, str(_SHARP_SCRIPT), str(target[0]), str(target[1]), fit],
         input=image_data,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -191,27 +228,30 @@ def upscale_image_if_needed(image_data: bytes, requested_size: object) -> bytes:
         return image_data
 
     engine = config.image_upscale_engine
+    fit = _aspect_fit(source, target)
     with _UPSCALE_SLOTS:
         try:
             if engine == "sharp_lanczos3":
                 try:
-                    result = _sharp_lanczos3(image_data, target)
+                    result = _sharp_lanczos3(image_data, target, fit)
                 except Exception as exc:
                     logger.warning({
                         "event": "image_upscale_sharp_fallback",
                         "source_size": list(source),
                         "target_size": list(target),
+                        "fit": fit,
                         "error": diagnostic_excerpt(exc, 500),
                     })
-                    result = _pillow_lanczos(image_data, target)
+                    result = _pillow_lanczos(image_data, target, fit)
                     engine = "pillow_lanczos"
             else:
-                result = _pillow_lanczos(image_data, target)
+                result = _pillow_lanczos(image_data, target, fit)
             logger.info({
                 "event": "image_upscale_done",
                 "engine": engine,
                 "source_size": list(source),
                 "target_size": list(target),
+                "fit": fit,
                 "source_bytes": len(image_data),
                 "result_bytes": len(result),
             })

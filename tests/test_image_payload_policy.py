@@ -31,18 +31,28 @@ def _small_png(size: int = 8) -> bytes:
     return buffer.getvalue()
 
 
-def test_resolve_defaults_fills_jpeg(monkeypatch) -> None:
+def test_resolve_defaults_are_off_by_default(monkeypatch) -> None:
+    """1.9.48: no output conversion unless the operator opts in."""
+
+    for name in (
+        "IMAGE_DEFAULT_OUTPUT_FORMAT",
+        "IMAGE_DEFAULT_OUTPUT_COMPRESSION",
+        "IMAGE_EDIT_INPUT_MAX_BYTES",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    assert default_output_format() == ""
+    assert resolve_output_defaults({"prompt": "x"}) == ("", None)
+    # Edit inputs are uploaded untouched by default (8K renders keep quality).
+    source = _noise_png(512)
+    assert compress_edit_inputs([(source, "shot.png", "image/png")]) == [
+        (source, "shot.png", "image/png")
+    ]
+
+
+def test_resolve_defaults_can_be_enabled(monkeypatch) -> None:
     monkeypatch.setenv("IMAGE_DEFAULT_OUTPUT_FORMAT", "jpeg")
     monkeypatch.setenv("IMAGE_DEFAULT_OUTPUT_COMPRESSION", "88")
     assert resolve_output_defaults({}) == ("jpeg", 88)
-
-
-def test_resolve_defaults_defaults_to_jpeg_without_env(monkeypatch) -> None:
-    monkeypatch.delenv("IMAGE_DEFAULT_OUTPUT_FORMAT", raising=False)
-    monkeypatch.delenv("IMAGE_DEFAULT_OUTPUT_COMPRESSION", raising=False)
-    assert default_output_format() == "jpeg"
-    assert default_output_compression() == 88
-    assert resolve_output_defaults({"prompt": "x"}) == ("jpeg", 88)
 
 
 def test_explicit_call_values_win(monkeypatch) -> None:
@@ -51,19 +61,13 @@ def test_explicit_call_values_win(monkeypatch) -> None:
     assert resolve_output_defaults(
         {"output_format": "webp", "output_compression": 70}
     ) == ("webp", 70)
-    # An empty explicit format is treated as "not chosen", same as the
-    # pre-1.9.44 handlers did.
+    # An empty explicit format is treated as "not chosen".
     assert resolve_output_defaults({"output_format": ""})[0] == "jpeg"
 
 
-def test_defaults_can_be_disabled(monkeypatch) -> None:
-    monkeypatch.setenv("IMAGE_DEFAULT_OUTPUT_FORMAT", "")
-    assert resolve_output_defaults({"prompt": "x"}) == ("", None)
-
-
-def test_invalid_default_format_falls_back_to_jpeg(monkeypatch) -> None:
+def test_invalid_default_format_falls_back_to_no_conversion(monkeypatch) -> None:
     monkeypatch.setenv("IMAGE_DEFAULT_OUTPUT_FORMAT", "avif")
-    assert resolve_output_defaults({})[0] == "jpeg"
+    assert resolve_output_defaults({})[0] == ""
 
 
 def test_compress_edit_inputs_shrinks_oversized_png(monkeypatch) -> None:

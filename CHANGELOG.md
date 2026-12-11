@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.48] 2026-12-11 22:40
+
+默认关闭 1.9.44 引入的响应压缩，并修复升采样把图片内容“压扁”（宽高比失真）的问题。
+
+### 背景
+
+- 用户反馈：8K 图片返回只有几百 KB，压缩过狠；同时部分图片明明请求正方形，内容却被压扁。
+- 生产日志统计（近 72h，2,410 次 `image_upscale_done`）：69 次的 source 与 target 宽高比不一致（如 source 1254×1254 → target 1456×1248，source 1536×1024 → target 2048×2048）。
+- 原因：`_pillow_lanczos` 用 `resize(target)`、`upscale.mjs` 用 `fit: 'fill'`，两个轴独立缩放，宽高比不同时内容被拉伸；1.9.44 的默认 JPEG q88 又让大图体积骤降。
+
+### 修复
+
+- `utils/image_payload_policy.py`：`IMAGE_DEFAULT_OUTPUT_FORMAT` 默认改为空（不做格式转换，返回上游原始 PNG/WebP）；`IMAGE_EDIT_INPUT_MAX_BYTES` 默认改为 0（编辑输入不压缩）。需要省流量时可显式开启，旋钮保留。
+- `services/image_upscale_service.py`：新增 `_aspect_fit()`；宽高比不一致（>1%）时改为 cover + 居中裁剪（等比缩放后裁边），一致时仍等比直缩；`sharp`/`pillow` 两条路径都生效，日志新增 `fit` 字段（fill/cover）。
+- `scripts/image_upscale/upscale.mjs`：接受第 4 个参数 `cover`，用 `sharp.resize({fit:'cover', position:'centre'})`。
+- `tests/test_account_scoring.py`：`restore_at` 改为相对当前时间，避免硬编码日期过期后用例恒失败（非产品缺陷）。
+
+### 验证
+
+- `IMAGE_DEFAULT_OUTPUT_FORMAT`/`IMAGE_EDIT_INPUT_MAX_BYTES` 缺省时 `resolve_output_defaults` 返回 `("", None)`、`compress_edit_inputs` 原样返回（测试覆盖）。
+- 宽高比不一致用例：100×50 圆点图升采样到 200×200，圆点 bbox 宽高差 ≤4px（旧实现约 100×200 椭圆）；宽高比一致时仍精确缩放。
+- 全量测试 745 passed, 1 skipped。
+
 ## [1.9.47] 2026-12-07 02:50
 
 限制账号后台维护（token 续期 / 额度同步）的并发池，消除其占满全局账号锁导致的查询排队。

@@ -124,3 +124,60 @@ def test_upscale_slots_allow_concurrency() -> None:
 
     assert isinstance(svc._UPSCALE_SLOTS, threading.BoundedSemaphore)
     assert svc._UPSCALE_CONCURRENCY >= 1
+
+
+def _circle_png(width: int, height: int) -> bytes:
+    """White canvas with a centred black circle (a stretched circle is visible)."""
+
+    buffer = io.BytesIO()
+    image = Image.new("RGB", (width, height), (255, 255, 255))
+    diameter = min(width, height) // 2
+    left = (width - diameter) // 2
+    top = (height - diameter) // 2
+    from PIL import ImageDraw
+
+    ImageDraw.Draw(image).ellipse(
+        (left, top, left + diameter, top + diameter), fill=(0, 0, 0)
+    )
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _content_bbox(data: bytes) -> tuple[int, int]:
+    """Width/height of the non-white area, i.e. the rendered circle."""
+
+    with Image.open(io.BytesIO(data)) as image:
+        gray = image.convert("L")
+        mask = gray.point(lambda value: 255 if value < 128 else 0)
+        bbox = mask.getbbox()
+    if bbox is None:
+        return (0, 0)
+    return (bbox[2] - bbox[0], bbox[3] - bbox[1])
+
+
+def test_aspect_mismatch_cover_crops_instead_of_squashing(upscale_config) -> None:
+    """A square 200x200 request must not flatten a 2:1 source into an ellipse."""
+
+    upscale_config(enabled=True, engine="pillow_lanczos")
+    source = _circle_png(100, 50)
+    result = svc.upscale_image_if_needed(source, "200x200")
+    assert _size(result) == (200, 200)
+    width, height = _content_bbox(result)
+    # Cover-crop scales uniformly, so the circle stays a circle. The old
+    # fill/stretch path produced ~100x200 here.
+    assert abs(width - height) <= 4, (width, height)
+
+
+def test_matching_aspect_still_uses_plain_resize(upscale_config) -> None:
+    upscale_config(enabled=True, engine="pillow_lanczos")
+    result = svc.upscale_image_if_needed(_circle_png(100, 50), "400x200")
+    assert _size(result) == (400, 200)
+    width, height = _content_bbox(result)
+    assert abs(width - height) <= 4, (width, height)
+
+
+def test_aspect_fit_tolerance() -> None:
+    assert svc._aspect_fit((1024, 1024), (2048, 2048)) == "fill"
+    assert svc._aspect_fit((1672, 941), (2048, 1152)) == "fill"
+    assert svc._aspect_fit((1024, 1024), (2048, 1152)) == "cover"
+    assert svc._aspect_fit((1536, 1024), (2048, 2048)) == "cover"
