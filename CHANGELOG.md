@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.49] 2026-12-12 00:10
+
+新增“自建 PHP 图床”图片存储模式：出图自动上传到国内自建图床并返回图床 URL，解决运营机（法兰克福）上行窄导致用户下载图片慢的问题。设置、用量、清理全部收敛到号池后台，图床 PHP 端只提供 API。
+
+### 背景
+
+- 运营机国际出口上行仅 ~1.4Mbps，用户下载 1.8MB 的 PNG 要十几秒到几分钟；8K 更大。
+- 方案：图片生成后上传到国内服务器（43.139.53.57）的 PHP 图床，用户从国内线路下载；图床可随时更换域名/接口路径，无需改代码。
+
+### 新增
+
+- 图床 PHP API（独立目录 `imagebed/`，部署在 `/www/wwwroot/image.317ak.com/GPT`）：`api.php` 提供 health / upload / delete / stats / cleanup；图片按 `/i/年/月/日/文件名.扩展名` 存储，Nginx 静态直出；支持 png/jpg/gif（含动图）/webp（含动图）/bmp/avif，原图字节原样保存；cleanup 由号池下发 `max_mb` / `retention_hours` 执行容量与时长清理。
+- 号池后端（`services/imagebed_client.py` 等）：新增图片存储模式 `imagebed`，可配置图床域名 `imagebed_base_url`、接口路径 `imagebed_api_path`（默认 `/GPT/api.php`）、令牌 `imagebed_token`、公开访问域名 `imagebed_public_base`、容量上限 `imagebed_max_mb`、保留时长 `imagebed_retention_hours`、清理间隔 `imagebed_cleanup_interval_minutes`（默认 60）、超时 `imagebed_timeout_seconds`（默认 60）。出图后自动上传并返回图床 URL；图床失败时按 R2 同款方式落本地并记录 `imagebed_error`，不影响出图。
+- 号池后台接口：`GET/PUT /api/image-storage/imagebed/settings`、`POST .../test`、`GET .../usage`、`POST .../cleanup`。
+- 号池前端（`web-vue/`）：设置 → 图片存储新增“自建 PHP 图床”模式与配置面板（同 R2 体验）：域名/接口路径/令牌/公开域名/容量上限/保留时长/清理间隔/超时，支持保存、测试连接（延迟/存储可写/PHP 版本/格式）、查看用量、立即清理；图库与仪表盘契约同步支持 `imagebed`。
+- 定时清理：后端守护线程按配置间隔调用图床 `cleanup`，仅在 `mode=imagebed` 且策略非 0 时执行。
+
+### 验证
+
+- 全量测试 810 passed, 1 skipped；前端 `npm run build`（tsc + vite）通过。
+- 图床 PHP 端在 43.139.53.57 实测：6 种格式上传/下载字节一致、路径 `/i/YYYY/MM/DD/`、delete、stats、cleanup 两种策略、health 均通过。
+- 生产联调：设置 → 测试连接 → 生成图片返回图床 URL → 下载校验一致（见部署记录）。
+
 ## [1.9.48] 2026-12-11 22:40
 
 默认关闭 1.9.44 引入的响应压缩，并修复升采样把图片内容“压扁”（宽高比失真）的问题。

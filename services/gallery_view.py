@@ -46,13 +46,18 @@ def _unique_texts(values: object) -> list[str]:
     return list(dict.fromkeys(text for value in values if (text := _text(value))))
 
 
-def _storage(item: Mapping[str, object]) -> tuple[str, bool, bool]:
+def _storage(item: Mapping[str, object]) -> tuple[str, bool, bool, bool]:
     local = bool(item.get("local", True))
     webdav = bool(item.get("webdav", False))
+    imagebed = bool(item.get("imagebed", False) or _text(item.get("imagebed_id")))
     explicit = _text(item.get("storage")).lower()
-    if explicit not in {"local", "webdav", "both"}:
-        explicit = "both" if local and webdav else ("webdav" if webdav else "local")
-    return explicit, local, webdav
+    if explicit not in {"local", "webdav", "both", "imagebed"}:
+        explicit = (
+            "both"
+            if local and webdav
+            else ("imagebed" if imagebed else ("webdav" if webdav else "local"))
+        )
+    return explicit, local, webdav, imagebed
 
 
 def _expiry(item: Mapping[str, object], retention_hours: int) -> tuple[bool, str | None, int | None]:
@@ -77,7 +82,7 @@ def gallery_row(
 ) -> dict[str, Any]:
     path = _text(item.get("path") or item.get("rel") or item.get("name"))
     filename = _text(item.get("name") or item.get("filename")) or Path(path).name
-    storage, local, webdav = _storage(item)
+    storage, local, webdav, imagebed = _storage(item)
     expired, expires_at, expires_in_seconds = (
         _expiry(item, retention_hours) if local else (False, None, None)
     )
@@ -98,7 +103,8 @@ def gallery_row(
         "storage": storage,
         "local": local,
         "webdav": webdav,
-        "available": local or webdav,
+        "imagebed": imagebed,
+        "available": local or webdav or imagebed,
         "width": _positive_int_or_none(item.get("width")),
         "height": _positive_int_or_none(item.get("height")),
         "genbox_push": genbox_push_state(item.get("genbox_push")),

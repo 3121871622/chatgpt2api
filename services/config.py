@@ -63,6 +63,15 @@ DEFAULT_IMAGE_STORAGE = {
     "webdav_password": "",
     "webdav_root_path": "qingmeng/images",
     "public_base_url": "",
+    # Self-hosted PHP image bed (image.317ak.com style API).
+    "imagebed_base_url": "",
+    "imagebed_api_path": "/GPT/api.php",
+    "imagebed_token": "",
+    "imagebed_public_base": "",
+    "imagebed_max_mb": 0,
+    "imagebed_retention_hours": 0,
+    "imagebed_cleanup_interval_minutes": 60,
+    "imagebed_timeout_seconds": 60,
 }
 
 DEFAULT_GENBOX_PUSH = {
@@ -191,10 +200,40 @@ def _normalize_backup_settings(value: object) -> dict[str, object]:
     return normalized
 
 
+def _normalize_imagebed_api_path(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return str(DEFAULT_IMAGE_STORAGE["imagebed_api_path"])
+    if not raw.startswith("/"):
+        raw = f"/{raw}"
+    return raw
+
+
+def _normalize_imagebed_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    try:
+        normalized = int(value)
+    except (OverflowError, TypeError, ValueError):
+        normalized = default
+    return max(minimum, min(maximum, normalized))
+
+
+def _normalize_imagebed_base_url(value: object) -> str:
+    raw = str(value or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
 def _normalize_image_storage_settings(value: object) -> dict[str, object]:
     source = value if isinstance(value, dict) else {}
     mode = str(source.get("mode") or "local").strip().lower()
-    if mode not in {"local", "webdav", "both", "r2"}:
+    if mode not in {"local", "webdav", "both", "r2", "imagebed"}:
         mode = "local"
     enabled = _normalize_bool(source.get("enabled"), False)
     if not enabled:
@@ -202,6 +241,8 @@ def _normalize_image_storage_settings(value: object) -> dict[str, object]:
     root_path = str(source.get("webdav_root_path") or DEFAULT_IMAGE_STORAGE["webdav_root_path"]).strip().strip("/")
     normalized = copy.deepcopy(source)
     normalized.pop("has_webdav_password", None)
+    normalized.pop("has_imagebed_token", None)
+    normalized.pop("clear_token", None)
     normalized.update({
         "enabled": enabled,
         "mode": mode,
@@ -210,6 +251,34 @@ def _normalize_image_storage_settings(value: object) -> dict[str, object]:
         "webdav_password": str(source.get("webdav_password") or "").strip(),
         "webdav_root_path": root_path or str(DEFAULT_IMAGE_STORAGE["webdav_root_path"]),
         "public_base_url": str(source.get("public_base_url") or "").strip().rstrip("/"),
+        "imagebed_base_url": _normalize_imagebed_base_url(source.get("imagebed_base_url")),
+        "imagebed_api_path": _normalize_imagebed_api_path(source.get("imagebed_api_path")),
+        "imagebed_token": str(source.get("imagebed_token") or "").strip(),
+        "imagebed_public_base": _normalize_imagebed_base_url(source.get("imagebed_public_base")),
+        "imagebed_max_mb": _normalize_imagebed_int(
+            source.get("imagebed_max_mb"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_max_mb"]),
+            0,
+            10_485_760,
+        ),
+        "imagebed_retention_hours": _normalize_imagebed_int(
+            source.get("imagebed_retention_hours"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_retention_hours"]),
+            0,
+            87_600,
+        ),
+        "imagebed_cleanup_interval_minutes": _normalize_imagebed_int(
+            source.get("imagebed_cleanup_interval_minutes"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_cleanup_interval_minutes"]),
+            5,
+            10_080,
+        ),
+        "imagebed_timeout_seconds": _normalize_imagebed_int(
+            source.get("imagebed_timeout_seconds"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_timeout_seconds"]),
+            5,
+            300,
+        ),
         # Retained only for migrating the pre-target single R2 configuration.
         "r2_account_id": str(source.get("r2_account_id") or "").strip(),
         "r2_access_key_id": str(source.get("r2_access_key_id") or "").strip(),
@@ -472,6 +541,11 @@ def _validate_image_storage_settings(settings: dict[str, object]) -> None:
             raise ValueError("启用 WebDAV 图片存储后必须填写 WebDAV URL")
         if not str(settings.get("webdav_password") or "").strip():
             raise ValueError("启用 WebDAV 图片存储后必须填写 WebDAV 密码")
+    if mode == "imagebed":
+        if not _normalize_imagebed_base_url(settings.get("imagebed_base_url")):
+            raise ValueError("启用自建图床后必须填写有效的图床域名（http/https）")
+        if not str(settings.get("imagebed_token") or "").strip():
+            raise ValueError("启用自建图床后必须填写图床 API 令牌")
 
 
 def _validate_genbox_push_settings(settings: dict[str, object]) -> None:

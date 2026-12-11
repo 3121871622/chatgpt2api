@@ -89,6 +89,26 @@
         </div>
       </div>
 
+      <SettingsImagebedPanel
+        v-if="imageStorage.mode === 'imagebed'"
+        :imagebed-loaded="imagebedLoaded"
+        :imagebed-loading="imagebedLoading"
+        :imagebed-load-error="imagebedLoadError"
+        :imagebed-busy="imagebedBusy"
+        :imagebed-form="imagebedForm"
+        :imagebed-has-token="imagebedHasToken"
+        :imagebed-test-result="imagebedTestResult"
+        :imagebed-usage="imagebedUsage"
+        :imagebed-usage-loaded="imagebedUsageLoaded"
+        :imagebed-cleanup-result="imagebedCleanupResult"
+        :imagebed-dirty="imagebedDirty"
+        @load="$emit('loadImagebed')"
+        @save="$emit('saveImagebed')"
+        @test="$emit('testImagebed')"
+        @usage="$emit('loadImagebedUsage')"
+        @cleanup="$emit('runImagebedCleanup')"
+      />
+
       <template v-if="imageStorage.mode === 'webdav' || imageStorage.mode === 'both'">
         <FormField label="WebDAV URL">
           <Input
@@ -274,16 +294,20 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, watch } from 'vue'
 import { Button, Checkbox, FormField, FormSection, Input } from 'nanocat-ui'
 import type { ImageStorageTarget, ImageStorageTargetTestResult, ImageStorageTestResult } from '@/api/settings'
+import type { ImagebedCleanupResult, ImagebedTestResult, ImagebedUsage } from '@/api/settings'
+import type { ImagebedSettingsForm } from '@/views/settings/settingsImagebedRuntime'
 import type { ImageStorageTargetForm } from '@/views/settings/settingsImageStorageRuntime'
 import ModalBody from '@/components/ai/ModalBody.vue'
 import ModalFooter from '@/components/ai/ModalFooter.vue'
 import ModalHeader from '@/components/ai/ModalHeader.vue'
 import ModalShell from '@/components/ai/ModalShell.vue'
+import SettingsImagebedPanel from '@/views/settings/SettingsImagebedPanel.vue'
 import { GroupedSelectMenu } from 'nanocat-ui'
 import type { Settings } from '@/types/api'
+import { useToast } from '@/composables/useToast'
 import {
   settingsFieldOptions,
   settingsFieldReadOnly,
@@ -301,6 +325,17 @@ const props = defineProps<{
   imageStorageTargetModal: 'create' | 'edit' | ''
   imageStorageTargetForm: ImageStorageTargetForm
   imageStorageTargetTestResult: ImageStorageTargetTestResult | null
+  imagebedLoaded: boolean
+  imagebedLoading: boolean
+  imagebedLoadError: string
+  imagebedBusy: string
+  imagebedForm: ImagebedSettingsForm
+  imagebedHasToken: boolean
+  imagebedTestResult: ImagebedTestResult | null
+  imagebedUsage: ImagebedUsage | null
+  imagebedUsageLoaded: boolean
+  imagebedCleanupResult: ImagebedCleanupResult | null
+  imagebedDirty: boolean
 }>()
 
 defineEmits<{
@@ -314,13 +349,37 @@ defineEmits<{
   testTarget: [target: ImageStorageTarget]
   closeTargetModal: []
   saveTarget: []
+  loadImagebed: []
+  saveImagebed: []
+  testImagebed: []
+  loadImagebedUsage: []
+  runImagebedCleanup: []
 }>()
+
+const toast = useToast()
 
 const imageStorage = computed(() => props.settings.image_storage as NonNullable<Settings['image_storage']>)
 const fieldReadOnly = (path: string) => settingsFieldReadOnly(props.fields, path)
-const imageStorageModeOptions = computed(() => (
-  settingsFieldOptions(props.fields, 'image_storage.mode', imageStorage.value.mode)
-))
+const imageStorageModeOptions = computed(() => {
+  const options = settingsFieldOptions(props.fields, 'image_storage.mode', imageStorage.value.mode)
+  // 后端字段元数据未同步时也保证「自建图床」可选，避免旧版本后端漏掉该模式导致无法选择。
+  if (!options.some((option) => option.value === 'imagebed')) {
+    options.push({ value: 'imagebed', label: '自建 PHP 图床' })
+  }
+  return options
+})
+
+watch(
+  () => imageStorage.value.mode,
+  (next, previous) => {
+    if (next === previous) return
+    if (next === 'imagebed') {
+      toast.info('已切换到自建图床：出图将上传到图床，返回图床 URL。请先在下方「自建 PHP 图床」面板保存域名与令牌，再点顶部「保存设置」生效。')
+    } else if (next === 'local') {
+      toast.info('已切换到仅本地：出图将恢复保存到本地磁盘，保存设置后生效。')
+    }
+  },
+)
 
 function formatBytes(value: number) {
   if (!Number.isFinite(value) || value <= 0) return '0 B'

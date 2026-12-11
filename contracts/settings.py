@@ -9,7 +9,7 @@ from contracts.settings_specification import numeric_setting_spec
 
 LogLevel = Literal["debug", "info", "warning", "error"]
 ImageUpscaleEngine = Literal["sharp_lanczos3", "pillow_lanczos"]
-ImageStorageMode = Literal["local", "webdav", "both", "r2"]
+ImageStorageMode = Literal["local", "webdav", "both", "r2", "imagebed"]
 ProxyRuntimeClearanceMode = Literal["none", "manual", "flaresolverr"]
 SettingsFieldSource = Literal["default", "configured", "environment"]
 AdaptiveMode = Literal["auto", "manual"]
@@ -65,14 +65,89 @@ class _ImageStorageFields(_StrictModel):
     webdav_password: str = ""
     webdav_root_path: str = "chatgpt2api/images"
     public_base_url: str = ""
+    imagebed_base_url: str = ""
+    imagebed_api_path: str = "/GPT/api.php"
+    imagebed_token: str = ""
+    imagebed_public_base: str = ""
+    imagebed_max_mb: int = Field(default=0, ge=0, le=10_485_760)
+    imagebed_retention_hours: int = Field(default=0, ge=0, le=87_600)
+    imagebed_cleanup_interval_minutes: int = Field(default=60, ge=5, le=10_080)
+    imagebed_timeout_seconds: int = Field(default=60, ge=5, le=300)
 
 
 class ImageStorageSettings(_ImageStorageFields):
     has_webdav_password: bool = False
+    has_imagebed_token: bool = False
 
 
 class ImageStoragePatch(_ImageStorageFields):
     pass
+
+
+class ImagebedSettingsView(_StrictModel):
+    """Admin view for the self-hosted PHP image bed (token is masked)."""
+
+    enabled: bool = False
+    base_url: str = ""
+    api_path: str = "/GPT/api.php"
+    token: str = ""
+    has_token: bool = False
+    public_base: str = ""
+    max_mb: int = 0
+    retention_hours: int = 0
+    cleanup_interval_minutes: int = 60
+    timeout_seconds: int = 60
+
+
+class ImagebedSettingsPatch(_StrictModel):
+    """Partial update: omitted fields keep their stored values.
+
+    A blank ``token`` keeps the stored token, matching the other secret
+    settings; ``clear_token`` removes it explicitly.
+    """
+
+    enabled: bool | None = None
+    base_url: str | None = Field(default=None, max_length=2048)
+    api_path: str | None = Field(default=None, max_length=512)
+    token: str | None = Field(default=None, max_length=4096)
+    clear_token: bool = False
+    public_base: str | None = Field(default=None, max_length=2048)
+    max_mb: int | None = Field(default=None, ge=0, le=10_485_760)
+    retention_hours: int | None = Field(default=None, ge=0, le=87_600)
+    cleanup_interval_minutes: int | None = Field(default=None, ge=5, le=10_080)
+    timeout_seconds: int | None = Field(default=None, ge=5, le=300)
+
+
+class ImagebedTestResult(_StrictModel):
+    ok: bool
+    latency_ms: int = 0
+    storage: bool = False
+    php: str = ""
+    formats: list[str] = Field(default_factory=list)
+    message: str = ""
+
+
+class ImagebedUsageDay(_StrictModel):
+    date: str = ""
+    count: int = 0
+    bytes: int = 0
+
+
+class ImagebedUsageView(_StrictModel):
+    images: int = 0
+    thumbs: int = 0
+    total_files: int = 0
+    total_bytes: int = 0
+    total_mb: float = 0.0
+    oldest_at: str | None = None
+    newest_at: str | None = None
+    by_day: list[ImagebedUsageDay] = Field(default_factory=list)
+
+
+class ImagebedCleanupResult(_StrictModel):
+    removed: int = 0
+    freed_mb: float = 0.0
+    after: ImagebedUsageView | None = None
 
 
 class ImageStorageTargetCreateRequest(_StrictModel):

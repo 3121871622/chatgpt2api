@@ -98,13 +98,23 @@ export interface Settings {
   }
   image_storage: {
     enabled: boolean
-    mode: 'local' | 'webdav' | 'both' | 'r2'
+    mode: 'local' | 'webdav' | 'both' | 'r2' | 'imagebed'
     webdav_url: string
     webdav_username: string
     webdav_password: string
     has_webdav_password: boolean
     webdav_root_path: string
     public_base_url: string
+    /** 自建 PHP 图床配置（后端保存后回显，具体读写走 /api/image-storage/imagebed/*） */
+    imagebed_base_url?: string
+    imagebed_api_path?: string
+    imagebed_token?: string
+    has_imagebed_token?: boolean
+    imagebed_public_base?: string
+    imagebed_max_mb?: number
+    imagebed_retention_hours?: number
+    imagebed_cleanup_interval_minutes?: number
+    imagebed_timeout_seconds?: number
   }
   genbox_push: SettingsGenBoxPush
   backup: {
@@ -354,7 +364,7 @@ export interface DashboardResponse {
     application_database: Record<string, unknown>
     image_storage: {
       enabled: boolean
-      mode: 'local' | 'webdav' | 'both' | 'r2'
+      mode: 'local' | 'webdav' | 'both' | 'r2' | 'imagebed'
       status: 'not_checked'
       available: boolean | null
       image_count: number | null

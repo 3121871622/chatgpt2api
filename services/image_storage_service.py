@@ -6,8 +6,8 @@ import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import Lock
-from typing import Iterator
+from threading import Event, Lock, Thread
+from typing import Callable, Iterator
 from urllib.parse import quote, urlparse
 from uuid import uuid4
 
@@ -17,6 +17,12 @@ from PIL import Image, ImageOps
 
 from services.config import DATA_DIR, config
 from services.image_failure import ImageFailureError, image_failure
+from services.imagebed_client import (
+    ImagebedClient,
+    ImagebedError,
+    download_imagebed_bytes,
+    looks_masked_secret,
+)
 from services.json_file import read_json_object, write_json_file
 from services.r2_client import CloudflareR2Client, R2Error
 from services.storage.file_lock import interprocess_lock
@@ -25,6 +31,7 @@ from services.storage.image_storage_target_repository import (
     image_storage_target_repository,
 )
 from utils.image_tokens import image_extension_for_mime, image_mime_type
+from utils.log import logger
 from utils.timezone import beijing_datetime_from_timestamp, beijing_now, beijing_now_str
 
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
@@ -76,6 +83,61 @@ def _indexed_size(item: dict[str, object]) -> int:
         return max(0, int(item.get("size") or 0))
     except (TypeError, ValueError, OverflowError):
         return 0
+
+
+def _to_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _to_float(value: object, default: float = 0.0) -> float:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _setting_int(
+    settings: dict[str, object],
+    key: str,
+    default: int,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = settings.get(key)
+    value = default if raw in (None, "") else _to_int(raw, default)
+    return max(minimum, min(maximum, value))
+
+
+def _normalize_imagebed_usage(data: object) -> dict[str, object]:
+    source = data if isinstance(data, dict) else {}
+    total_bytes = _to_int(source.get("total_bytes"))
+    total_mb = _to_float(source.get("total_mb"), round(total_bytes / (1024 * 1024), 2))
+    by_day: list[dict[str, object]] = []
+    raw_days = source.get("by_day")
+    if isinstance(raw_days, list):
+        for entry in raw_days:
+            if not isinstance(entry, dict):
+                continue
+            by_day.append({
+                "date": _clean(entry.get("date")),
+                "count": _to_int(entry.get("count")),
+                "bytes": _to_int(entry.get("bytes")),
+            })
+    oldest_at = _clean(source.get("oldest_at"))
+    newest_at = _clean(source.get("newest_at"))
+    return {
+        "images": _to_int(source.get("images")),
+        "thumbs": _to_int(source.get("thumbs")),
+        "total_files": _to_int(source.get("total_files")),
+        "total_bytes": total_bytes,
+        "total_mb": total_mb,
+        "oldest_at": oldest_at or None,
+        "newest_at": newest_at or None,
+        "by_day": by_day,
+    }
 
 
 def _raise_if_save_deadline_elapsed(deadline_monotonic: float | None) -> None:
@@ -315,6 +377,16 @@ class ImageStorageService:
     def _r2_client(target: ImageStorageTarget) -> CloudflareR2Client:
         return CloudflareR2Client(target.client_settings(), timeout=float(target.upload_timeout_secs))
 
+    @staticmethod
+    def _imagebed_url_for_item(item: dict[str, object]) -> str:
+        if bool(item.get("imagebed")) or _clean(item.get("imagebed_id")):
+            return _clean(item.get("remote_url"))
+        return ""
+
+    @staticmethod
+    def _imagebed_client(settings: dict[str, object]) -> ImagebedClient:
+        return ImagebedClient(settings)
+
     def _write_local_fallback(
         self,
         rel: str,
@@ -345,6 +417,43 @@ class ImageStorageService:
             item["width"], item["height"] = dimensions
         return item
 
+    def _write_imagebed_local_fallback(
+        self,
+        rel: str,
+        image_data: bytes,
+        dimensions: tuple[int, int] | None,
+        error: str,
+    ) -> dict[str, object]:
+        """Persist the image locally when the PHP image bed upload fails.
+
+        Mirrors the R2 fallback: the gallery keeps a local copy, records the
+        upload error for the settings page, and never leaves the asset without
+        a reachable URL.
+        """
+        path = image_local_path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(image_data)
+        item: dict[str, object] = {
+            "rel": rel,
+            "path": rel,
+            "name": path.name,
+            "date": "-".join(rel.split("/")[:3]),
+            "size": len(image_data),
+            "created_at": _now_iso(),
+            "storage": "local",
+            "local": True,
+            "webdav": False,
+            "r2": False,
+            "imagebed": False,
+            "remote_url": "",
+            "generation": self._new_generation(),
+            "imagebed_fallback": True,
+            "imagebed_error": error[:512],
+        }
+        if dimensions:
+            item["width"], item["height"] = dimensions
+        return item
+
     def _load_index(self) -> dict[str, dict[str, object]]:
         raw = _read_json_object(self.index_file)
         items = raw.get("items")
@@ -366,6 +475,14 @@ class ImageStorageService:
                 item["webdav"] = True
             if "r2" not in item and _clean(item.get("r2_storage_id")):
                 item["r2"] = True
+            if (
+                "imagebed" not in item
+                and (
+                    storage == "imagebed"
+                    or _clean(item.get("imagebed_id"))
+                )
+            ):
+                item["imagebed"] = True
             clean[rel] = item
         return clean
 
@@ -593,7 +710,7 @@ class ImageStorageService:
             # deadline cannot leave an unindexed local or remote asset behind.
             _raise_if_save_deadline_elapsed(deadline_monotonic)
             mode = self.mode()
-            if mode not in {"local", "webdav", "both", "r2"}:
+            if mode not in {"local", "webdav", "both", "r2", "imagebed"}:
                 mode = "local"
             stored_local = False
             stored_webdav = False
@@ -601,6 +718,8 @@ class ImageStorageService:
             r2_target: ImageStorageTarget | None = None
             r2_key = ""
             r2_error = ""
+            imagebed_meta: dict[str, object] = {}
+            imagebed_error = ""
 
             if mode in {"local", "both"}:
                 path = image_local_path(rel)
@@ -639,9 +758,35 @@ class ImageStorageService:
                     finally:
                         client.close()
 
+            if mode == "imagebed":
+                client = self._imagebed_client(self.settings())
+                try:
+                    imagebed_meta = client.upload_bytes(
+                        image_data,
+                        Path(rel).name,
+                        content_type,
+                    )
+                    remote_url = _clean(imagebed_meta.get("url"))
+                    if not remote_url:
+                        raise ImagebedError("图床返回数据缺少公开访问地址")
+                except Exception as exc:  # noqa: BLE001 - fall back to local storage
+                    imagebed_error = str(exc) or exc.__class__.__name__
+                    logger.warning({
+                        "event": "imagebed_upload_failed",
+                        "rel": rel,
+                        "error": imagebed_error[:500],
+                    })
+
             dimensions = _image_dimensions(image_data)
             if mode == "r2" and r2_target is None:
                 item = self._write_local_fallback(rel, image_data, dimensions, r2_error)
+            elif mode == "imagebed" and not remote_url:
+                item = self._write_imagebed_local_fallback(
+                    rel,
+                    image_data,
+                    dimensions,
+                    imagebed_error,
+                )
             else:
                 item = {
                     "rel": rel,
@@ -661,6 +806,14 @@ class ImageStorageService:
                     item["r2_storage_id"] = r2_target.id
                     item["r2_key"] = r2_key
                     item["storage"] = "r2"
+                if mode == "imagebed" and remote_url:
+                    item["storage"] = "imagebed"
+                    item["imagebed"] = True
+                    item["imagebed_id"] = _clean(imagebed_meta.get("id"))
+                    item["imagebed_path"] = _clean(imagebed_meta.get("path"))
+                    thumb_url = _clean(imagebed_meta.get("thumb_url"))
+                    if thumb_url:
+                        item["thumb_url"] = thumb_url
                 if dimensions:
                     item["width"], item["height"] = dimensions
             with self._index_guard():
@@ -704,6 +857,17 @@ class ImageStorageService:
                 raise HTTPException(status_code=404, detail="image not found") from exc
             finally:
                 client.close()
+        if bool(item.get("imagebed")) or _clean(item.get("imagebed_id")):
+            remote = _clean(item.get("remote_url"))
+            if not remote:
+                raise HTTPException(status_code=404, detail="image not found")
+            try:
+                return download_imagebed_bytes(
+                    remote,
+                    timeout=float(self.settings().get("imagebed_timeout_seconds") or 60),
+                )
+            except ImagebedError as exc:
+                raise HTTPException(status_code=404, detail="image not found") from exc
         raise HTTPException(status_code=404, detail="image not found")
 
     def record_genbox_push(self, rel: str, *, status: str, sha256: str, updated_at: str) -> dict[str, str]:
@@ -766,6 +930,8 @@ class ImageStorageService:
                 items.get(safe_rel, {}).get("webdav")
                 or items.get(safe_rel, {}).get("r2")
                 or items.get(safe_rel, {}).get("r2_storage_id")
+                or items.get(safe_rel, {}).get("imagebed")
+                or items.get(safe_rel, {}).get("imagebed_id")
             )
         )
         return existing
@@ -845,6 +1011,8 @@ class ImageStorageService:
                             snapshot.get(rel, {}).get("webdav")
                             or snapshot.get(rel, {}).get("r2")
                             or snapshot.get(rel, {}).get("r2_storage_id")
+                            or snapshot.get(rel, {}).get("imagebed")
+                            or snapshot.get(rel, {}).get("imagebed_id")
                         ),
                         )
                         for rel, size in selected
@@ -861,6 +1029,8 @@ class ImageStorageService:
                                 item.get("webdav")
                                 or item.get("r2")
                                 or item.get("r2_storage_id")
+                                or item.get("imagebed")
+                                or item.get("imagebed_id")
                             )
                         )
                         removals.append(LocalCopyRemoval(rel, size, remote_remains))
@@ -870,7 +1040,15 @@ class ImageStorageService:
                             items[rel] = {
                                 **item,
                                 "local": False,
-                                "storage": "r2" if item.get("r2_storage_id") else "webdav",
+                                "storage": (
+                                    "r2"
+                                    if item.get("r2_storage_id")
+                                    else (
+                                        "imagebed"
+                                        if item.get("imagebed") or item.get("imagebed_id")
+                                        else "webdav"
+                                    )
+                                ),
                             }
                         else:
                             items.pop(rel, None)
@@ -953,11 +1131,14 @@ class ImageStorageService:
                     local = local_path.is_file()
                     webdav = bool(item.get("webdav"))
                     r2 = bool(item.get("r2") or item.get("r2_storage_id"))
-                    if not local and not webdav and not r2:
+                    imagebed = bool(item.get("imagebed") or item.get("imagebed_id"))
+                    if not local and not webdav and not r2 and not imagebed:
                         indexed.pop(rel, None)
                         changed = True
                         continue
-                    remote_storage = "r2" if r2 else ("webdav" if webdav else "")
+                    remote_storage = (
+                        "r2" if r2 else ("imagebed" if imagebed else ("webdav" if webdav else ""))
+                    )
                     storage = "both" if local and remote_storage else (remote_storage or "local")
                     local_size: int | None = None
                     if local:
@@ -966,7 +1147,7 @@ class ImageStorageService:
                         except OSError:
                             local = False
                             storage = remote_storage if remote_storage else "local"
-                    if not local and not webdav and not r2:
+                    if not local and not webdav and not r2 and not imagebed:
                         indexed.pop(rel, None)
                         changed = True
                         continue
@@ -1005,7 +1186,11 @@ class ImageStorageService:
                     **item,
                     "rel": rel,
                     "path": rel,
-                    "url": self._r2_url_for_item(item) or self._public_url(rel, base_url),
+                    "url": (
+                        self._r2_url_for_item(item)
+                        or self._imagebed_url_for_item(item)
+                        or self._public_url(rel, base_url)
+                    ),
                 })
             if changed:
                 self._save_index(indexed)
@@ -1046,6 +1231,7 @@ class ImageStorageService:
                         remote=bool(
                             (item and item.get("webdav"))
                             or (item and (item.get("r2") or item.get("r2_storage_id")))
+                            or (item and (item.get("imagebed") or item.get("imagebed_id")))
                             or (existing and existing.get("remote"))
                         ),
                     )
@@ -1088,6 +1274,8 @@ class ImageStorageService:
 
             r2_storage_id = _clean(current.get("r2_storage_id")) if current else ""
             has_webdav = bool(current and current.get("webdav"))
+            imagebed_id = _clean(current.get("imagebed_id")) if current else ""
+            has_imagebed = bool(current and (current.get("imagebed") or imagebed_id))
             remote_failed = False
             remote_error: Exception | None = None
             if tombstone.get("remote") and r2_storage_id:
@@ -1107,7 +1295,25 @@ class ImageStorageService:
                     finally:
                         r2_client.close()
 
-            if tombstone.get("remote") and (has_webdav or not r2_storage_id):
+            if tombstone.get("remote") and has_imagebed:
+                # Best-effort: the PHP side also prunes objects on its own
+                # schedule, so a failing delete must not block removing the
+                # gallery entry (otherwise the UI keeps a permanently dead
+                # asset listed).
+                try:
+                    self._imagebed_client(self.settings()).delete(
+                        id=imagebed_id or None,
+                        path=_clean(current.get("imagebed_path")) or rel,
+                    )
+                except Exception as exc:  # noqa: BLE001 - best-effort remote delete
+                    logger.warning({
+                        "event": "imagebed_delete_failed",
+                        "rel": rel,
+                        "error": (str(exc) or exc.__class__.__name__)[:500],
+                    })
+                removed = True
+
+            if tombstone.get("remote") and (has_webdav or (not r2_storage_id and not has_imagebed)):
                 if client is None:
                     remote_failed = True
                     remote_error = remote_error or ImageStorageError("WebDAV client is unavailable")
@@ -1868,6 +2074,10 @@ class ImageStorageService:
         if mode == "r2":
             with interprocess_lock(self._sync_file_lock):
                 return self._sync_r2_all_locked()
+        if mode == "imagebed":
+            # Every stored image already lives on the PHP side; a full sync has
+            # nothing to replay for this mode.
+            return {"uploaded": 0, "skipped": 0, "failed": 0}
         if mode not in {"webdav", "both"}:
             raise ImageStorageError("WebDAV 图片存储未启用")
         with interprocess_lock(self._sync_file_lock):
@@ -1876,5 +2086,237 @@ class ImageStorageService:
     def test_webdav(self) -> dict[str, object]:
         return WebDAVClient(self.settings()).test()
 
+    # ------------------------------------------------------------------
+    # Self-hosted PHP image bed (mode == "imagebed")
+    # ------------------------------------------------------------------
+    def imagebed_settings(self) -> dict[str, object]:
+        settings = self.settings()
+        mode = _clean(settings.get("mode")) or "local"
+        return {
+            "enabled": mode == "imagebed",
+            "base_url": _clean(settings.get("imagebed_base_url")),
+            "api_path": _clean(settings.get("imagebed_api_path")) or "/GPT/api.php",
+            # The stored token is never echoed back; has_token tells the
+            # settings page whether leaving the field blank keeps it.
+            "token": "",
+            "has_token": bool(_clean(settings.get("imagebed_token"))),
+            "public_base": _clean(settings.get("imagebed_public_base")),
+            "max_mb": _setting_int(settings, "imagebed_max_mb", 0, 0, 10_485_760),
+            "retention_hours": _setting_int(
+                settings,
+                "imagebed_retention_hours",
+                0,
+                0,
+                87_600,
+            ),
+            "cleanup_interval_minutes": _setting_int(
+                settings,
+                "imagebed_cleanup_interval_minutes",
+                60,
+                5,
+                10_080,
+            ),
+            "timeout_seconds": _setting_int(settings, "imagebed_timeout_seconds", 60, 5, 300),
+        }
+
+    def save_imagebed_settings(self, payload: dict[str, object]) -> dict[str, object]:
+        settings = dict(self.settings())
+        updates: dict[str, object] = {}
+        text_fields = (
+            ("base_url", "imagebed_base_url"),
+            ("api_path", "imagebed_api_path"),
+            ("public_base", "imagebed_public_base"),
+        )
+        for field, config_key in text_fields:
+            if field in payload and payload[field] is not None:
+                updates[config_key] = str(payload[field]).strip()
+        int_fields = (
+            ("max_mb", "imagebed_max_mb"),
+            ("retention_hours", "imagebed_retention_hours"),
+            ("cleanup_interval_minutes", "imagebed_cleanup_interval_minutes"),
+            ("timeout_seconds", "imagebed_timeout_seconds"),
+        )
+        for field, config_key in int_fields:
+            if field in payload and payload[field] is not None:
+                updates[config_key] = payload[field]
+        token = payload.get("token")
+        if payload.get("clear_token"):
+            updates["imagebed_token"] = ""
+        elif token is not None and not looks_masked_secret(token):
+            updates["imagebed_token"] = str(token).strip()
+        if "enabled" in payload and payload["enabled"] is not None:
+            enabled = bool(payload["enabled"])
+            updates["enabled"] = enabled
+            updates["mode"] = "imagebed" if enabled else "local"
+        settings.update(updates)
+        try:
+            config.update({"image_storage": settings})
+        except ValueError as exc:
+            raise ImageStorageError(str(exc)) from exc
+        return self.imagebed_settings()
+
+    def test_imagebed(self) -> dict[str, object]:
+        client = self._imagebed_client(self.settings())
+        started = time.monotonic()
+        try:
+            health = client.health()
+        except Exception as exc:  # noqa: BLE001 - surfaced as a test result
+            return {
+                "ok": False,
+                "latency_ms": int((time.monotonic() - started) * 1000),
+                "storage": False,
+                "php": "",
+                "formats": [],
+                "message": str(exc) or exc.__class__.__name__,
+            }
+        latency_ms = int((time.monotonic() - started) * 1000)
+        storage = bool(health.get("storage_writable"))
+        healthy = bool(health.get("ok"))
+        ok = healthy and storage
+        if ok:
+            message = "连接成功"
+        elif not healthy:
+            message = "图床健康检查返回异常"
+        else:
+            message = "图床可访问，但存储目录不可写"
+        return {
+            "ok": ok,
+            "latency_ms": latency_ms,
+            "storage": storage,
+            "php": _clean(health.get("php")),
+            "formats": [str(item) for item in (health.get("formats") or [])],
+            "message": message,
+        }
+
+    def imagebed_usage(self) -> dict[str, object]:
+        client = self._imagebed_client(self.settings())
+        try:
+            data = client.stats()
+        except Exception as exc:  # noqa: BLE001 - normalized to a storage error
+            raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
+        return _normalize_imagebed_usage(data)
+
+    def imagebed_cleanup(self) -> dict[str, object]:
+        settings = self.settings()
+        if _clean(settings.get("mode")) != "imagebed":
+            raise ImageStorageError("自建图床未启用")
+        max_mb = _setting_int(settings, "imagebed_max_mb", 0, 0, 10_485_760)
+        retention_hours = _setting_int(settings, "imagebed_retention_hours", 0, 0, 87_600)
+        client = self._imagebed_client(settings)
+        try:
+            data = client.cleanup(
+                max_mb=max_mb,
+                retention_hours=retention_hours,
+            )
+        except Exception as exc:  # noqa: BLE001 - normalized to a storage error
+            raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
+        result: dict[str, object] = {
+            "removed": max(0, _to_int(data.get("removed"))),
+            "freed_mb": max(0.0, _to_float(data.get("freed_mb"))),
+        }
+        after = data.get("after")
+        result["after"] = _normalize_imagebed_usage(after) if isinstance(after, dict) else None
+        return result
+
 
 image_storage_service = ImageStorageService()
+
+
+IMAGEBED_CLEANUP_STARTUP_DELAY_SECS = 120.0
+IMAGEBED_CLEANUP_STOP_TICK_SECS = 5.0
+
+
+def imagebed_cleanup_interval_seconds(settings: dict[str, object] | None = None) -> float:
+    """Configured cleanup interval in seconds (clamped to 5 minutes .. 7 days)."""
+    source = settings if isinstance(settings, dict) else config.get_image_storage_settings()
+    minutes = _setting_int(source, "imagebed_cleanup_interval_minutes", 60, 5, 10_080)
+    return float(minutes) * 60.0
+
+
+def run_imagebed_cleanup_once() -> dict[str, object]:
+    """Run one scheduled cleanup pass; never raises so the scheduler survives."""
+    settings = config.get_image_storage_settings()
+    if _clean(settings.get("mode")) != "imagebed":
+        return {"skipped": True, "reason": "mode", "removed": 0, "freed_mb": 0.0}
+    max_mb = _setting_int(settings, "imagebed_max_mb", 0, 0, 10_485_760)
+    retention_hours = _setting_int(settings, "imagebed_retention_hours", 0, 0, 87_600)
+    if max_mb <= 0 and retention_hours <= 0:
+        return {"skipped": True, "reason": "policy", "removed": 0, "freed_mb": 0.0}
+    try:
+        result = image_storage_service.imagebed_cleanup()
+    except Exception as exc:  # noqa: BLE001 - scheduled job must survive
+        error = str(exc) or exc.__class__.__name__
+        logger.warning({
+            "event": "imagebed_scheduled_cleanup_failed",
+            "error": error[:500],
+            "max_mb": max_mb,
+            "retention_hours": retention_hours,
+        })
+        return {
+            "skipped": False,
+            "ok": False,
+            "removed": 0,
+            "freed_mb": 0.0,
+            "error": error,
+        }
+    removed = max(0, _to_int(result.get("removed")))
+    freed_mb = max(0.0, _to_float(result.get("freed_mb")))
+    logger.info({
+        "event": "imagebed_scheduled_cleanup_done",
+        "removed": removed,
+        "freed_mb": freed_mb,
+        "max_mb": max_mb,
+        "retention_hours": retention_hours,
+    })
+    return {
+        "skipped": False,
+        "ok": True,
+        "removed": removed,
+        "freed_mb": freed_mb,
+    }
+
+
+def start_imagebed_cleanup_scheduler(
+    stop_event: Event,
+    *,
+    startup_delay_secs: float = IMAGEBED_CLEANUP_STARTUP_DELAY_SECS,
+    interval_provider: Callable[[], float] | None = None,
+    runner: Callable[[], dict[str, object]] | None = None,
+) -> Thread:
+    """Daemon thread that prunes the PHP image bed on the stored interval.
+
+    The interval is re-read every cycle so saving a new value in the settings
+    page takes effect without a restart; mode and policy checks happen inside
+    ``run_imagebed_cleanup_once`` so a non-imagebed install does nothing.
+    """
+    def worker() -> None:
+        if stop_event.wait(max(0.0, float(startup_delay_secs))):
+            return
+        while not stop_event.is_set():
+            try:
+                (runner or run_imagebed_cleanup_once)()
+            except Exception as exc:  # noqa: BLE001 - scheduler must survive
+                logger.error({
+                    "event": "imagebed_cleanup_scheduler_error",
+                    "error": (str(exc) or exc.__class__.__name__)[:500],
+                })
+            try:
+                interval = float(
+                    (interval_provider or imagebed_cleanup_interval_seconds)()
+                )
+            except Exception:  # noqa: BLE001 - fall back to one hour
+                interval = 3600.0
+            remaining = max(1.0, interval)
+            while remaining > 0 and not stop_event.is_set():
+                tick = min(IMAGEBED_CLEANUP_STOP_TICK_SECS, remaining)
+                if stop_event.wait(tick):
+                    return
+                remaining -= tick
+
+    thread = Thread(
+        target=worker,
+        name="imagebed-cleanup-scheduler",
+        daemon=True,
+    )
+    thread.start()
+    return thread

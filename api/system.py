@@ -39,6 +39,11 @@ from contracts.proxy import (
 )
 from contracts.settings import (
     AdaptiveSchedulerPatch,
+    ImagebedCleanupResult,
+    ImagebedSettingsPatch,
+    ImagebedSettingsView,
+    ImagebedTestResult,
+    ImagebedUsageView,
     ImageStorageTargetCreateRequest,
     ImageStorageTargetDeleteResult,
     ImageStorageTargetMutation,
@@ -1378,6 +1383,63 @@ def create_router(app_version: str) -> APIRouter:
         except ImageStorageError as exc:
             raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
         return {"result": {**result, "target_id": target_id}}
+
+    @router.get(
+        "/api/image-storage/imagebed/settings",
+        response_model=ImagebedSettingsView,
+    )
+    async def get_imagebed_settings(authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        return await run_in_threadpool(image_storage_service.imagebed_settings)
+
+    @router.put(
+        "/api/image-storage/imagebed/settings",
+        response_model=ImagebedSettingsView,
+    )
+    async def update_imagebed_settings(
+        body: ImagebedSettingsPatch,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(
+                image_storage_service.save_imagebed_settings,
+                body.model_dump(exclude_unset=True),
+            )
+        except ImageStorageError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post(
+        "/api/image-storage/imagebed/test",
+        response_model=ImagebedTestResult,
+    )
+    async def test_imagebed_endpoint(authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        return await run_in_threadpool(image_storage_service.test_imagebed)
+
+    @router.get(
+        "/api/image-storage/imagebed/usage",
+        response_model=ImagebedUsageView,
+    )
+    async def get_imagebed_usage(authorization: str | None = Header(default=None)):
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(image_storage_service.imagebed_usage)
+        except ImageStorageError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post(
+        "/api/image-storage/imagebed/cleanup",
+        response_model=ImagebedCleanupResult,
+    )
+    async def run_imagebed_cleanup_endpoint(
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        try:
+            return await run_in_threadpool(image_storage_service.imagebed_cleanup)
+        except ImageStorageError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 
     @router.get("/api/backups")
     async def get_backups(authorization: str | None = Header(default=None)):

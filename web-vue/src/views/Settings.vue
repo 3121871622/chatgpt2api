@@ -94,6 +94,17 @@
         :image-storage-target-modal="imageStorageTargetModal"
         :image-storage-target-form="imageStorageTargetForm"
         :image-storage-target-test-result="imageStorageTargetTestResult"
+        :imagebed-loaded="imagebedLoaded"
+        :imagebed-loading="imagebedLoading"
+        :imagebed-load-error="imagebedLoadError"
+        :imagebed-busy="imagebedBusy"
+        :imagebed-form="imagebedForm"
+        :imagebed-has-token="imagebedHasToken"
+        :imagebed-test-result="imagebedTestResult"
+        :imagebed-usage="imagebedUsage"
+        :imagebed-usage-loaded="imagebedUsageLoaded"
+        :imagebed-cleanup-result="imagebedCleanupResult"
+        :imagebed-dirty="imagebedDirty"
         @test-storage="testImageStorageConnection"
         @sync-storage="syncImageStorageFiles"
         @load-targets="loadImageStorageTargets"
@@ -104,6 +115,11 @@
         @test-target="testImageStorageTarget"
         @close-target-modal="closeImageStorageTargetModal"
         @save-target="saveImageStorageTarget"
+        @load-imagebed="loadImagebedSettings"
+        @save-imagebed="saveImagebedSettings"
+        @test-imagebed="testImagebedConnection"
+        @load-imagebed-usage="loadImagebedUsage"
+        @run-imagebed-cleanup="runImagebedCleanup"
       />
 
       <SettingsOpsPanel
@@ -348,6 +364,7 @@ import { useSettingsBackupRuntime } from '@/views/settings/settingsBackupRuntime
 import { useSettingsConfigRuntime } from '@/views/settings/settingsConfigRuntime'
 import { useSettingsExternalSourcesRuntime } from '@/views/settings/settingsExternalSourcesRuntime'
 import { useSettingsImageStorageRuntime } from '@/views/settings/settingsImageStorageRuntime'
+import { useSettingsImagebedRuntime } from '@/views/settings/settingsImagebedRuntime'
 import { useSettingsTabRuntime } from '@/views/settings/settingsTabRuntime'
 import { useSettingsUserKeysRuntime } from '@/views/settings/settingsUserKeysRuntime'
 import { useAccountBulkProgressRuntime } from '@/views/accounts/accountBulkProgressRuntime'
@@ -538,6 +555,24 @@ const saveImageStorageTarget = imageStorageRuntime.saveImageStorageTarget
 const toggleImageStorageTarget = imageStorageRuntime.toggleImageStorageTarget
 const deleteImageStorageTarget = imageStorageRuntime.deleteImageStorageTarget
 const testImageStorageTarget = imageStorageRuntime.testImageStorageTarget
+
+const imagebedRuntime = useSettingsImagebedRuntime()
+const imagebedLoaded = imagebedRuntime.imagebedLoaded
+const imagebedLoading = imagebedRuntime.imagebedLoading
+const imagebedLoadError = imagebedRuntime.imagebedLoadError
+const imagebedBusy = imagebedRuntime.imagebedBusy
+const imagebedForm = imagebedRuntime.imagebedForm
+const imagebedHasToken = imagebedRuntime.imagebedHasToken
+const imagebedTestResult = imagebedRuntime.imagebedTestResult
+const imagebedUsage = imagebedRuntime.imagebedUsage
+const imagebedUsageLoaded = imagebedRuntime.imagebedUsageLoaded
+const imagebedCleanupResult = imagebedRuntime.imagebedCleanupResult
+const imagebedDirty = imagebedRuntime.imagebedDirty
+const loadImagebedSettings = imagebedRuntime.loadImagebedSettings
+const saveImagebedSettings = imagebedRuntime.saveImagebedSettings
+const testImagebedConnection = imagebedRuntime.testImagebedConnection
+const loadImagebedUsage = imagebedRuntime.loadImagebedUsage
+const runImagebedCleanup = imagebedRuntime.runImagebedCleanup
 const settingsFields = computed<SettingsFields>(() => settingsStore.view?.fields || {})
 const fieldReadOnly = (path: string) => settingsFieldReadOnly(settingsFields.value, path)
 const fieldMetadata = (path: string) => settingsFields.value[path]
@@ -689,6 +724,10 @@ const hasInvalidNumberSettings = computed(() => (
 async function handleSave() {
   if (settingsStore.isLoading || hasInvalidNumberSettings.value) return
   await saveSettings()
+  // 页面级保存可能更新了存储模式（enabled 状态），若图床面板已加载且没有未保存参数，刷新其状态。
+  if (imagebedRuntime.imagebedLoaded.value && !imagebedRuntime.imagebedDirty.value) {
+    void imagebedRuntime.loadImagebedSettings()
+  }
 }
 
 function setLogLevel(level: string, enabled: boolean) {
@@ -732,6 +771,7 @@ useSettingsTabRuntime({
     userKeysRuntime.invalidate,
     backupRuntime.invalidate,
     imageStorageRuntime.invalidate,
+    imagebedRuntime.invalidate,
     externalSourcesRuntime.invalidate,
   ],
   shouldSkipActivateReload: () => Boolean(
@@ -740,6 +780,7 @@ useSettingsTabRuntime({
     settingsStore.isLoading ||
     imageStorageBusy.value ||
     imageStorageTargetModal.value ||
+    imagebedBusy.value ||
     backupBusy.value ||
     savingExternalSource.value ||
     testingExternalSource.value ||

@@ -65,6 +65,64 @@ export interface ImageStorageTargetTestResult {
   error?: string | null
 }
 
+export interface ImagebedSettings {
+  enabled: boolean
+  base_url: string
+  api_path: string
+  token: string
+  has_token?: boolean
+  public_base: string
+  max_mb: number
+  retention_hours: number
+  cleanup_interval_minutes: number
+  timeout_seconds: number
+}
+
+export interface ImagebedSettingsInput {
+  enabled?: boolean
+  base_url: string
+  api_path: string
+  /** 留空（不传）表示保持后端已保存的令牌不变 */
+  token?: string
+  public_base: string
+  max_mb: number
+  retention_hours: number
+  cleanup_interval_minutes: number
+  timeout_seconds: number
+}
+
+export interface ImagebedTestResult {
+  ok: boolean
+  latency_ms?: number | null
+  storage?: boolean | null
+  php?: string
+  formats?: string[]
+  message?: string
+}
+
+export interface ImagebedUsageByDay {
+  date: string
+  count: number
+  bytes: number
+}
+
+export interface ImagebedUsage {
+  images: number
+  thumbs: number
+  total_files: number
+  total_bytes: number
+  total_mb: number
+  oldest_at: string | null
+  newest_at: string | null
+  by_day: ImagebedUsageByDay[]
+}
+
+export interface ImagebedCleanupResult {
+  removed: number
+  freed_mb: number
+  after: Partial<ImagebedUsage> | null
+}
+
 export interface RetentionCleanupRequest {
   log_retention_hours?: number
   image_retention_hours?: number
@@ -250,6 +308,30 @@ export const settingsApi = {
   testImageStorageTarget: (targetId: string) =>
     apiClient.post<Record<string, never>, { result: ImageStorageTargetTestResult }>(
       `/api/image-storage/r2/targets/${encodeURIComponent(targetId)}/test`,
+      {},
+    ),
+
+  getImagebedSettings: () =>
+    apiClient.get<never, ImagebedSettings>('/api/image-storage/imagebed/settings'),
+
+  saveImagebedSettings: (payload: ImagebedSettingsInput) =>
+    apiClient.put<ImagebedSettingsInput, ImagebedSettings>(
+      '/api/image-storage/imagebed/settings',
+      payload,
+    ),
+
+  testImagebed: () =>
+    apiClient.post<Record<string, never>, ImagebedTestResult>(
+      '/api/image-storage/imagebed/test',
+      {},
+    ),
+
+  getImagebedUsage: () =>
+    apiClient.get<never, ImagebedUsage>('/api/image-storage/imagebed/usage'),
+
+  runImagebedCleanup: () =>
+    apiClient.post<Record<string, never>, ImagebedCleanupResult>(
+      '/api/image-storage/imagebed/cleanup',
       {},
     ),
 

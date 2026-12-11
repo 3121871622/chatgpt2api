@@ -26,6 +26,7 @@ from services.hardware_profile import TIER_SEEDED_FLAG, tier_default_updates
 from services.homepage_service import homepage_service
 from services.admin_auth_service import admin_auth_service
 from services.image_task_service import image_task_service
+from services.image_storage_service import start_imagebed_cleanup_scheduler
 from services.account_governance_service import account_governance_service
 from services.admission import admission_gate, resolve_base_limit
 from services.account_cleanup_service import start_account_cleanup_scheduler
@@ -222,6 +223,7 @@ def create_app() -> FastAPI:
         thread = start_account_lifecycle_watcher(stop_event)
         cleanup_thread = start_retention_cleanup_scheduler(stop_event)
         account_cleanup_thread = start_account_cleanup_scheduler(stop_event)
+        imagebed_cleanup_thread = start_imagebed_cleanup_scheduler(stop_event)
         dashboard_metrics_thread = dashboard_metrics_service.start_refresh_scheduler(
             log_service,
             stop_event,
@@ -233,6 +235,7 @@ def create_app() -> FastAPI:
             stop_event.set()
             thread.join(timeout=1)
             account_cleanup_thread.join(timeout=1)
+            imagebed_cleanup_thread.join(timeout=1)
             dashboard_metrics_thread.join(timeout=1)
             prober.stop()
             governor().stop()

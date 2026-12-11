@@ -86,6 +86,7 @@ _MANAGED_TOP_LEVEL_FIELDS = (
 _SENSITIVE_PATHS = (
     ("ai_review", "api_key"),
     ("image_storage", "webdav_password"),
+    ("image_storage", "imagebed_token"),
     ("genbox_push", "push_key"),
     ("backup", "secret_access_key"),
     ("backup", "passphrase"),
@@ -138,6 +139,14 @@ def _string_list(value: object) -> list[str]:
 def _enum(value: object, default: str, options: set[str]) -> str:
     normalized = _text(value).lower()
     return normalized if normalized in options else default
+
+
+def _clamped_int(value: object, default: int, minimum: int, maximum: int) -> int:
+    try:
+        normalized = int(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        normalized = default
+    return max(minimum, min(maximum, normalized))
 
 
 def _deep_merge(base: Mapping[str, Any], patch: Mapping[str, Any]) -> dict[str, Any]:
@@ -287,12 +296,40 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "ai_review.model": _field_metadata(""),
     "ai_review.prompt": _field_metadata(""),
     "image_storage.enabled": _field_metadata(False),
-    "image_storage.mode": _field_metadata("local", options=("local", "webdav", "both", "r2")),
+    "image_storage.mode": _field_metadata(
+        "local",
+        options=("local", "webdav", "both", "r2", "imagebed"),
+    ),
     "image_storage.webdav_url": _field_metadata(""),
     "image_storage.webdav_username": _field_metadata(""),
     "image_storage.webdav_password": _field_metadata("", sensitive=True),
     "image_storage.webdav_root_path": _field_metadata(DEFAULT_IMAGE_STORAGE["webdav_root_path"]),
     "image_storage.public_base_url": _field_metadata(""),
+    "image_storage.imagebed_base_url": _field_metadata(""),
+    "image_storage.imagebed_api_path": _field_metadata(
+        DEFAULT_IMAGE_STORAGE["imagebed_api_path"]
+    ),
+    "image_storage.imagebed_token": _field_metadata("", sensitive=True),
+    "image_storage.imagebed_public_base": _field_metadata(""),
+    "image_storage.imagebed_max_mb": _field_metadata(0, min=0, max=10_485_760, unit="MB"),
+    "image_storage.imagebed_retention_hours": _field_metadata(
+        0,
+        min=0,
+        max=87_600,
+        unit="hours",
+    ),
+    "image_storage.imagebed_cleanup_interval_minutes": _field_metadata(
+        int(DEFAULT_IMAGE_STORAGE["imagebed_cleanup_interval_minutes"]),
+        min=5,
+        max=10_080,
+        unit="minutes",
+    ),
+    "image_storage.imagebed_timeout_seconds": _field_metadata(
+        int(DEFAULT_IMAGE_STORAGE["imagebed_timeout_seconds"]),
+        min=5,
+        max=300,
+        unit="seconds",
+    ),
     "genbox_push.enabled": _field_metadata(False),
     "genbox_push.base_url": _field_metadata(""),
     "genbox_push.source_id": _field_metadata(""),
@@ -621,7 +658,11 @@ class SettingsManagementService:
             ),
             image_storage=ImageStorageSettings(
                 enabled=_bool(image_storage.get("enabled"), False),
-                mode=_enum(image_storage.get("mode"), "local", {"local", "webdav", "both", "r2"}),
+                mode=_enum(
+                    image_storage.get("mode"),
+                    "local",
+                    {"local", "webdav", "both", "r2", "imagebed"},
+                ),
                 webdav_url=_url(image_storage.get("webdav_url")),
                 webdav_username=_text(image_storage.get("webdav_username")),
                 webdav_password="",
@@ -631,6 +672,41 @@ class SettingsManagementService:
                     or str(DEFAULT_IMAGE_STORAGE["webdav_root_path"])
                 ),
                 public_base_url=_url(image_storage.get("public_base_url")),
+                imagebed_base_url=_url(image_storage.get("imagebed_base_url")),
+                imagebed_api_path=(
+                    _text(
+                        image_storage.get("imagebed_api_path"),
+                        str(DEFAULT_IMAGE_STORAGE["imagebed_api_path"]),
+                    )
+                    or str(DEFAULT_IMAGE_STORAGE["imagebed_api_path"])
+                ),
+                imagebed_token="",
+                has_imagebed_token=bool(_text(stored_image_storage.get("imagebed_token"))),
+                imagebed_public_base=_url(image_storage.get("imagebed_public_base")),
+                imagebed_max_mb=_clamped_int(
+                    image_storage.get("imagebed_max_mb"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_max_mb"]),
+                    0,
+                    10_485_760,
+                ),
+                imagebed_retention_hours=_clamped_int(
+                    image_storage.get("imagebed_retention_hours"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_retention_hours"]),
+                    0,
+                    87_600,
+                ),
+                imagebed_cleanup_interval_minutes=_clamped_int(
+                    image_storage.get("imagebed_cleanup_interval_minutes"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_cleanup_interval_minutes"]),
+                    5,
+                    10_080,
+                ),
+                imagebed_timeout_seconds=_clamped_int(
+                    image_storage.get("imagebed_timeout_seconds"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_timeout_seconds"]),
+                    5,
+                    300,
+                ),
             ),
             genbox_push=GenBoxPushSettings(
                 enabled=_bool(genbox_push.get("enabled"), False),

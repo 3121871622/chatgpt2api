@@ -53,6 +53,7 @@ const settingsOptionLabels: Record<string, Record<string, string>> = {
     webdav: '仅 WebDAV',
     both: '本地 + WebDAV',
     r2: 'Cloudflare R2',
+    imagebed: '自建 PHP 图床',
   },
   'backup.include': {
     image_tasks: '图片任务记录',

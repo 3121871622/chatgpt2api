@@ -129,7 +129,7 @@ class DashboardRangeView(BaseModel):
 
 class DashboardImageStorageView(BaseModel):
     enabled: bool
-    mode: Literal["local", "webdav", "both", "r2"]
+    mode: Literal["local", "webdav", "both", "r2", "imagebed"]
     status: Literal["not_checked"]
     available: bool | None
     image_count: int | None
