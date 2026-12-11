@@ -7,6 +7,27 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.51] 2026-12-12 01:45
+
+图床上传 worker 并发化：消化 1.9.50 单线程上传造成的 pending 队列堆积。
+
+### 背景（实测）
+
+- 1.9.50 上线后出图时长已恢复到 20-27s，但单线程上传 worker 只有 ~7 张/分钟，而高峰期出图 ~28 张/分钟，`imagebed_pending` 队列持续堆积，图库 URL 切换滞后。
+- 运营机→图床实测：单流 329KB 上传 18.0s（~18KB/s）；**8 个并发上传 2.63MB 只用 25.1s（聚合 ~105KB/s，约 5.8 倍单流）**，并发能线性提升吞吐。
+
+### 改动
+
+- 新增配置 `imagebed_upload_concurrency`（默认 4，范围 1-16，`/api/settings` 可读写，运行中调大 ≤60s 自动扩容，调小需重启）。
+- `start_imagebed_upload_worker` 改为启动 N 个 daemon 线程共享同一 due-time 堆队列；幂等启动、`stop` 全部 join。
+- 多线程安全：新增 `_imagebed_upload_inflight` 集合，同一 rel 永不并发重复上传；重试退避在释放 in-flight 后统一调度；索引更新仍走原有锁。
+
+### 验证
+
+- 全量测试 829 passed, 1 skipped（新增 3 个并发用例，含 Barrier 证明 3 worker 真并发、同 rel 不重复上传、扩容复用与 stop join）。
+- 真客户端并发冒烟：concurrency=4 时 8 张图保存 103ms 全部返回本地 URL，后台 8 个并发上传全部成功且 URL 唯一（max_parallel=4，0.88s vs 串行 2.4s）。
+- 生产验证：上线后 `imagebed_async_upload_done` 每分钟数量应明显上升、`imagebed_pending` 回落、图库 `storage=imagebed` 占比提升。
+
 ## [1.9.50] 2026-12-12 01:15
 
 修复 1.9.49 图床同步上传导致的出图延迟回归：图床上传改为异步 + 投递副本压缩，出图不再等待图床。

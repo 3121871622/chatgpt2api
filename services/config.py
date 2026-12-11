@@ -79,6 +79,9 @@ DEFAULT_IMAGE_STORAGE = {
     "imagebed_async_upload": True,
     "imagebed_delivery_max_edge": 2048,
     "imagebed_delivery_quality": 88,
+    # Parallel upload workers (1.9.51): per-stream throughput to the image bed is
+    # latency-bound, aggregated throughput scales with concurrency.
+    "imagebed_upload_concurrency": 4,
 }
 
 DEFAULT_GENBOX_PUSH = {
@@ -301,6 +304,12 @@ def _normalize_image_storage_settings(value: object) -> dict[str, object]:
             int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
             50,
             100,
+        ),
+        "imagebed_upload_concurrency": _normalize_imagebed_int(
+            source.get("imagebed_upload_concurrency"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
+            1,
+            16,
         ),
         # Retained only for migrating the pre-target single R2 configuration.
         "r2_account_id": str(source.get("r2_account_id") or "").strip(),

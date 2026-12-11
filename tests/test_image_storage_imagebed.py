@@ -18,7 +18,7 @@ from __future__ import annotations
 import io
 import os
 import time
-from threading import Event
+from threading import Barrier, Event, Lock
 
 import pytest
 from PIL import Image
@@ -109,11 +109,16 @@ class FakeImagebedClient:
     stats_payload: dict[str, object] = {}
     cleanup_payload: dict[str, object] = {}
     # Async-worker controls: fail the next N uploads, pause an upload until the
-    # test releases it, and expose how many attempts the worker made.
+    # test releases it, synchronise N parallel uploads on a barrier, and expose
+    # how many attempts / how much concurrency the workers produced.
     upload_failures_remaining = 0
     upload_started: Event | None = None
     upload_release: Event | None = None
+    concurrent_barrier: Barrier | None = None
     upload_attempts = 0
+    active_uploads = 0
+    max_concurrent_uploads = 0
+    _concurrency_lock = Lock()
 
     def __init__(self, settings=None, *, timeout=None) -> None:  # noqa: ANN001
         self.settings = dict(settings or {})
@@ -124,19 +129,33 @@ class FakeImagebedClient:
         FakeImagebedClient.instances.append(self)
 
     def upload_bytes(self, data: bytes, filename: str = "image.png", mime: str = "image/png"):
-        FakeImagebedClient.upload_attempts += 1
-        if FakeImagebedClient.upload_started is not None:
-            FakeImagebedClient.upload_started.set()
-        release = FakeImagebedClient.upload_release
-        if release is not None and not release.wait(10.0):
-            raise ImagebedError("测试未放行上传")
-        if FakeImagebedClient.upload_failures_remaining > 0:
-            FakeImagebedClient.upload_failures_remaining -= 1
-            raise FakeImagebedClient.upload_error or ImagebedError("图床服务不可用")
-        if FakeImagebedClient.upload_error is not None:
-            raise FakeImagebedClient.upload_error
-        self.uploads.append((bytes(data), filename, mime))
-        return dict(FakeImagebedClient.upload_payload)
+        with FakeImagebedClient._concurrency_lock:
+            FakeImagebedClient.upload_attempts += 1
+            FakeImagebedClient.active_uploads += 1
+            FakeImagebedClient.max_concurrent_uploads = max(
+                FakeImagebedClient.max_concurrent_uploads,
+                FakeImagebedClient.active_uploads,
+            )
+        try:
+            if FakeImagebedClient.upload_started is not None:
+                FakeImagebedClient.upload_started.set()
+            barrier = FakeImagebedClient.concurrent_barrier
+            if barrier is not None:
+                # Proves N workers reached the upload concurrently.
+                barrier.wait(timeout=10.0)
+            release = FakeImagebedClient.upload_release
+            if release is not None and not release.wait(10.0):
+                raise ImagebedError("测试未放行上传")
+            if FakeImagebedClient.upload_failures_remaining > 0:
+                FakeImagebedClient.upload_failures_remaining -= 1
+                raise FakeImagebedClient.upload_error or ImagebedError("图床服务不可用")
+            if FakeImagebedClient.upload_error is not None:
+                raise FakeImagebedClient.upload_error
+            self.uploads.append((bytes(data), filename, mime))
+            return dict(FakeImagebedClient.upload_payload)
+        finally:
+            with FakeImagebedClient._concurrency_lock:
+                FakeImagebedClient.active_uploads -= 1
 
     def health(self):
         if FakeImagebedClient.health_error is not None:
@@ -176,7 +195,10 @@ def _reset_fake(cls: type[FakeImagebedClient]) -> None:
     cls.upload_failures_remaining = 0
     cls.upload_started = None
     cls.upload_release = None
+    cls.concurrent_barrier = None
     cls.upload_attempts = 0
+    cls.active_uploads = 0
+    cls.max_concurrent_uploads = 0
     cls.upload_payload = {
         "id": "img-1",
         "url": "https://image.317ak.com/GPT/uploads/2026/12/11/x.png",
@@ -279,6 +301,7 @@ def async_imagebed_store(monkeypatch):
             "imagebed_async_upload": True,
             "imagebed_delivery_max_edge": 400,
             "imagebed_delivery_quality": 80,
+            "imagebed_upload_concurrency": 2,
         }
     )
     monkeypatch.setattr(config, "get_image_storage_settings", lambda: dict(state))
@@ -616,6 +639,8 @@ def test_config_normalizes_imagebed_defaults() -> None:
     assert normalized["imagebed_async_upload"] is True
     assert normalized["imagebed_delivery_max_edge"] == 2048
     assert normalized["imagebed_delivery_quality"] == 88
+    # 1.9.51 parallel upload workers.
+    assert normalized["imagebed_upload_concurrency"] == 4
 
 
 def test_config_clamps_imagebed_numbers() -> None:
@@ -632,6 +657,7 @@ def test_config_clamps_imagebed_numbers() -> None:
             "imagebed_async_upload": "off",
             "imagebed_delivery_max_edge": -1,
             "imagebed_delivery_quality": 999,
+            "imagebed_upload_concurrency": 0,
         }
     )
     assert normalized["imagebed_max_mb"] == 0
@@ -641,6 +667,7 @@ def test_config_clamps_imagebed_numbers() -> None:
     assert normalized["imagebed_async_upload"] is False
     assert normalized["imagebed_delivery_max_edge"] == 0
     assert normalized["imagebed_delivery_quality"] == 100
+    assert normalized["imagebed_upload_concurrency"] == 1
 
     clamped_low = _normalize_image_storage_settings(
         {
@@ -651,11 +678,13 @@ def test_config_clamps_imagebed_numbers() -> None:
             "imagebed_async_upload": "on",
             "imagebed_delivery_max_edge": 99_999,
             "imagebed_delivery_quality": 10,
+            "imagebed_upload_concurrency": 99,
         }
     )
     assert clamped_low["imagebed_async_upload"] is True
     assert clamped_low["imagebed_delivery_max_edge"] == 16_384
     assert clamped_low["imagebed_delivery_quality"] == 50
+    assert clamped_low["imagebed_upload_concurrency"] == 16
 
 
 def test_config_resets_imagebed_mode_when_disabled() -> None:
@@ -699,6 +728,9 @@ def test_contracts_accept_imagebed_mode() -> None:
     assert patch.imagebed_async_upload is True
     assert patch.imagebed_delivery_max_edge == 2048
     assert patch.imagebed_delivery_quality == 88
+    assert patch.imagebed_upload_concurrency == 4
+    with_concurrency = ImageStoragePatch(imagebed_upload_concurrency=8)
+    assert with_concurrency.imagebed_upload_concurrency == 8
     settings_patch = ImagebedSettingsPatch(
         enabled=True,
         base_url="https://image.317ak.com",
@@ -718,6 +750,10 @@ def test_contracts_accept_imagebed_mode() -> None:
         ImageStoragePatch(imagebed_delivery_quality=49)
     with pytest.raises(ValueError):
         ImageStoragePatch(imagebed_delivery_max_edge=16_385)
+    with pytest.raises(ValueError):
+        ImageStoragePatch(imagebed_upload_concurrency=0)
+    with pytest.raises(ValueError):
+        ImageStoragePatch(imagebed_upload_concurrency=17)
 
 
 def test_settings_management_exposes_async_imagebed_fields() -> None:
@@ -731,6 +767,11 @@ def test_settings_management_exposes_async_imagebed_fields() -> None:
     assert quality["default"] == 88
     assert quality["min"] == 50
     assert quality["max"] == 100
+    concurrency = _FIELD_SPECS["image_storage.imagebed_upload_concurrency"]
+    assert concurrency["default"] == 4
+    assert concurrency["min"] == 1
+    assert concurrency["max"] == 16
+    assert concurrency["unit"] == "个"
 
 
 # ---------------------------------------------------------------------------
@@ -876,13 +917,18 @@ def test_cleanup_scheduler_respects_stop_before_first_run() -> None:
 
 def test_cleanup_scheduler_startup_also_starts_async_upload_worker() -> None:
     """The app lifespan only calls this factory: it must start the uploader."""
+    image_storage_service.stop_imagebed_upload_worker()
     stop_event = Event()
     thread = start_imagebed_cleanup_scheduler(stop_event, startup_delay_secs=30.0)
     try:
-        worker = image_storage_service._imagebed_upload_thread
-        assert worker is not None
-        assert worker.is_alive()
-        assert worker.name == "imagebed-upload-worker"
+        desired = image_storage_service._imagebed_upload_concurrency()
+        workers = [
+            worker
+            for worker in image_storage_service._imagebed_upload_threads
+            if worker.is_alive()
+        ]
+        assert len(workers) == desired
+        assert all(worker.name == "imagebed-upload-worker" for worker in workers)
     finally:
         stop_event.set()
         thread.join(timeout=5)
@@ -1137,9 +1183,88 @@ def test_async_uploaded_item_keeps_imagebed_storage_and_local_fallback(
     assert image_local_path(stored.rel).is_file()
 
 
-def test_async_worker_start_is_idempotent(async_service) -> None:
+def test_async_worker_start_is_idempotent(async_service, async_imagebed_store) -> None:
+    assert async_imagebed_store["imagebed_upload_concurrency"] == 2
     first = async_service.start_imagebed_upload_worker()
     second = async_service.start_imagebed_upload_worker()
-    assert first is second
+    assert len(first) == 2
+    assert first == second
+    assert len({id(thread) for thread in second}) == 2
+    assert all(thread.is_alive() for thread in second)
     async_service.stop_imagebed_upload_worker()
-    assert not first.is_alive()
+    assert not any(thread.is_alive() for thread in second)
+
+
+# ---------------------------------------------------------------------------
+# worker concurrency (1.9.51)
+# ---------------------------------------------------------------------------
+
+
+def test_async_upload_concurrency_config_is_read(async_service, async_imagebed_store) -> None:
+    async_imagebed_store["imagebed_upload_concurrency"] = 1
+    threads = async_service.start_imagebed_upload_worker()
+    assert len(threads) == 1
+
+    # Raising the setting at runtime reconciles the pool without a restart.
+    async_imagebed_store["imagebed_upload_concurrency"] = 3
+    scaled = async_service.start_imagebed_upload_worker()
+    assert len(scaled) == 3
+    assert scaled[:1] == threads  # the first worker is reused, not restarted
+    assert all(thread.is_alive() for thread in scaled)
+
+    async_service.stop_imagebed_upload_worker()
+    assert not any(thread.is_alive() for thread in scaled)
+
+
+def test_async_parallel_uploads_use_multiple_workers(
+    async_service,
+    async_imagebed_store,
+    fake_imagebed,
+) -> None:
+    async_imagebed_store["imagebed_upload_concurrency"] = 3
+    # Three workers must reach upload_bytes simultaneously; the barrier only
+    # releases when all three are inside the fake client.
+    fake_imagebed.concurrent_barrier = Barrier(3)
+    try:
+        async_service.start_imagebed_upload_worker()
+        stored = [
+            async_service.save(_png_bytes((201, 101))),
+            async_service.save(_png_bytes((202, 102))),
+            async_service.save(_png_bytes((203, 103))),
+        ]
+        assert _wait_until(
+            lambda: all(
+                _index_item(async_service, image.rel).get("imagebed") is True
+                for image in stored
+            ),
+            timeout=15.0,
+        )
+    finally:
+        fake_imagebed.concurrent_barrier = None
+
+    uploads = _uploaded_files(fake_imagebed)
+    assert len(uploads) == 3
+    assert len({filename for _, filename, _ in uploads}) == 3  # no duplicate upload
+    assert fake_imagebed.upload_attempts == 3
+    assert fake_imagebed.max_concurrent_uploads >= 3
+
+
+def test_async_same_rel_is_not_uploaded_concurrently(uploading_service, fake_imagebed) -> None:
+    fake_imagebed.upload_started = Event()
+    fake_imagebed.upload_release = Event()
+    stored = uploading_service.save(_png_bytes((77, 61)))
+
+    assert fake_imagebed.upload_started.wait(10.0) is True
+    # While one worker holds the asset, neither an explicit enqueue nor the
+    # periodic pending scan may hand it to another worker.
+    assert stored.rel in uploading_service._imagebed_upload_inflight
+    assert uploading_service._enqueue_imagebed_upload(stored.rel) is False
+    assert uploading_service._requeue_pending_imagebed_uploads() == 0
+    assert _index_item(uploading_service, stored.rel).get("imagebed_pending") is True
+
+    fake_imagebed.upload_release.set()
+    assert _wait_until(
+        lambda: _index_item(uploading_service, stored.rel).get("imagebed") is True
+    )
+    assert fake_imagebed.upload_attempts == 1
+

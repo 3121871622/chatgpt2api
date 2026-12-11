@@ -416,14 +416,19 @@ class ImageStorageService:
         self._item_lock_dir = index_file.with_suffix(index_file.suffix + ".item-locks")
         self._sync_file_lock = index_file.with_suffix(index_file.suffix + ".sync.lock")
         self._remote_delete_file = index_file.with_suffix(index_file.suffix + ".remote-deletes.json")
-        # Async image-bed upload state.  A single daemon worker drains a
-        # due-time heap; ``_imagebed_upload_scheduled`` keeps the same asset
-        # from being queued twice while an attempt is in flight.
+        # Async image-bed upload state.  ``imagebed_upload_concurrency`` daemon
+        # workers drain one shared due-time heap.  ``_imagebed_upload_scheduled``
+        # holds assets queued in the heap and ``_imagebed_upload_inflight`` the
+        # ones a worker is currently uploading, so the same asset is never
+        # queued or uploaded twice concurrently (the slow link makes duplicate
+        # uploads expensive).
         self._imagebed_upload_condition = Condition()
         self._imagebed_upload_heap: list[tuple[float, int, str]] = []
         self._imagebed_upload_scheduled: set[str] = set()
+        self._imagebed_upload_inflight: set[str] = set()
         self._imagebed_upload_sequence = 0
-        self._imagebed_upload_thread: Thread | None = None
+        self._imagebed_upload_threads: list[Thread] = []
+        self._imagebed_upload_next_worker_index = 0
         self._imagebed_upload_stop = Event()
         self._imagebed_upload_external_stop: Event | None = None
 
@@ -2288,35 +2293,72 @@ class ImageStorageService:
     # ------------------------------------------------------------------
     # Async image-bed upload worker (mode == "imagebed")
     # ------------------------------------------------------------------
-    def start_imagebed_upload_worker(self, stop_event: Event | None = None) -> Thread:
-        """Start the daemon that pushes ``imagebed_pending`` assets.
+    def _imagebed_upload_concurrency(self) -> int:
+        """Configured number of concurrent image-bed upload workers (1..16)."""
+        settings = self.settings()
+        return _setting_int(
+            settings,
+            "imagebed_upload_concurrency",
+            int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
+            1,
+            16,
+        )
 
-        Idempotent: the cleanup scheduler startup, a settings save and the
-        first async ``save`` may all call it.  The first loop iteration scans
-        the index so a restart resumes uploads that were queued before the
-        process went down.
+    def _start_missing_imagebed_upload_workers_locked(self) -> list[Thread]:
+        """Start workers up to the configured concurrency.
+
+        The caller must hold ``_imagebed_upload_condition``.
+        """
+        alive = [thread for thread in self._imagebed_upload_threads if thread.is_alive()]
+        self._imagebed_upload_threads = alive
+        desired = self._imagebed_upload_concurrency()
+        for _ in range(max(0, desired - len(alive))):
+            self._imagebed_upload_next_worker_index += 1
+            worker_index = self._imagebed_upload_next_worker_index
+            thread = Thread(
+                target=self._imagebed_upload_worker_loop,
+                args=(worker_index,),
+                name="imagebed-upload-worker",
+                daemon=True,
+            )
+            self._imagebed_upload_threads.append(thread)
+            thread.start()
+        return list(self._imagebed_upload_threads)
+
+    def start_imagebed_upload_worker(self, stop_event: Event | None = None) -> list[Thread]:
+        """Start/reconcile the daemon workers that push pending assets.
+
+        ``imagebed_upload_concurrency`` (default 4) workers share one due-time
+        heap, so uploads run in parallel and scale with the aggregated
+        international bandwidth measured on the operation box.  The call is
+        idempotent: existing live workers are kept and only the missing ones are
+        started, so the cleanup scheduler startup, ``sync_all`` and the periodic
+        scan can all call it safely.  Each worker's first loop iteration scans
+        the index, which is what makes a restart resume pending uploads.
+
+        Returns the list of current worker threads.
         """
         with self._imagebed_upload_condition:
             if stop_event is not None:
                 self._imagebed_upload_external_stop = stop_event
-            thread = self._imagebed_upload_thread
-            if thread is not None and thread.is_alive():
-                return thread
             self._imagebed_upload_stop.clear()
-            thread = Thread(
-                target=self._imagebed_upload_worker_loop,
-                name="imagebed-upload-worker",
-                daemon=True,
-            )
-            self._imagebed_upload_thread = thread
-            thread.start()
-            return thread
+            return self._start_missing_imagebed_upload_workers_locked()
+
+    def _reconcile_imagebed_upload_workers(self) -> None:
+        """Scale the pool while running; never resurrects a stopped pool.
+
+        Called from each worker's periodic scan so raising
+        ``imagebed_upload_concurrency`` takes effect without a restart.  A
+        shrinking value only takes effect after a restart (extra workers keep
+        draining the shared queue).
+        """
+        with self._imagebed_upload_condition:
+            if self._imagebed_upload_should_stop():
+                return
+            self._start_missing_imagebed_upload_workers_locked()
 
     def _ensure_imagebed_upload_worker(self) -> None:
         """Lazy safety net so a pending asset is never uploaded by nobody."""
-        thread = self._imagebed_upload_thread
-        if thread is not None and thread.is_alive():
-            return
         try:
             self.start_imagebed_upload_worker()
         except Exception as exc:  # noqa: BLE001 - generation must not fail here
@@ -2329,9 +2371,10 @@ class ImageStorageService:
         with self._imagebed_upload_condition:
             self._imagebed_upload_stop.set()
             self._imagebed_upload_condition.notify_all()
-            thread = self._imagebed_upload_thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=max(0.0, float(timeout)))
+            threads = list(self._imagebed_upload_threads)
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=max(0.0, float(timeout)))
 
     def _imagebed_upload_should_stop(self) -> bool:
         external = self._imagebed_upload_external_stop
@@ -2345,7 +2388,10 @@ class ImageStorageService:
         except HTTPException:
             return False
         with self._imagebed_upload_condition:
-            if safe_rel in self._imagebed_upload_scheduled:
+            if (
+                safe_rel in self._imagebed_upload_scheduled
+                or safe_rel in self._imagebed_upload_inflight
+            ):
                 return False
             self._imagebed_upload_sequence += 1
             heappush(
@@ -2367,6 +2413,11 @@ class ImageStorageService:
                 if self._imagebed_upload_heap and self._imagebed_upload_heap[0][0] <= now:
                     _, _, rel = heappop(self._imagebed_upload_heap)
                     self._imagebed_upload_scheduled.discard(rel)
+                    if rel in self._imagebed_upload_inflight:
+                        # Defensive: the in-flight guard already filters out
+                        # duplicate enqueues, never hand one asset to two workers.
+                        continue
+                    self._imagebed_upload_inflight.add(rel)
                     return rel
                 wait_seconds = IMAGEBED_UPLOAD_IDLE_WAIT_SECS
                 if self._imagebed_upload_heap:
@@ -2377,7 +2428,32 @@ class ImageStorageService:
                 self._imagebed_upload_condition.wait(wait_seconds)
             return None
 
-    def _imagebed_upload_worker_loop(self) -> None:
+    def _finish_imagebed_upload_job(
+        self,
+        rel: str,
+        retry_delay: float | None,
+    ) -> None:
+        """Release the in-flight slot and schedule the failure retry, if any.
+
+        Both happen under one condition acquisition so a periodic scan cannot
+        enqueue the asset in the window between the two.
+        """
+        with self._imagebed_upload_condition:
+            self._imagebed_upload_inflight.discard(rel)
+            if retry_delay is not None and rel not in self._imagebed_upload_scheduled:
+                self._imagebed_upload_sequence += 1
+                heappush(
+                    self._imagebed_upload_heap,
+                    (
+                        time.monotonic() + max(0.0, float(retry_delay)),
+                        self._imagebed_upload_sequence,
+                        rel,
+                    ),
+                )
+                self._imagebed_upload_scheduled.add(rel)
+            self._imagebed_upload_condition.notify_all()
+
+    def _imagebed_upload_worker_loop(self, worker_index: int) -> None:
         next_scan_at = 0.0
         while not self._imagebed_upload_should_stop():
             if time.monotonic() >= next_scan_at:
@@ -2386,20 +2462,28 @@ class ImageStorageService:
                 except Exception as exc:  # noqa: BLE001 - worker must survive
                     logger.error({
                         "event": "imagebed_upload_scan_failed",
+                        "worker_index": worker_index,
                         "error": (str(exc) or exc.__class__.__name__)[:500],
                     })
+                # Reconcile the pool while running so raising
+                # imagebed_upload_concurrency takes effect without a restart.
+                self._reconcile_imagebed_upload_workers()
                 next_scan_at = time.monotonic() + IMAGEBED_UPLOAD_PENDING_SCAN_SECS
             rel = self._next_imagebed_upload_job()
             if rel is None:
                 continue
+            retry_delay: float | None = None
             try:
-                self._process_imagebed_upload(rel)
+                retry_delay = self._process_imagebed_upload(rel)
             except Exception as exc:  # noqa: BLE001 - one asset cannot kill the worker
                 logger.error({
                     "event": "imagebed_upload_worker_error",
+                    "worker_index": worker_index,
                     "rel": rel,
                     "error": (str(exc) or exc.__class__.__name__)[:500],
                 })
+            finally:
+                self._finish_imagebed_upload_job(rel, retry_delay)
 
     def _requeue_pending_imagebed_uploads(self) -> int:
         """Queue every index item still flagged ``imagebed_pending``."""
@@ -2437,13 +2521,17 @@ class ImageStorageService:
                 items[rel] = item
                 self._save_index(items)
 
-    def _process_imagebed_upload(self, rel: str) -> None:
-        """Upload the delivery copy for one pending asset (worker task)."""
+    def _process_imagebed_upload(self, rel: str) -> float | None:
+        """Upload the delivery copy for one pending asset (worker task).
+
+        Returns the retry backoff (seconds) when the attempt failed and must be
+        rescheduled, ``None`` when there is nothing left to do for ``rel``.
+        """
         settings = self.settings()
         if _clean(settings.get("mode")) != "imagebed":
             # Leave the item pending: the periodic scan picks it up again once
             # the operator re-enables the image bed.
-            return
+            return None
         generation = ""
         attempts_before = 0
         payload = b""
@@ -2452,7 +2540,7 @@ class ImageStorageService:
             with self._index_guard():
                 item = self._load_clean_index().get(rel)
             if not isinstance(item, dict) or not item.get("imagebed_pending"):
-                return
+                return None
             if item.get("imagebed") or _clean(item.get("imagebed_id")):
                 already_uploaded = True
             else:
@@ -2464,14 +2552,13 @@ class ImageStorageService:
                     payload = b""
         if already_uploaded:
             self._clear_imagebed_pending(rel)
-            return
+            return None
         if not payload:
-            self._record_imagebed_upload_failure(
+            return self._record_imagebed_upload_failure(
                 rel,
                 "本地原图不存在或读取失败",
                 attempts_before,
             )
-            return
 
         max_edge, quality = imagebed_delivery_settings(settings)
         delivery_payload, delivery_extension = build_imagebed_delivery_copy(
@@ -2495,25 +2582,26 @@ class ImageStorageService:
             if not _clean(meta.get("url")):
                 raise ImagebedError("图床返回数据缺少公开访问地址")
         except Exception as exc:  # noqa: BLE001 - scheduled retry below
-            self._record_imagebed_upload_failure(
+            return self._record_imagebed_upload_failure(
                 rel,
                 str(exc) or exc.__class__.__name__,
                 attempts_before,
             )
-            return
         self._apply_imagebed_upload_success(rel, generation, meta)
+        return None
 
     def _record_imagebed_upload_failure(
         self,
         rel: str,
         error: str,
         attempts_before: int,
-    ) -> None:
+    ) -> float | None:
         """Record a failed attempt, retry with backoff, or give up on the bed.
 
         The local original always stays; only the ``imagebed_pending`` flag is
         removed once the retry budget (initial attempt + three retries with
-        30/120/300s backoff) is exhausted.
+        30/120/300s backoff) is exhausted.  Returns the retry delay for the
+        caller to reschedule (``None`` = gave up / nothing to schedule).
         """
         attempts = max(0, _to_int(attempts_before)) + 1
         retry_index = attempts - 1
@@ -2526,7 +2614,7 @@ class ImageStorageService:
                 items = self._load_clean_index()
                 item = items.get(rel)
                 if not isinstance(item, dict) or not item.get("imagebed_pending"):
-                    return
+                    return None
                 updated = {
                     **item,
                     "imagebed_error": str(error or "")[:512],
@@ -2558,8 +2646,7 @@ class ImageStorageService:
             "retry_in_seconds": retry_delay,
             "error": str(error or "")[:500],
         })
-        if retry_delay is not None:
-            self._enqueue_imagebed_upload(rel, retry_delay)
+        return retry_delay
 
     def _apply_imagebed_upload_success(
         self,
@@ -2785,11 +2872,13 @@ IMAGEBED_CLEANUP_STARTUP_DELAY_SECS = 120.0
 IMAGEBED_CLEANUP_STOP_TICK_SECS = 5.0
 
 
-def start_imagebed_upload_worker(stop_event: Event | None = None) -> Thread:
-    """Start the process-wide async image-bed upload worker (idempotent).
+def start_imagebed_upload_worker(stop_event: Event | None = None) -> list[Thread]:
+    """Start/reconcile the process-wide async image-bed upload workers.
 
-    The worker rescans ``imagebed_pending`` index entries on startup, so a
-    process restart resumes uploads that were queued before the shutdown.
+    ``imagebed_upload_concurrency`` workers share one queue; the call is
+    idempotent and only starts the missing threads.  Each worker rescans
+    ``imagebed_pending`` index entries on startup, so a process restart resumes
+    uploads that were queued before the shutdown.
     """
     return image_storage_service.start_imagebed_upload_worker(stop_event)
 

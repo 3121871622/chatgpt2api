@@ -344,6 +344,12 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
         min=50,
         max=100,
     ),
+    "image_storage.imagebed_upload_concurrency": _field_metadata(
+        int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
+        min=1,
+        max=16,
+        unit="个",
+    ),
     "genbox_push.enabled": _field_metadata(False),
     "genbox_push.base_url": _field_metadata(""),
     "genbox_push.source_id": _field_metadata(""),
@@ -736,6 +742,12 @@ class SettingsManagementService:
                     int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
                     50,
                     100,
+                ),
+                imagebed_upload_concurrency=_clamped_int(
+                    image_storage.get("imagebed_upload_concurrency"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
+                    1,
+                    16,
                 ),
             ),
             genbox_push=GenBoxPushSettings(

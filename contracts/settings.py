@@ -79,6 +79,10 @@ class _ImageStorageFields(_StrictModel):
     imagebed_async_upload: bool = True
     imagebed_delivery_max_edge: int = Field(default=2048, ge=0, le=16_384)
     imagebed_delivery_quality: int = Field(default=88, ge=50, le=100)
+    # Parallel upload workers.  The link to the image bed is per-stream
+    # latency-bound (~18KB/s) but scales with concurrency (~105KB/s at 8
+    # streams), so queued delivery copies are uploaded in parallel.
+    imagebed_upload_concurrency: int = Field(default=4, ge=1, le=16)
 
 
 class ImageStorageSettings(_ImageStorageFields):
