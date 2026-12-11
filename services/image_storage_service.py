@@ -5,8 +5,9 @@ import io
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from heapq import heappop, heappush
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from threading import Event, Lock, Thread
+from threading import Condition, Event, Lock, Thread
 from typing import Callable, Iterator
 from urllib.parse import quote, urlparse
 from uuid import uuid4
@@ -15,7 +16,7 @@ from curl_cffi import requests
 from fastapi import HTTPException
 from PIL import Image, ImageOps
 
-from services.config import DATA_DIR, config
+from services.config import DATA_DIR, DEFAULT_IMAGE_STORAGE, config
 from services.image_failure import ImageFailureError, image_failure
 from services.imagebed_client import (
     ImagebedClient,
@@ -39,6 +40,19 @@ IMAGE_INDEX_LOCK = Lock()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
 IMAGE_SYNC_MERGE_BATCH_SIZE = 64
 IMAGE_MUTATION_BATCH_SIZE = 16
+
+# Async PHP image-bed upload (1.9.50).  The production link to the domestic
+# image bed measured ~11-15KB/s, so uploading the original inline blew past the
+# 60s client deadline.  Generation now writes the local original only and a
+# daemon worker pushes a compressed delivery copy afterwards.
+IMAGEBED_UPLOAD_RETRY_DELAYS = (30.0, 120.0, 300.0)
+IMAGEBED_UPLOAD_MAX_RETRIES = len(IMAGEBED_UPLOAD_RETRY_DELAYS)
+IMAGEBED_UPLOAD_TIMEOUT_FLOOR = 300.0
+IMAGEBED_UPLOAD_IDLE_WAIT_SECS = 1.0
+IMAGEBED_UPLOAD_PENDING_SCAN_SECS = 60.0
+IMAGEBED_DELIVERY_MAX_EDGE_LIMIT = 16_384
+IMAGEBED_DELIVERY_QUALITY_MIN = 50
+IMAGEBED_DELIVERY_QUALITY_MAX = 100
 
 
 class ImageStorageError(RuntimeError):
@@ -76,6 +90,19 @@ class DeleteMutationResult:
 
 def _clean(value: object) -> str:
     return str(value or "").strip()
+
+
+def _normalize_bool_setting(value: object, default: bool = False) -> bool:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+        return default
+    if value is None:
+        return default
+    return bool(value)
 
 
 def _indexed_size(item: dict[str, object]) -> int:
@@ -188,6 +215,84 @@ def _image_dimensions(payload: bytes) -> tuple[int, int] | None:
             return image.size
     except Exception:
         return None
+
+
+def imagebed_delivery_settings(settings: dict[str, object]) -> tuple[int, int]:
+    """Return ``(max_edge, quality)`` for the image-bed delivery copy."""
+    max_edge = _setting_int(
+        settings,
+        "imagebed_delivery_max_edge",
+        int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_max_edge"]),
+        0,
+        IMAGEBED_DELIVERY_MAX_EDGE_LIMIT,
+    )
+    quality = _setting_int(
+        settings,
+        "imagebed_delivery_quality",
+        int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
+        IMAGEBED_DELIVERY_QUALITY_MIN,
+        IMAGEBED_DELIVERY_QUALITY_MAX,
+    )
+    return max_edge, quality
+
+
+def build_imagebed_delivery_copy(
+    payload: bytes,
+    *,
+    max_edge: int,
+    quality: int,
+) -> tuple[bytes, str]:
+    """Build the compressed WebP delivery copy for the image bed.
+
+    Returns ``(bytes, ".webp")`` on success and ``(original, "")`` when the
+    image must be delivered untouched: compression disabled (``max_edge <= 0``),
+    an animated GIF/WebP (frames would be lost), a decoding failure, or a copy
+    that is not smaller than the original.  The caller keeps the local original
+    either way, so this function never mutates the source bytes.
+    """
+    if max_edge <= 0 or not payload:
+        return payload, ""
+    try:
+        with Image.open(io.BytesIO(payload)) as image:
+            image_format = str(image.format or "").upper()
+            # Never flatten an animation (GIF / animated WebP / APNG) into a
+            # single still frame; those are delivered untouched.
+            if image_format == "GIF" or bool(getattr(image, "is_animated", False)):
+                return payload, ""
+            image.load()
+            frame = ImageOps.exif_transpose(image)
+            if frame.mode not in {"RGB", "RGBA"}:
+                has_alpha = "A" in frame.getbands() or "transparency" in frame.info
+                frame = frame.convert("RGBA" if has_alpha else "RGB")
+            frame.thumbnail((max_edge, max_edge), Image.LANCZOS)
+            output = io.BytesIO()
+            frame.save(
+                output,
+                format="WEBP",
+                quality=max(
+                    IMAGEBED_DELIVERY_QUALITY_MIN,
+                    min(IMAGEBED_DELIVERY_QUALITY_MAX, quality),
+                ),
+                method=4,
+            )
+        compressed = output.getvalue()
+    except Exception as exc:  # noqa: BLE001 - fall back to the original bytes
+        logger.warning({
+            "event": "imagebed_delivery_compress_failed",
+            "error": (str(exc) or exc.__class__.__name__)[:300],
+        })
+        return payload, ""
+    if not compressed or len(compressed) >= len(payload):
+        return payload, ""
+    return compressed, ".webp"
+
+
+def imagebed_delivery_filename(filename: str, delivery_extension: str) -> str:
+    """Name the delivery copy after the original, swapping the extension."""
+    name = Path(_clean(filename) or "image").name
+    if not delivery_extension:
+        return name
+    return f"{Path(name).stem}{delivery_extension}"
 
 
 def _is_image_rel(path: str) -> bool:
@@ -311,6 +416,16 @@ class ImageStorageService:
         self._item_lock_dir = index_file.with_suffix(index_file.suffix + ".item-locks")
         self._sync_file_lock = index_file.with_suffix(index_file.suffix + ".sync.lock")
         self._remote_delete_file = index_file.with_suffix(index_file.suffix + ".remote-deletes.json")
+        # Async image-bed upload state.  A single daemon worker drains a
+        # due-time heap; ``_imagebed_upload_scheduled`` keeps the same asset
+        # from being queued twice while an attempt is in flight.
+        self._imagebed_upload_condition = Condition()
+        self._imagebed_upload_heap: list[tuple[float, int, str]] = []
+        self._imagebed_upload_scheduled: set[str] = set()
+        self._imagebed_upload_sequence = 0
+        self._imagebed_upload_thread: Thread | None = None
+        self._imagebed_upload_stop = Event()
+        self._imagebed_upload_external_stop: Event | None = None
 
     @contextmanager
     def _index_guard(self) -> Iterator[None]:
@@ -384,8 +499,14 @@ class ImageStorageService:
         return ""
 
     @staticmethod
-    def _imagebed_client(settings: dict[str, object]) -> ImagebedClient:
-        return ImagebedClient(settings)
+    def _imagebed_client(
+        settings: dict[str, object],
+        *,
+        timeout: float | None = None,
+    ) -> ImagebedClient:
+        if timeout is None:
+            return ImagebedClient(settings)
+        return ImagebedClient(settings, timeout=timeout)
 
     def _write_local_fallback(
         self,
@@ -454,6 +575,42 @@ class ImageStorageService:
             item["width"], item["height"] = dimensions
         return item
 
+    def _write_imagebed_pending_local(
+        self,
+        rel: str,
+        image_data: bytes,
+        dimensions: tuple[int, int] | None,
+    ) -> dict[str, object]:
+        """Persist the original locally and park it for the async uploader.
+
+        ``save`` returns as soon as this item is committed; the URL answer is
+        the local one and the worker later swaps ``storage``/``remote_url`` to
+        the image bed.  ``imagebed_pending`` is persisted in the index so a
+        restart can resume the upload (the worker scans it at startup).
+        """
+        path = image_local_path(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(image_data)
+        item: dict[str, object] = {
+            "rel": rel,
+            "path": rel,
+            "name": path.name,
+            "date": "-".join(rel.split("/")[:3]),
+            "size": len(image_data),
+            "created_at": _now_iso(),
+            "storage": "local",
+            "local": True,
+            "webdav": False,
+            "r2": False,
+            "imagebed": False,
+            "imagebed_pending": True,
+            "remote_url": "",
+            "generation": self._new_generation(),
+        }
+        if dimensions:
+            item["width"], item["height"] = dimensions
+        return item
+
     def _load_index(self) -> dict[str, dict[str, object]]:
         raw = _read_json_object(self.index_file)
         items = raw.get("items")
@@ -483,6 +640,8 @@ class ImageStorageService:
                 )
             ):
                 item["imagebed"] = True
+            if "local" not in item and item.get("imagebed_pending"):
+                item["local"] = True
             clean[rel] = item
         return clean
 
@@ -758,28 +917,42 @@ class ImageStorageService:
                     finally:
                         client.close()
 
+            imagebed_async = False
             if mode == "imagebed":
-                client = self._imagebed_client(self.settings())
-                try:
-                    imagebed_meta = client.upload_bytes(
-                        image_data,
-                        Path(rel).name,
-                        content_type,
-                    )
-                    remote_url = _clean(imagebed_meta.get("url"))
-                    if not remote_url:
-                        raise ImagebedError("图床返回数据缺少公开访问地址")
-                except Exception as exc:  # noqa: BLE001 - fall back to local storage
-                    imagebed_error = str(exc) or exc.__class__.__name__
-                    logger.warning({
-                        "event": "imagebed_upload_failed",
-                        "rel": rel,
-                        "error": imagebed_error[:500],
-                    })
+                imagebed_settings = self.settings()
+                imagebed_async = _normalize_bool_setting(
+                    imagebed_settings.get("imagebed_async_upload"),
+                    bool(DEFAULT_IMAGE_STORAGE["imagebed_async_upload"]),
+                )
+                if not imagebed_async:
+                    # Synchronous legacy path (kept as the rollback switch when
+                    # an operator disables async upload in the settings page).
+                    client = self._imagebed_client(imagebed_settings)
+                    try:
+                        imagebed_meta = client.upload_bytes(
+                            image_data,
+                            Path(rel).name,
+                            content_type,
+                        )
+                        remote_url = _clean(imagebed_meta.get("url"))
+                        if not remote_url:
+                            raise ImagebedError("图床返回数据缺少公开访问地址")
+                    except Exception as exc:  # noqa: BLE001 - fall back to local storage
+                        imagebed_error = str(exc) or exc.__class__.__name__
+                        logger.warning({
+                            "event": "imagebed_upload_failed",
+                            "rel": rel,
+                            "error": imagebed_error[:500],
+                        })
 
             dimensions = _image_dimensions(image_data)
             if mode == "r2" and r2_target is None:
                 item = self._write_local_fallback(rel, image_data, dimensions, r2_error)
+            elif mode == "imagebed" and imagebed_async:
+                # Return the local URL immediately; the daemon worker uploads a
+                # compressed delivery copy and switches the catalog entry to the
+                # image bed URL afterwards.
+                item = self._write_imagebed_pending_local(rel, image_data, dimensions)
             elif mode == "imagebed" and not remote_url:
                 item = self._write_imagebed_local_fallback(
                     rel,
@@ -824,6 +997,11 @@ class ImageStorageService:
                 if rel in pending:
                     pending.pop(rel, None)
                     self._save_remote_delete_pending(pending)
+            if mode == "imagebed" and imagebed_async:
+                # The daemon worker is started with the service lifecycle
+                # (``start_imagebed_upload_worker``) and rescans pending items
+                # on every start; here we only wake it for the new asset.
+                self._enqueue_imagebed_upload(rel)
         return StoredImage(rel=rel, url=remote_url or self._public_url(rel, base_url), storage=str(item["storage"]), size=len(image_data))
 
     def get_bytes(self, rel: str) -> bytes:
@@ -983,7 +1161,13 @@ class ImageStorageService:
                     if target is not None and reclaimed >= target:
                         break
                     item = snapshot.get(safe_rel, {})
-                    if item.get("remote_sync_pending") or item.get("r2_sync_pending"):
+                    if (
+                        item.get("remote_sync_pending")
+                        or item.get("r2_sync_pending")
+                        or item.get("imagebed_pending")
+                    ):
+                        # Never reclaim the only copy of an asset that is still
+                        # waiting for its background image-bed upload.
                         continue
                     path = image_local_path(safe_rel)
                     try:
@@ -1139,7 +1323,13 @@ class ImageStorageService:
                     remote_storage = (
                         "r2" if r2 else ("imagebed" if imagebed else ("webdav" if webdav else ""))
                     )
-                    storage = "both" if local and remote_storage else (remote_storage or "local")
+                    if remote_storage == "imagebed" and local:
+                        # The async uploader keeps the local original as a
+                        # fallback copy; the asset is still an image-bed asset,
+                        # so do not relabel it as a mirrored "both" entry.
+                        storage = "imagebed"
+                    else:
+                        storage = "both" if local and remote_storage else (remote_storage or "local")
                     local_size: int | None = None
                     if local:
                         try:
@@ -1549,13 +1739,16 @@ class ImageStorageService:
                         current = items.get(rel, {})
                         webdav_exists = bool(current.get("webdav"))
                         r2_exists = bool(current.get("r2") or current.get("r2_storage_id"))
+                        imagebed_exists = bool(
+                            current.get("imagebed") or current.get("imagebed_id")
+                        )
                         remote_stale = bool(
                             webdav_exists
                             or r2_exists
                             or current.get("remote_sync_pending")
                             or current.get("r2_sync_pending")
                         )
-                        remote_exists = webdav_exists or r2_exists
+                        remote_exists = webdav_exists or r2_exists or imagebed_exists
                         item = {
                             **current,
                             "rel": rel,
@@ -1571,7 +1764,11 @@ class ImageStorageService:
                             ),
                             "size": int(update["size"]),
                             "created_at": str(current.get("created_at") or _mtime_datetime(path)),
-                            "storage": "both" if remote_exists else "local",
+                            "storage": (
+                                "imagebed"
+                                if imagebed_exists
+                                else ("both" if remote_exists else "local")
+                            ),
                             "local": True,
                             "webdav": webdav_exists,
                             "remote_url": str(current.get("remote_url") or ""),
@@ -2075,8 +2272,10 @@ class ImageStorageService:
             with interprocess_lock(self._sync_file_lock):
                 return self._sync_r2_all_locked()
         if mode == "imagebed":
-            # Every stored image already lives on the PHP side; a full sync has
-            # nothing to replay for this mode.
+            # Every stored image already lives on the PHP side; the only sync
+            # work left is replaying the async upload queue (pending items).
+            self._requeue_pending_imagebed_uploads()
+            self._ensure_imagebed_upload_worker()
             return {"uploaded": 0, "skipped": 0, "failed": 0}
         if mode not in {"webdav", "both"}:
             raise ImageStorageError("WebDAV 图片存储未启用")
@@ -2085,6 +2284,366 @@ class ImageStorageService:
 
     def test_webdav(self) -> dict[str, object]:
         return WebDAVClient(self.settings()).test()
+
+    # ------------------------------------------------------------------
+    # Async image-bed upload worker (mode == "imagebed")
+    # ------------------------------------------------------------------
+    def start_imagebed_upload_worker(self, stop_event: Event | None = None) -> Thread:
+        """Start the daemon that pushes ``imagebed_pending`` assets.
+
+        Idempotent: the cleanup scheduler startup, a settings save and the
+        first async ``save`` may all call it.  The first loop iteration scans
+        the index so a restart resumes uploads that were queued before the
+        process went down.
+        """
+        with self._imagebed_upload_condition:
+            if stop_event is not None:
+                self._imagebed_upload_external_stop = stop_event
+            thread = self._imagebed_upload_thread
+            if thread is not None and thread.is_alive():
+                return thread
+            self._imagebed_upload_stop.clear()
+            thread = Thread(
+                target=self._imagebed_upload_worker_loop,
+                name="imagebed-upload-worker",
+                daemon=True,
+            )
+            self._imagebed_upload_thread = thread
+            thread.start()
+            return thread
+
+    def _ensure_imagebed_upload_worker(self) -> None:
+        """Lazy safety net so a pending asset is never uploaded by nobody."""
+        thread = self._imagebed_upload_thread
+        if thread is not None and thread.is_alive():
+            return
+        try:
+            self.start_imagebed_upload_worker()
+        except Exception as exc:  # noqa: BLE001 - generation must not fail here
+            logger.error({
+                "event": "imagebed_upload_worker_start_failed",
+                "error": (str(exc) or exc.__class__.__name__)[:500],
+            })
+
+    def stop_imagebed_upload_worker(self, timeout: float = 5.0) -> None:
+        with self._imagebed_upload_condition:
+            self._imagebed_upload_stop.set()
+            self._imagebed_upload_condition.notify_all()
+            thread = self._imagebed_upload_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, float(timeout)))
+
+    def _imagebed_upload_should_stop(self) -> bool:
+        external = self._imagebed_upload_external_stop
+        return self._imagebed_upload_stop.is_set() or (
+            external is not None and external.is_set()
+        )
+
+    def _enqueue_imagebed_upload(self, rel: str, delay_seconds: float = 0.0) -> bool:
+        try:
+            safe_rel = normalize_image_relative_path(rel)
+        except HTTPException:
+            return False
+        with self._imagebed_upload_condition:
+            if safe_rel in self._imagebed_upload_scheduled:
+                return False
+            self._imagebed_upload_sequence += 1
+            heappush(
+                self._imagebed_upload_heap,
+                (
+                    time.monotonic() + max(0.0, float(delay_seconds)),
+                    self._imagebed_upload_sequence,
+                    safe_rel,
+                ),
+            )
+            self._imagebed_upload_scheduled.add(safe_rel)
+            self._imagebed_upload_condition.notify_all()
+        return True
+
+    def _next_imagebed_upload_job(self) -> str | None:
+        with self._imagebed_upload_condition:
+            while not self._imagebed_upload_should_stop():
+                now = time.monotonic()
+                if self._imagebed_upload_heap and self._imagebed_upload_heap[0][0] <= now:
+                    _, _, rel = heappop(self._imagebed_upload_heap)
+                    self._imagebed_upload_scheduled.discard(rel)
+                    return rel
+                wait_seconds = IMAGEBED_UPLOAD_IDLE_WAIT_SECS
+                if self._imagebed_upload_heap:
+                    wait_seconds = min(
+                        max(self._imagebed_upload_heap[0][0] - now, 0.05),
+                        IMAGEBED_UPLOAD_IDLE_WAIT_SECS,
+                    )
+                self._imagebed_upload_condition.wait(wait_seconds)
+            return None
+
+    def _imagebed_upload_worker_loop(self) -> None:
+        next_scan_at = 0.0
+        while not self._imagebed_upload_should_stop():
+            if time.monotonic() >= next_scan_at:
+                try:
+                    self._requeue_pending_imagebed_uploads()
+                except Exception as exc:  # noqa: BLE001 - worker must survive
+                    logger.error({
+                        "event": "imagebed_upload_scan_failed",
+                        "error": (str(exc) or exc.__class__.__name__)[:500],
+                    })
+                next_scan_at = time.monotonic() + IMAGEBED_UPLOAD_PENDING_SCAN_SECS
+            rel = self._next_imagebed_upload_job()
+            if rel is None:
+                continue
+            try:
+                self._process_imagebed_upload(rel)
+            except Exception as exc:  # noqa: BLE001 - one asset cannot kill the worker
+                logger.error({
+                    "event": "imagebed_upload_worker_error",
+                    "rel": rel,
+                    "error": (str(exc) or exc.__class__.__name__)[:500],
+                })
+
+    def _requeue_pending_imagebed_uploads(self) -> int:
+        """Queue every index item still flagged ``imagebed_pending``."""
+        settings = self.settings()
+        if _clean(settings.get("mode")) != "imagebed":
+            return 0
+        try:
+            with self._index_guard():
+                items = self._load_clean_index()
+        except Exception as exc:  # noqa: BLE001 - rescan happens on the next cycle
+            logger.warning({
+                "event": "imagebed_upload_pending_scan_failed",
+                "error": (str(exc) or exc.__class__.__name__)[:500],
+            })
+            return 0
+        queued = 0
+        for rel, item in items.items():
+            if not item.get("imagebed_pending"):
+                continue
+            if item.get("imagebed") or _clean(item.get("imagebed_id")):
+                continue
+            if self._enqueue_imagebed_upload(rel):
+                queued += 1
+        return queued
+
+    def _clear_imagebed_pending(self, rel: str) -> None:
+        with self._item_guard(rel):
+            with self._index_guard():
+                items = self._load_clean_index()
+                item = items.get(rel)
+                if not isinstance(item, dict) or not item.get("imagebed_pending"):
+                    return
+                item.pop("imagebed_pending", None)
+                item.pop("imagebed_next_attempt_at", None)
+                items[rel] = item
+                self._save_index(items)
+
+    def _process_imagebed_upload(self, rel: str) -> None:
+        """Upload the delivery copy for one pending asset (worker task)."""
+        settings = self.settings()
+        if _clean(settings.get("mode")) != "imagebed":
+            # Leave the item pending: the periodic scan picks it up again once
+            # the operator re-enables the image bed.
+            return
+        generation = ""
+        attempts_before = 0
+        payload = b""
+        already_uploaded = False
+        with self._item_guard(rel):
+            with self._index_guard():
+                item = self._load_clean_index().get(rel)
+            if not isinstance(item, dict) or not item.get("imagebed_pending"):
+                return
+            if item.get("imagebed") or _clean(item.get("imagebed_id")):
+                already_uploaded = True
+            else:
+                generation = self._item_generation(item)
+                attempts_before = _to_int(item.get("imagebed_attempts"))
+                try:
+                    payload = image_local_path(rel).read_bytes()
+                except OSError:
+                    payload = b""
+        if already_uploaded:
+            self._clear_imagebed_pending(rel)
+            return
+        if not payload:
+            self._record_imagebed_upload_failure(
+                rel,
+                "本地原图不存在或读取失败",
+                attempts_before,
+            )
+            return
+
+        max_edge, quality = imagebed_delivery_settings(settings)
+        delivery_payload, delivery_extension = build_imagebed_delivery_copy(
+            payload,
+            max_edge=max_edge,
+            quality=quality,
+        )
+        filename = imagebed_delivery_filename(Path(rel).name, delivery_extension)
+        content_type = image_mime_type(delivery_payload)
+        # The international link is slow: a 60s timeout turned every large PNG
+        # into a retry loop, so async uploads always allow at least 300s.
+        configured_timeout = float(
+            _setting_int(settings, "imagebed_timeout_seconds", 60, 5, 300)
+        )
+        client = self._imagebed_client(
+            settings,
+            timeout=max(configured_timeout, IMAGEBED_UPLOAD_TIMEOUT_FLOOR),
+        )
+        try:
+            meta = client.upload_bytes(delivery_payload, filename, content_type)
+            if not _clean(meta.get("url")):
+                raise ImagebedError("图床返回数据缺少公开访问地址")
+        except Exception as exc:  # noqa: BLE001 - scheduled retry below
+            self._record_imagebed_upload_failure(
+                rel,
+                str(exc) or exc.__class__.__name__,
+                attempts_before,
+            )
+            return
+        self._apply_imagebed_upload_success(rel, generation, meta)
+
+    def _record_imagebed_upload_failure(
+        self,
+        rel: str,
+        error: str,
+        attempts_before: int,
+    ) -> None:
+        """Record a failed attempt, retry with backoff, or give up on the bed.
+
+        The local original always stays; only the ``imagebed_pending`` flag is
+        removed once the retry budget (initial attempt + three retries with
+        30/120/300s backoff) is exhausted.
+        """
+        attempts = max(0, _to_int(attempts_before)) + 1
+        retry_index = attempts - 1
+        retry_delay: float | None = None
+        retry_budget = min(IMAGEBED_UPLOAD_MAX_RETRIES, len(IMAGEBED_UPLOAD_RETRY_DELAYS))
+        if retry_index < retry_budget:
+            retry_delay = IMAGEBED_UPLOAD_RETRY_DELAYS[retry_index]
+        with self._item_guard(rel):
+            with self._index_guard():
+                items = self._load_clean_index()
+                item = items.get(rel)
+                if not isinstance(item, dict) or not item.get("imagebed_pending"):
+                    return
+                updated = {
+                    **item,
+                    "imagebed_error": str(error or "")[:512],
+                    "imagebed_attempts": attempts,
+                    "imagebed_last_attempt_at": _now_iso(),
+                }
+                if retry_delay is not None:
+                    updated["imagebed_next_attempt_at"] = (
+                        beijing_datetime_from_timestamp(
+                            time.time() + retry_delay
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                    )
+                else:
+                    updated.pop("imagebed_pending", None)
+                    updated.pop("imagebed_next_attempt_at", None)
+                    updated["imagebed_failed"] = True
+                    updated["storage"] = "local"
+                    updated["local"] = True
+                items[rel] = updated
+                self._save_index(items)
+        logger.warning({
+            "event": (
+                "imagebed_upload_retry_scheduled"
+                if retry_delay is not None
+                else "imagebed_upload_gave_up"
+            ),
+            "rel": rel,
+            "attempts": attempts,
+            "retry_in_seconds": retry_delay,
+            "error": str(error or "")[:500],
+        })
+        if retry_delay is not None:
+            self._enqueue_imagebed_upload(rel, retry_delay)
+
+    def _apply_imagebed_upload_success(
+        self,
+        rel: str,
+        generation: str,
+        meta: dict[str, object],
+    ) -> None:
+        remote_url = _clean(meta.get("url"))
+        cleanup_orphan = False
+        with self._item_guard(rel):
+            with self._index_guard():
+                items = self._load_clean_index()
+                item = items.get(rel)
+                deleting = rel in self._load_remote_delete_pending()
+                if (
+                    not isinstance(item, dict)
+                    or not item.get("imagebed_pending")
+                    or self._item_generation(item) != generation
+                    or deleting
+                ):
+                    # The catalog entry was deleted or replaced while the slow
+                    # upload was in flight; the remote object is an orphan.
+                    cleanup_orphan = True
+                else:
+                    updated = {
+                        **item,
+                        "storage": "imagebed",
+                        "imagebed": True,
+                        "imagebed_id": _clean(meta.get("id")),
+                        "imagebed_path": _clean(meta.get("path")),
+                        "remote_url": remote_url,
+                        "imagebed_uploaded_at": _now_iso(),
+                        # The local original is kept until retention cleanup
+                        # prunes it, so the gallery keeps a working fallback.
+                        "local": True,
+                    }
+                    thumb_url = _clean(meta.get("thumb_url"))
+                    if thumb_url:
+                        updated["thumb_url"] = thumb_url
+                    else:
+                        updated.pop("thumb_url", None)
+                    delivery_size = _to_int(meta.get("size"))
+                    if delivery_size > 0:
+                        updated["imagebed_size"] = delivery_size
+                    for key in (
+                        "imagebed_pending",
+                        "imagebed_error",
+                        "imagebed_attempts",
+                        "imagebed_failed",
+                        "imagebed_next_attempt_at",
+                        "imagebed_last_attempt_at",
+                    ):
+                        updated.pop(key, None)
+                    items[rel] = updated
+                    self._save_index(items)
+        if cleanup_orphan:
+            self._delete_imagebed_remote_best_effort(meta, rel)
+            return
+        logger.info({
+            "event": "imagebed_async_upload_done",
+            "rel": rel,
+            "remote_url": remote_url[:300],
+        })
+
+    def _delete_imagebed_remote_best_effort(
+        self,
+        meta: dict[str, object],
+        rel: str,
+    ) -> None:
+        settings = self.settings()
+        imagebed_id = _clean(meta.get("id"))
+        imagebed_path = _clean(meta.get("path")) or rel
+        try:
+            self._imagebed_client(settings).delete(
+                id=imagebed_id or None,
+                path=imagebed_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - orphan cleanup is best-effort
+            logger.warning({
+                "event": "imagebed_orphan_cleanup_failed",
+                "rel": rel,
+                "imagebed_path": imagebed_path[:300],
+                "error": (str(exc) or exc.__class__.__name__)[:500],
+            })
 
     # ------------------------------------------------------------------
     # Self-hosted PHP image bed (mode == "imagebed")
@@ -2226,6 +2785,19 @@ IMAGEBED_CLEANUP_STARTUP_DELAY_SECS = 120.0
 IMAGEBED_CLEANUP_STOP_TICK_SECS = 5.0
 
 
+def start_imagebed_upload_worker(stop_event: Event | None = None) -> Thread:
+    """Start the process-wide async image-bed upload worker (idempotent).
+
+    The worker rescans ``imagebed_pending`` index entries on startup, so a
+    process restart resumes uploads that were queued before the shutdown.
+    """
+    return image_storage_service.start_imagebed_upload_worker(stop_event)
+
+
+def stop_imagebed_upload_worker(timeout: float = 5.0) -> None:
+    image_storage_service.stop_imagebed_upload_worker(timeout)
+
+
 def imagebed_cleanup_interval_seconds(settings: dict[str, object] | None = None) -> float:
     """Configured cleanup interval in seconds (clamped to 5 minutes .. 7 days)."""
     source = settings if isinstance(settings, dict) else config.get_image_storage_settings()
@@ -2288,7 +2860,20 @@ def start_imagebed_cleanup_scheduler(
     The interval is re-read every cycle so saving a new value in the settings
     page takes effect without a restart; mode and policy checks happen inside
     ``run_imagebed_cleanup_once`` so a non-imagebed install does nothing.
+
+    This factory is the image-bed background-service startup seam invoked from
+    the application lifespan, so it also starts the async upload worker (the
+    uploader first scans pending index entries, which is what makes uploads
+    survive a restart).  Starting it is idempotent.
     """
+    try:
+        start_imagebed_upload_worker(stop_event)
+    except Exception as exc:  # noqa: BLE001 - cleanup must still start
+        logger.error({
+            "event": "imagebed_upload_worker_start_failed",
+            "error": (str(exc) or exc.__class__.__name__)[:500],
+        })
+
     def worker() -> None:
         if stop_event.wait(max(0.0, float(startup_delay_secs))):
             return

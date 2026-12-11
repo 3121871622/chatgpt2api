@@ -330,6 +330,20 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
         max=300,
         unit="seconds",
     ),
+    "image_storage.imagebed_async_upload": _field_metadata(
+        bool(DEFAULT_IMAGE_STORAGE["imagebed_async_upload"])
+    ),
+    "image_storage.imagebed_delivery_max_edge": _field_metadata(
+        int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_max_edge"]),
+        min=0,
+        max=16_384,
+        unit="px",
+    ),
+    "image_storage.imagebed_delivery_quality": _field_metadata(
+        int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
+        min=50,
+        max=100,
+    ),
     "genbox_push.enabled": _field_metadata(False),
     "genbox_push.base_url": _field_metadata(""),
     "genbox_push.source_id": _field_metadata(""),
@@ -706,6 +720,22 @@ class SettingsManagementService:
                     int(DEFAULT_IMAGE_STORAGE["imagebed_timeout_seconds"]),
                     5,
                     300,
+                ),
+                imagebed_async_upload=_bool(
+                    image_storage.get("imagebed_async_upload"),
+                    bool(DEFAULT_IMAGE_STORAGE["imagebed_async_upload"]),
+                ),
+                imagebed_delivery_max_edge=_clamped_int(
+                    image_storage.get("imagebed_delivery_max_edge"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_max_edge"]),
+                    0,
+                    16_384,
+                ),
+                imagebed_delivery_quality=_clamped_int(
+                    image_storage.get("imagebed_delivery_quality"),
+                    int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
+                    50,
+                    100,
                 ),
             ),
             genbox_push=GenBoxPushSettings(

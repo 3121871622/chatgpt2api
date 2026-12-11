@@ -72,6 +72,13 @@ DEFAULT_IMAGE_STORAGE = {
     "imagebed_retention_hours": 0,
     "imagebed_cleanup_interval_minutes": 60,
     "imagebed_timeout_seconds": 60,
+    # Async upload + compressed delivery copy (1.9.50).  Uploading the original
+    # over a ~15KB/s link took minutes per image and tripped the 60s deadline;
+    # the local original is now written first and a WebP delivery copy is
+    # uploaded by a background worker.
+    "imagebed_async_upload": True,
+    "imagebed_delivery_max_edge": 2048,
+    "imagebed_delivery_quality": 88,
 }
 
 DEFAULT_GENBOX_PUSH = {
@@ -278,6 +285,22 @@ def _normalize_image_storage_settings(value: object) -> dict[str, object]:
             int(DEFAULT_IMAGE_STORAGE["imagebed_timeout_seconds"]),
             5,
             300,
+        ),
+        "imagebed_async_upload": _normalize_bool(
+            source.get("imagebed_async_upload"),
+            bool(DEFAULT_IMAGE_STORAGE["imagebed_async_upload"]),
+        ),
+        "imagebed_delivery_max_edge": _normalize_imagebed_int(
+            source.get("imagebed_delivery_max_edge"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_max_edge"]),
+            0,
+            16_384,
+        ),
+        "imagebed_delivery_quality": _normalize_imagebed_int(
+            source.get("imagebed_delivery_quality"),
+            int(DEFAULT_IMAGE_STORAGE["imagebed_delivery_quality"]),
+            50,
+            100,
         ),
         # Retained only for migrating the pre-target single R2 configuration.
         "r2_account_id": str(source.get("r2_account_id") or "").strip(),

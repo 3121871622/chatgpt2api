@@ -73,6 +73,12 @@ class _ImageStorageFields(_StrictModel):
     imagebed_retention_hours: int = Field(default=0, ge=0, le=87_600)
     imagebed_cleanup_interval_minutes: int = Field(default=60, ge=5, le=10_080)
     imagebed_timeout_seconds: int = Field(default=60, ge=5, le=300)
+    # Async upload + compressed delivery copy.  The local original is written
+    # synchronously (fast), the image bed upload happens on a daemon worker so
+    # a slow international link can no longer stall image generation.
+    imagebed_async_upload: bool = True
+    imagebed_delivery_max_edge: int = Field(default=2048, ge=0, le=16_384)
+    imagebed_delivery_quality: int = Field(default=88, ge=50, le=100)
 
 
 class ImageStorageSettings(_ImageStorageFields):

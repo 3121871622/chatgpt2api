@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.50] 2026-12-12 01:15
+
+修复 1.9.49 图床同步上传导致的出图延迟回归：图床上传改为异步 + 投递副本压缩，出图不再等待图床。
+
+### 背景（运营机实测）
+
+- 运营机（法兰克福）→ 国内图床（43.139.53.57）实测上传仅 **11-15KB/s**：200KB JPG 上传 16-21s，2.25MB PNG 上传超过 150s。
+- 1.9.49 同步上传时，PNG 请求会先等 60s 超时再落本地，导致 12/12 凌晨出图 avg 从昨天 ~30s 涨到 **60-100s**（多数请求 ≥60s）。
+- 12/12 00:37 已临时把图片存储切回 local 止损，出图恢复到 ~20-25s。
+
+### 修复
+
+- `services/image_storage_service.py`：
+  - `imagebed` 模式改为**异步上传**：出图先写本地原图并立即返回本地 URL（索引标记 `imagebed_pending`），守护线程 `imagebed-upload-worker` 后台上传；成功后索引切换为图床 URL，失败按 30/120/300s 重试 3 次后保留本地并记 `imagebed_error`；重启时扫描 pending 续传。
+  - 上传前生成**投递副本**：PIL exif_transpose + LANCZOS 缩到最长边 `imagebed_delivery_max_edge`（默认 2048）+ WebP `imagebed_delivery_quality`（默认 88）；GIF/动图跳过压缩用原图；压缩失败或不变小用原图；**本地原图字节不变**。
+  - 上传超时下限 300s（适配慢速国际链路）；`imagebed_async_upload=false` 可回退 1.9.49 同步行为。
+- 新增配置（contracts/config/设置元数据，默认值）：`imagebed_async_upload=true`、`imagebed_delivery_max_edge=2048`、`imagebed_delivery_quality=88`。
+
+### 验证
+
+- 全量测试 826 passed, 1 skipped；新增 16 个异步/压缩用例（保存立即返回本地 URL+pending、worker 后切图床、压缩生效且原图不变、max_edge=0 原图、GIF 不压缩、重试成功、重试耗尽回退、重启续传、pending 列表/下载/删除、worker 幂等）。
+- 真实客户端冒烟：2.40MB PNG save 后 12ms 返回本地 URL，后台投递 101KB WebP（约 4.2%）上传并切换 URL；619KB JPEG → 100KB WebP。
+- 生产验证：重新开启图床后出图 avg 应回到 ~30s 量级；`GET /api/images` 新图 URL 出图时是本地、约 10-30s 后切换为 `https://image.317ak.com/...`。
+
 ## [1.9.49] 2026-12-12 00:10
 
 新增“自建 PHP 图床”图片存储模式：出图自动上传到国内自建图床并返回图床 URL，解决运营机（法兰克福）上行窄导致用户下载图片慢的问题。设置、用量、清理全部收敛到号池后台，图床 PHP 端只提供 API。
