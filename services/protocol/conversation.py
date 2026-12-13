@@ -353,6 +353,7 @@ def save_image_bytes(
         base_url: str | None = None,
         *,
         deadline_monotonic: float | None = None,
+        wait_for_remote: bool = False,
 ) -> str:
     last_error: Exception | None = None
     for attempt in range(2):
@@ -361,6 +362,7 @@ def save_image_bytes(
                 image_data,
                 base_url,
                 deadline_monotonic=deadline_monotonic,
+                wait_for_remote=wait_for_remote,
             ).url
         except ImageFailureError as exc:
             if exc.failure.code == "task_interrupted":
@@ -644,10 +646,16 @@ def format_image_result(
         # failures died at this exact point, 7 of them after download+upscale
         # had already finished. Download/upload/generation stay deadline-bound;
         # only delivery after that point is unconditional.
+        save_kwargs: dict[str, Any] = {"deadline_monotonic": None}
+        if (response_format or "b64_json") != "b64_json":
+            # URL-mode callers (new-api among them) show this link to the end
+            # user, so wait for the async imagebed copy instead of leaking the
+            # slow, short-lived local origin URL.
+            save_kwargs["wait_for_remote"] = True
         stored_url = save_image_bytes(
             image_bytes,
             base_url,
-            deadline_monotonic=None,
+            **save_kwargs,
         )
         store_ms += _elapsed_ms(stage_started)
         if stored_url:

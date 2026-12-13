@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -50,6 +51,10 @@ IMAGEBED_UPLOAD_MAX_RETRIES = len(IMAGEBED_UPLOAD_RETRY_DELAYS)
 IMAGEBED_UPLOAD_TIMEOUT_FLOOR = 300.0
 IMAGEBED_UPLOAD_IDLE_WAIT_SECS = 1.0
 IMAGEBED_UPLOAD_PENDING_SCAN_SECS = 60.0
+# URL-mode responses hand the link to the caller immediately, so a pending
+# async upload would surface the slow local origin URL (and lose it on the
+# retention cleanup). Bounded wait for the queued delivery copy to land.
+IMAGEBED_URL_WAIT_SECS = 45.0
 IMAGEBED_DELIVERY_MAX_EDGE_LIMIT = 16_384
 IMAGEBED_DELIVERY_QUALITY_MIN = 50
 IMAGEBED_DELIVERY_QUALITY_MAX = 100
@@ -859,16 +864,49 @@ class ImageStorageService:
         relative_dir = Path(now.strftime("%Y"), now.strftime("%m"), now.strftime("%d"))
         return f"{relative_dir.as_posix()}/{filename}"
 
+    def _imagebed_url_wait_seconds(self) -> float:
+        micro = os.environ.get("IMAGEBED_URL_WAIT_SECONDS")
+        if micro is not None:
+            try:
+                return max(0.0, float(micro))
+            except (TypeError, ValueError):
+                pass
+        return IMAGEBED_URL_WAIT_SECS
+
+    def _wait_for_imagebed_remote(
+        self,
+        rel: str,
+        deadline_monotonic: float | None = None,
+    ) -> dict[str, object] | None:
+        """Block briefly until the queued imagebed upload records its URL."""
+        timeout = self._imagebed_url_wait_seconds()
+        if timeout <= 0:
+            return None
+        started = time.monotonic()
+        while True:
+            with self._index_guard():
+                item = self._load_clean_index().get(rel)
+            if isinstance(item, dict) and _clean(item.get("remote_url")):
+                return item
+            elapsed = time.monotonic() - started
+            if elapsed >= timeout:
+                return item if isinstance(item, dict) else None
+            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                return item if isinstance(item, dict) else None
+            time.sleep(min(0.5, max(0.05, timeout - elapsed)))
+
     def save(
         self,
         image_data: bytes,
         base_url: str | None = None,
         *,
         deadline_monotonic: float | None = None,
+        wait_for_remote: bool = False,
     ) -> StoredImage:
         _raise_if_save_deadline_elapsed(deadline_monotonic)
         rel = self.make_relative_path(image_data)
         content_type = image_mime_type(image_data)
+        wait_pending = False
         with self._item_guard(rel):
             # Once the physical mutation starts, finish the catalog commit so a
             # deadline cannot leave an unindexed local or remote asset behind.
@@ -1007,6 +1045,19 @@ class ImageStorageService:
                 # (``start_imagebed_upload_worker``) and rescans pending items
                 # on every start; here we only wake it for the new asset.
                 self._enqueue_imagebed_upload(rel)
+                wait_pending = bool(wait_for_remote)
+        if wait_pending:
+            # URL-mode responses hand the link straight to the caller (and to
+            # new-api channel clients). The local origin link is reachable but
+            # slow from abroad and disappears with the retention cleanup, so
+            # wait for the async imagebed upload to land and return that URL
+            # instead. A bounded wait keeps the request from hanging when the
+            # upload keeps failing. Runs outside the per-asset guard so the
+            # upload worker can record its result.
+            remote_item = self._wait_for_imagebed_remote(rel, deadline_monotonic)
+            if isinstance(remote_item, dict) and _clean(remote_item.get("remote_url")):
+                item = remote_item
+                remote_url = _clean(remote_item.get("remote_url"))
         return StoredImage(rel=rel, url=remote_url or self._public_url(rel, base_url), storage=str(item["storage"]), size=len(image_data))
 
     def get_bytes(self, rel: str) -> bytes:

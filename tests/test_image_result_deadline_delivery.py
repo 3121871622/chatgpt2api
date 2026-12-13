@@ -28,7 +28,12 @@ def test_format_image_result_saves_after_request_deadline(monkeypatch):
     # storage is told None explicitly, not that the parameter was dropped.
     deadlines: list[object] = []
 
-    def fake_save(data, base_url=None, deadline_monotonic="keyword-missing"):
+    def fake_save(
+        data,
+        base_url=None,
+        deadline_monotonic="keyword-missing",
+        wait_for_remote=False,
+    ):
         deadlines.append(deadline_monotonic)
         return "https://example.test/after-deadline.png"
 
@@ -56,7 +61,12 @@ def test_format_image_result_returns_bytes_after_request_deadline(monkeypatch):
     png = _png_bytes()
     deadlines: list[object] = []
 
-    def fake_save(data, base_url=None, deadline_monotonic="keyword-missing"):
+    def fake_save(
+        data,
+        base_url=None,
+        deadline_monotonic="keyword-missing",
+        wait_for_remote=False,
+    ):
         deadlines.append(deadline_monotonic)
         return "https://example.test/after-deadline.png"
 

@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.52] 2026-12-13 10:05
+
+URL 模式返回的图片链接修复：不再把内网/本地地址交给客户端。
+
+### 背景（线上故障）
+
+- new-api 渠道切到内网 `http://172.21.0.1:3100` 后，图片接口按请求 Host 生成 URL，客户端拿到的链接是 `http://172.21.0.1:3100/images/...`（内网地址，外部不可访问）。
+- 即使 Host 正确，`response_format=url` 的响应会直接带出本地原图链接 `https://free.317ak.cc/images/...`：海外窄带上行下载只有 ~15KB/s，客户端常常超时；本地文件又会被 24h 保留清理删除，链接在一天后 404。
+
+### 改动
+
+- `services/image_storage_service.py`：
+  - `save()` 新增 `wait_for_remote` 参数（默认 False）；图床异步模式下，URL 响应最多等待 45s（`IMAGEBED_URL_WAIT_SECONDS` 可调）直到后台投递副本上传完成，返回图床公网链接；超时/失败回退到本地公网链接，不阻塞请求。
+  - 等待逻辑放在单资源锁之外，避免与上传 worker 互相阻塞。
+- `services/protocol/conversation.py`：`save_image_bytes()` 透传 `wait_for_remote`；`format_image_result()` 仅在 `response_format != "b64_json"` 时启用等待（b64 响应不受影响，保持 0 额外延迟）。
+- 新增测试：URL 模式等待后返回 imagebed 链接、上传卡住时超时回退本地链接；更新 deadline 测试的 fake 签名。
+
+### 验证
+
+- 全量测试 831 passed, 1 skipped。
+- 线上 URL 模式生成一次：返回 `https://image.317ak.com/i/...`（图床公网链接），本机及国内均可直接打开。
+- 运营侧同步设置 `image_storage.public_base_url=https://free.317ak.cc/images`，任何回退本地链接也不会再暴露内网 Host。
+
 ## [1.9.51] 2026-12-12 01:45
 
 图床上传 worker 并发化：消化 1.9.50 单线程上传造成的 pending 队列堆积。

@@ -972,6 +972,43 @@ def test_async_save_returns_local_url_before_upload_finishes(
     assert "imagebed_pending" not in _index_item(async_service, stored.rel)
 
 
+def test_async_save_wait_for_remote_returns_imagebed_url(
+    uploading_service,
+    fake_imagebed,
+) -> None:
+    """URL-mode responses must hand out the imagebed link, not the origin one."""
+    image = _png_bytes((48, 32))
+    stored = uploading_service.save(image, wait_for_remote=True)
+
+    assert stored.storage == "imagebed"
+    assert stored.url == "https://image.317ak.com/GPT/uploads/2026/12/11/x.png"
+    assert stored.url != uploading_service._public_url(stored.rel)
+    item = _index_item(uploading_service, stored.rel)
+    assert item["imagebed"] is True
+    assert item["remote_url"] == stored.url
+
+
+def test_async_save_wait_for_remote_times_out_to_local_url(
+    uploading_service,
+    fake_imagebed,
+    monkeypatch,
+) -> None:
+    """A stalled imagebed must not hang the response: fall back to the local URL."""
+    monkeypatch.setenv("IMAGEBED_URL_WAIT_SECONDS", "0.4")
+    fake_imagebed.upload_started = Event()
+    fake_imagebed.upload_release = Event()
+    image = _png_bytes((48, 32))
+    started = time.monotonic()
+    stored = uploading_service.save(image, wait_for_remote=True)
+    elapsed = time.monotonic() - started
+
+    assert fake_imagebed.upload_started.wait(10.0) is True
+    assert elapsed < 5.0
+    assert stored.storage == "local"
+    assert stored.url == uploading_service._public_url(stored.rel)
+    fake_imagebed.upload_release.set()
+
+
 def test_async_worker_uploads_compressed_delivery_copy(
     uploading_service,
     fake_imagebed,
