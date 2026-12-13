@@ -1086,6 +1086,23 @@ def test_async_delivery_copy_falls_back_to_original_when_compression_fails() -> 
     assert build_imagebed_delivery_copy(payload, max_edge=0, quality=88) == (payload, "")
 
 
+def test_delivery_copy_keeps_4k_resolution_and_lowers_quality() -> None:
+    """4K upscales must stay 4K in the delivery copy (cap raised to 4096) and
+    use the reduced large-copy quality so the narrow upload stays feasible."""
+    upscaled = _noisy_png_bytes((3840, 2160))
+    delivery, extension = build_imagebed_delivery_copy(upscaled, max_edge=4096, quality=88)
+
+    assert extension == ".webp"
+    with Image.open(io.BytesIO(delivery)) as image:
+        assert image.size == (3840, 2160)
+        # Same pixels encoded at the caller quality would be clearly larger:
+        # the large-copy branch must have reduced it.
+        reference = io.BytesIO()
+        image.save(reference, format="WEBP", quality=88, method=4)
+    assert len(delivery) <= len(reference.getvalue())
+    assert len(delivery) < len(upscaled)
+
+
 def test_async_delivery_settings_clamp() -> None:
     assert imagebed_delivery_settings({}) == (2048, 88)
     assert imagebed_delivery_settings(

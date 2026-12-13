@@ -54,7 +54,14 @@ IMAGEBED_UPLOAD_PENDING_SCAN_SECS = 60.0
 # URL-mode responses hand the link to the caller immediately, so a pending
 # async upload would surface the slow local origin URL (and lose it on the
 # retention cleanup). Bounded wait for the queued delivery copy to land.
-IMAGEBED_URL_WAIT_SECS = 45.0
+# Upscaled 2K/4K copies are multi-megabyte and take much longer than small
+# ones over the ~11-15KB/s link, so the wait must cover them; a broken/slow
+# link is worse for the caller than a longer response.
+IMAGEBED_URL_WAIT_SECS = 120.0
+# Delivery copies above this edge get a slightly lower WebP quality: at 4K the
+# upload is the bottleneck, and the local original still keeps full quality.
+IMAGEBED_DELIVERY_LARGE_EDGE = 2_048
+IMAGEBED_DELIVERY_LARGE_QUALITY = 82
 IMAGEBED_DELIVERY_MAX_EDGE_LIMIT = 16_384
 IMAGEBED_DELIVERY_QUALITY_MIN = 50
 IMAGEBED_DELIVERY_QUALITY_MAX = 100
@@ -270,14 +277,20 @@ def build_imagebed_delivery_copy(
                 has_alpha = "A" in frame.getbands() or "transparency" in frame.info
                 frame = frame.convert("RGBA" if has_alpha else "RGB")
             frame.thumbnail((max_edge, max_edge), Image.LANCZOS)
+            delivery_quality = max(
+                IMAGEBED_DELIVERY_QUALITY_MIN,
+                min(IMAGEBED_DELIVERY_QUALITY_MAX, quality),
+            )
+            if max(frame.size) > IMAGEBED_DELIVERY_LARGE_EDGE:
+                # 4K-ish copies dominate the upload time; a small quality
+                # reduction keeps the narrow-link push feasible while the local
+                # original retains the full fidelity.
+                delivery_quality = min(delivery_quality, IMAGEBED_DELIVERY_LARGE_QUALITY)
             output = io.BytesIO()
             frame.save(
                 output,
                 format="WEBP",
-                quality=max(
-                    IMAGEBED_DELIVERY_QUALITY_MIN,
-                    min(IMAGEBED_DELIVERY_QUALITY_MAX, quality),
-                ),
+                quality=delivery_quality,
                 method=4,
             )
         compressed = output.getvalue()
