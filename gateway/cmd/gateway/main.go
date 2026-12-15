@@ -11,6 +11,11 @@
 //	                lazily (Acquire/Release/Stats) and by a 30s sweeper, so a
 //	                Python process that dies without /v1/lease/release cannot
 //	                pin an account's concurrency slot forever.
+//	IMAGEBED_HEALTH_INTERVAL_SECS  optional image-bed health watchdog interval,
+//	                default 60; 0 disables; range 5..3600.
+//	IMAGEBED_HEALTH_BASE_URL       optional initial watchdog target (normally
+//	                learned from the first /v1/imagebed/* request).
+//	IMAGEBED_HEALTH_API_PATH       optional, default "/GPT/api.php".
 //
 // Image-bed uploads (POST /v1/imagebed/upload) read assets from the same local
 // image directory Python writes.  Optional operator overrides:
@@ -33,6 +38,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"strconv"
@@ -46,10 +52,12 @@ import (
 )
 
 type server struct {
-	ix       *scheduler.Index
-	st       *store.Store // nil when DATABASE_URL is not set
-	token    string
-	imagebed *imagebed.Uploader // nil only in legacy unit-test servers
+	ix        *scheduler.Index
+	st        *store.Store // nil when DATABASE_URL is not set
+	token     string
+	imagebed  *imagebed.Uploader // nil only in legacy unit-test servers
+	watch     *imagebed.Watchdog // nil in legacy unit-test servers; nil-safe
+	startedAt time.Time          // for /v1/ops/summary uptime_secs
 }
 
 // --- helpers -----------------------------------------------------------------
@@ -321,6 +329,9 @@ func (s *server) imagebedUpload(w http.ResponseWriter, r *http.Request) {
 	// Without this a canceled caller could leave the gateway retrying in the
 	// background and uploading a duplicate after Python fell back.
 	_, _ = io.Copy(io.Discard, r.Body)
+	// Remember the target for the health watchdog even if the upload itself
+	// later fails validation.
+	s.watch.RememberTarget(in.BaseURL, in.APIPath)
 	timeoutSeconds := in.TimeoutSecs
 	if timeoutSeconds < 0 || timeoutSeconds != timeoutSeconds {
 		timeoutSeconds = 0 // non-finite/negative -> uploader default
@@ -398,6 +409,7 @@ func (s *server) imagebedHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	query := r.URL.Query()
+	s.watch.RememberTarget(query.Get("base_url"), query.Get("api_path"))
 	health, err := s.imagebed.Health(r.Context(), query.Get("base_url"), query.Get("api_path"), "")
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -427,11 +439,13 @@ func (s *server) imagebedUsage(w http.ResponseWriter, r *http.Request) {
 	if !decodeImagebedRequest(w, r, &in, elapsed()) {
 		return
 	}
+	s.watch.RememberTarget(in.BaseURL, in.APIPath)
 	usage, err := s.imagebed.Usage(r.Context(), in.BaseURL, in.APIPath, in.Token)
 	if err != nil {
 		writeImagebedOpError(w, r, err, elapsed())
 		return
 	}
+	s.watch.RecordUsage()
 	reply(w, imagebedOpsResponse{OK: true, Data: usage, ElapsedMs: elapsed()})
 }
 
@@ -449,6 +463,8 @@ func (s *server) imagebedCleanup(w http.ResponseWriter, r *http.Request) {
 	if !decodeImagebedRequest(w, r, &in, elapsed()) {
 		return
 	}
+	s.watch.RememberTarget(in.BaseURL, in.APIPath)
+	cleanupStarted := time.Now()
 	result, err := s.imagebed.Cleanup(
 		r.Context(),
 		in.BaseURL,
@@ -457,6 +473,10 @@ func (s *server) imagebedCleanup(w http.ResponseWriter, r *http.Request) {
 		in.MaxMB,
 		in.RetentionHours,
 	)
+	cleanupElapsed := time.Since(cleanupStarted)
+	// Record both success and failure so /v1/ops/summary can show the last
+	// cleanup outcome; the token is passed only for error redaction.
+	s.watch.RecordCleanup(result, err, cleanupElapsed, in.Token)
 	if err != nil {
 		writeImagebedOpError(w, r, err, elapsed())
 		return
@@ -477,6 +497,7 @@ func (s *server) imagebedDelete(w http.ResponseWriter, r *http.Request) {
 	if !decodeImagebedRequest(w, r, &in, elapsed()) {
 		return
 	}
+	s.watch.RememberTarget(in.BaseURL, in.APIPath)
 	result, err := s.imagebed.Delete(r.Context(), in.BaseURL, in.APIPath, in.Token, in.ID, in.Path)
 	if err != nil {
 		writeImagebedOpError(w, r, err, elapsed())
@@ -605,6 +626,42 @@ func (s *server) stats(w http.ResponseWriter, _ *http.Request) {
 	reply(w, out)
 }
 
+// opsSummary handles GET /v1/ops/summary: one aggregated view for load
+// dashboards / incident response.  It reuses scheduler.Stats (the exact same
+// struct /v1/stats serializes) and the image-bed watchdog snapshot; keys are
+// stable and additive:
+//
+//	ok            always true on a 200 response
+//	uptime_secs   gateway process uptime (0 in legacy test servers without startedAt)
+//	db            status counts; null when DATABASE_URL is unset or the query fails
+//	index         same object as /v1/stats "index"
+//	imagebed      {"watch": {...}, "last_cleanup": {...}|null, "last_usage_at": "..."|null}
+//
+// No image-bed history is represented by watch.target=null, watch.last_probe_*=null
+// and last_cleanup=null (the watch object itself is always present).
+func (s *server) opsSummary(w http.ResponseWriter, r *http.Request) {
+	var db map[string]int
+	if s.st != nil {
+		if counts, err := s.st.CountByStatus(r.Context()); err == nil {
+			db = counts
+		}
+	}
+	uptime := 0.0
+	if !s.startedAt.IsZero() {
+		uptime = math.Round(time.Since(s.startedAt).Seconds()*1000) / 1000
+		if uptime < 0 {
+			uptime = 0
+		}
+	}
+	reply(w, map[string]any{
+		"ok":          true,
+		"uptime_secs": uptime,
+		"db":          db,
+		"index":       s.ix.Stats(),
+		"imagebed":    s.watch.Snapshot(),
+	})
+}
+
 // --- startup -----------------------------------------------------------------
 
 func loadFromDB(ctx context.Context, st *store.Store, ix *scheduler.Index) error {
@@ -723,6 +780,42 @@ func leaseTTLFromEnv(logf func(string, ...any)) time.Duration {
 	return ttl
 }
 
+// healthIntervalFromEnv parses IMAGEBED_HEALTH_INTERVAL_SECS.
+//
+//	unset / empty -> default 60s
+//	<= 0          -> disabled (0)
+//	1..4          -> clamped to 5s
+//	> 3600        -> clamped to 3600s
+//	invalid       -> log warning + default 60s
+func healthIntervalFromEnv(logf func(string, ...any)) time.Duration {
+	raw := strings.TrimSpace(os.Getenv("IMAGEBED_HEALTH_INTERVAL_SECS"))
+	if raw == "" {
+		return imagebed.DefaultHealthInterval
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil {
+		if logf != nil {
+			logf(
+				"gateway: invalid IMAGEBED_HEALTH_INTERVAL_SECS=%q, using default %s",
+				raw,
+				imagebed.DefaultHealthInterval,
+			)
+		}
+		return imagebed.DefaultHealthInterval
+	}
+	if seconds <= 0 {
+		return 0
+	}
+	interval := time.Duration(seconds) * time.Second
+	if interval < imagebed.MinHealthInterval {
+		interval = imagebed.MinHealthInterval
+	}
+	if interval > imagebed.MaxHealthInterval {
+		interval = imagebed.MaxHealthInterval
+	}
+	return interval
+}
+
 // runLeaseSweeper calls ExpireLeases on a fixed interval until ctx is done or
 // the process exits.  The gateway starts it only when the lease TTL is > 0.
 func runLeaseSweeper(ctx context.Context, ix *scheduler.Index, interval time.Duration) {
@@ -795,6 +888,7 @@ func main() {
 	if addr == "" {
 		addr = "127.0.0.1:8081"
 	}
+	startedAt := time.Now()
 
 	leaseTTL := leaseTTLFromEnv(log.Printf)
 	ix := newLeaseIndex(leaseTTL, log.Printf)
@@ -839,7 +933,42 @@ func main() {
 		imagebedConfig.DefaultTimeout,
 		imagebedConfig.OpsTimeout,
 	)
-	s := &server{ix: ix, st: st, token: token, imagebed: uploader}
+	healthInterval := healthIntervalFromEnv(log.Printf)
+	watch := imagebed.NewWatchdog(
+		uploader,
+		healthInterval,
+		os.Getenv("IMAGEBED_HEALTH_BASE_URL"),
+		os.Getenv("IMAGEBED_HEALTH_API_PATH"),
+		log.Printf,
+	)
+	if healthInterval > 0 {
+		if target := watch.Target(); target != nil {
+			log.Printf(
+				"gateway: imagebed health watchdog interval=%s target=%s%s",
+				healthInterval,
+				target.BaseURL,
+				target.APIPath,
+			)
+		} else {
+			log.Printf(
+				"gateway: imagebed health watchdog interval=%s target=unset (learns from first /v1/imagebed/* request)",
+				healthInterval,
+			)
+		}
+		go watch.Run(context.Background())
+	} else {
+		log.Println(
+			"gateway: imagebed health watchdog disabled (IMAGEBED_HEALTH_INTERVAL_SECS<=0)",
+		)
+	}
+	s := &server{
+		ix:        ix,
+		st:        st,
+		token:     token,
+		imagebed:  uploader,
+		watch:     watch,
+		startedAt: startedAt,
+	}
 	mux := newMux(s)
 	srv := &http.Server{
 		Addr:              addr,
@@ -867,6 +996,8 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /v1/stats", s.auth(s.stats))
 	// Lease-focused alias for dashboards; same payload/auth as /v1/stats.
 	mux.HandleFunc("GET /v1/lease/stats", s.auth(s.stats))
+	// Aggregated ops view for load dashboards / incident response.
+	mux.HandleFunc("GET /v1/ops/summary", s.auth(s.opsSummary))
 	mux.HandleFunc("POST /v1/accounts/upsert", s.auth(s.upsert))
 	mux.HandleFunc("POST /v1/accounts/remove", s.auth(s.remove))
 	mux.HandleFunc("POST /v1/lease/acquire", s.auth(s.acquire))

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Literal
 from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -60,6 +61,7 @@ from services.account_check_queue import job_queue
 from services.task_scheduler import task_scheduler
 from services.account_scoring import egress_snapshot
 from services.account_service import account_service
+from services import gateway_client
 from services.upstream_circuit import upstream_circuit
 from services.adaptive_governor import governor
 from services.auth_view import build_auth_view
@@ -255,6 +257,34 @@ def _proxy_group_id(value: object) -> str:
     if raw.lower().startswith("group:"):
         raw = raw.split(":", 1)[1]
     return raw.strip()
+
+
+_GATEWAY_OPS_SUMMARY_TIMEOUT_SECONDS = 0.5
+_GATEWAY_OPS_SUMMARY_WAIT_SECONDS = 0.6
+
+
+async def _gateway_ops_summary_view() -> dict[str, Any] | None:
+    """Fetch the Go gateway ops summary without blocking the load endpoint.
+
+    ``gateway_client.ops_summary`` owns the enabled/failure contract (returns
+    None when the gateway is disabled, unavailable, or times out).  The call
+    runs in a worker thread with a hard upper bound so ``/api/system/load``
+    never waits longer than the gateway's own 0.5s budget.
+    """
+    ops_summary = getattr(gateway_client, "ops_summary", None)
+    if not callable(ops_summary):
+        return None
+    try:
+        summary = await asyncio.wait_for(
+            run_in_threadpool(
+                ops_summary,
+                timeout=_GATEWAY_OPS_SUMMARY_TIMEOUT_SECONDS,
+            ),
+            timeout=_GATEWAY_OPS_SUMMARY_WAIT_SECONDS,
+        )
+    except Exception:
+        return None
+    return summary if isinstance(summary, dict) else None
 
 
 def create_router(app_version: str) -> APIRouter:
@@ -579,6 +609,7 @@ def create_router(app_version: str) -> APIRouter:
             )
         except Exception:
             thread_tokens = 0
+        gateway_summary = await _gateway_ops_summary_view()
         return {
             "admission": gate.stats(),
             "thread_tokens": thread_tokens,
@@ -591,6 +622,7 @@ def create_router(app_version: str) -> APIRouter:
             "queue": job_queue().stats(),
             "upstream_circuit": upstream_circuit.snapshot(),
             "egress": egress_snapshot(),
+            "gateway": gateway_summary,
         }
 
     @router.get("/api/system/pool-alerts")

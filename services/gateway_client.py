@@ -33,6 +33,14 @@ Operational image-bed calls (1.9.56) use the same switch/gateway config:
 ``imagebed_health`` return the normalized ``data``/``health`` object, and raise
 ``GatewayImagebedError`` on failure so callers can fall back once to the direct
 PHP client.
+
+Operational aggregation (1.9.60):
+
+    GET /v1/ops/summary -> gateway/index/imagebed-health/cleanup snapshot
+
+``ops_summary`` uses a short default timeout and returns ``None`` on any
+timeout/transport/HTTP/JSON failure so ``/api/system/load`` never blocks on an
+unhealthy gateway; it never logs the Bearer token.
 """
 from __future__ import annotations
 
@@ -260,6 +268,21 @@ def stats() -> dict | None:
     Bearer-token auth as the rest of the account/lease API.
     """
     return _get("/v1/stats")
+
+
+OPS_SUMMARY_PATH = "/v1/ops/summary"
+
+
+def ops_summary(timeout: float = 0.5) -> dict | None:
+    """Return the gateway's aggregated ops snapshot, or None if unavailable.
+
+    Used by ``/api/system/load`` for the ``gateway`` block.  The call is
+    intentionally short-lived: timeout, transport errors, non-2xx responses,
+    bad JSON and non-object JSON all return None and never raise.  Auth uses
+    the same Bearer token as the lease API; the token is never logged.
+    """
+    result = _get(OPS_SUMMARY_PATH, timeout=timeout)
+    return result if isinstance(result, dict) else None
 
 
 # ---------------------------------------------------------------------------

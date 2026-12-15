@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.60] 2026-12-16 06:35
+
+Go 网关运维聚合与图床健康看门狗 + `/api/system/load` 网关视图。
+
+### 背景
+- 巡检需要 `docker exec` 查 `/v1/stats` 才能看到网关 inflight/leases/expired；`/api/system/load` 没有网关视图。
+- 图床 health 依赖 Python 主动调用，Go 网关没有后台健康探测；cleanup / usage 最近结果无集中记录。
+
+### 改动
+- **Go 图床健康看门狗**（`gateway/internal/imagebed/watchdog.go`）：从任意 `/v1/imagebed/*` 请求学习目标（`base_url`/`api_path`；也可用 `IMAGEBED_HEALTH_BASE_URL` / `IMAGEBED_HEALTH_API_PATH` 作为初始种子）；后台每 `IMAGEBED_HEALTH_INTERVAL_SECS`（默认 60s，0 关闭，5~3600）探测 health（`ok && storage_writable` 才算健康）；记录 `last_probe_at / last_probe_ok / last_ok_at / consecutive_failures / last_error（脱敏截断）/ elapsed_ms`；仅在状态转换时输出 `imagebed_health_ok` / `imagebed_health_degraded`；目标切换重置探测状态；启动时未知目标则跳过探测。
+- **cleanup / usage 记录**：最近一次 cleanup 的成功/失败、`removed/freed_mb/elapsed_ms/error`（token 脱敏，不泄漏）与最近 usage 时间。
+- **新增 `GET /v1/ops/summary`**（Bearer）：`{ok, uptime_secs, db, index（与 /v1/stats 一致，含 leases/expired/oldest_lease_secs/lease_ttl_secs/by_bucket）, imagebed:{watch, last_cleanup, last_usage_at}}`；原 `/v1/stats`、`/v1/lease/stats`、`/v1/imagebed/*` 行为不变。
+- **Python**：`gateway_client.ops_summary(timeout=0.5)`（超时/传输/非 2xx/坏 JSON 返回 None，不抛异常、不记录 token）；`/api/system/load` 新增 `gateway` 字段（线程池调用 + 0.6s 硬上限，网关异常时为 null，不拖慢 load）。
+- 测试：新增 16 个 Go 看门狗/ops handler 用例、3 个 gateway_client 用例、4 个 load 网关视图用例。
+
+### 验证
+- 全量 pytest：**964 passed / 1 skipped**（1.9.54~1.9.60 累计 +72）。
+- Go：`go test ./...` 全绿（cmd/gateway 36、imagebed 64、scheduler 24 用例）、`go vet ./...`、`gofmt -l` 通过。
+- 上线后验证：`/api/system/load` 的 `gateway` 块；上传/usage 后 60s 内 `imagebed_health_ok`；手动 cleanup 后 `last_cleanup` 更新。
+
+### 边界
+- 未配置初始种子时，看门狗需先观察到一次 `/v1/imagebed/*` 请求才开始探测（启动初期 `watch.target=null`，属预期）。
+- 看门狗只观测、不改变上传/清理流程；cleanup 仍由 Python 调度触发（经 Go `/v1/imagebed/cleanup`）。
+
 ## [1.9.59] 2026-12-16 04:35
 
 Go 网关租约释放配对修复（1.9.58 线上回归发现）。
