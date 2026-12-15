@@ -59,6 +59,16 @@ IMAGEBED_UPLOAD_PENDING_SCAN_SECS = 60.0
 # ones over the ~11-15KB/s link, so the wait must cover them; a broken/slow
 # link is worse for the caller than a longer response.
 IMAGEBED_URL_WAIT_SECS = 120.0
+# 1.9.56: 2K/4K originals measured 9.4~10.6MB and 142-188s to upload to the
+# Wuhan image bed.  Large images therefore get a 240s window (small images keep
+# 120s); otherwise URL mode handed the caller the slow local origin link just
+# before the upload completed.  IMAGEBED_URL_WAIT_SECONDS still globally
+# overrides both values, and IMAGEBED_URL_WAIT_LARGE_SECONDS can tune the large
+# window (never below the base window).
+IMAGEBED_URL_WAIT_LARGE_SECS = 240.0
+IMAGEBED_URL_WAIT_LARGE_MIN_BYTES = 6 * 1024 * 1024
+# Only log successful waits that actually held the request for a while.
+IMAGEBED_URL_WAIT_SLOW_LOG_SECS = 30.0
 # Delivery copies above this edge get a slightly lower WebP quality: at 4K the
 # upload is the bottleneck, and the local original still keeps full quality.
 IMAGEBED_DELIVERY_LARGE_EDGE = 2_048
@@ -534,17 +544,43 @@ class ImageStorageService:
 
     @staticmethod
     def _imagebed_gateway_configured(settings: dict[str, object]) -> bool:
-        """True when the Go gateway should own the image-bed upload.
+        """True when the Go gateway should own the image-bed operation.
 
         Requires the switch + GATEWAY_TOKEN (checked by gateway_client) plus a
         configured image bed; a missing image-bed config keeps the existing
         Python error path so the settings page still reports the real problem.
         """
-        if not gateway_client.imagebed_upload_enabled():
+        if not gateway_client.imagebed_gateway_enabled():
             return False
         return bool(_clean(settings.get("imagebed_base_url"))) and bool(
             _clean(settings.get("imagebed_token"))
         )
+
+    @staticmethod
+    def _imagebed_gateway_connection(
+        settings: dict[str, object],
+    ) -> tuple[str, str, str]:
+        return (
+            _clean(settings.get("imagebed_base_url")),
+            _clean(settings.get("imagebed_api_path")) or "/GPT/api.php",
+            _clean(settings.get("imagebed_token")),
+        )
+
+    @staticmethod
+    def _log_imagebed_gateway_fallback(
+        op: str,
+        error: str,
+        *,
+        token: str = "",
+    ) -> None:
+        message = error
+        if token:
+            message = message.replace(token, "***")
+        logger.warning({
+            "event": "imagebed_gateway_fallback",
+            "op": op,
+            "error": message[:500],
+        })
 
     def _upload_imagebed_via_gateway(
         self,
@@ -601,6 +637,102 @@ class ImageStorageService:
             "elapsed_ms": elapsed_ms,
         })
         return meta
+
+    def _imagebed_usage_via_gateway(
+        self,
+        settings: dict[str, object],
+    ) -> dict[str, object] | None:
+        """Fetch stats through the Go gateway; log and return None on failure."""
+        base_url, api_path, token = self._imagebed_gateway_connection(settings)
+        try:
+            return gateway_client.imagebed_usage(
+                base_url=base_url,
+                api_path=api_path,
+                token=token,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure falls back to PHP
+            self._log_imagebed_gateway_fallback(
+                "usage",
+                str(exc) or exc.__class__.__name__,
+                token=token,
+            )
+            return None
+
+    def _imagebed_cleanup_via_gateway(
+        self,
+        settings: dict[str, object],
+        *,
+        max_mb: int,
+        retention_hours: int,
+    ) -> dict[str, object] | None:
+        """Run cleanup through the Go gateway; log and return None on failure."""
+        base_url, api_path, token = self._imagebed_gateway_connection(settings)
+        try:
+            return gateway_client.imagebed_cleanup(
+                base_url=base_url,
+                api_path=api_path,
+                token=token,
+                max_mb=max_mb,
+                retention_hours=retention_hours,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure falls back to PHP
+            self._log_imagebed_gateway_fallback(
+                "cleanup",
+                str(exc) or exc.__class__.__name__,
+                token=token,
+            )
+            return None
+
+    def _imagebed_health_via_gateway(
+        self,
+        settings: dict[str, object],
+    ) -> dict[str, object] | None:
+        """Check health through the Go gateway; log and return None on failure."""
+        base_url, api_path, token = self._imagebed_gateway_connection(settings)
+        try:
+            return gateway_client.imagebed_health(
+                base_url=base_url,
+                api_path=api_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure falls back to PHP
+            self._log_imagebed_gateway_fallback(
+                "health",
+                str(exc) or exc.__class__.__name__,
+                token=token,
+            )
+            return None
+
+    def _delete_imagebed_remote(
+        self,
+        settings: dict[str, object],
+        *,
+        id: str | None = None,
+        path: str | None = None,
+    ) -> dict[str, object]:
+        """Delete one remote image-bed object, preferring the Go gateway.
+
+        A gateway failure logs ``imagebed_gateway_fallback`` (op=delete) and
+        falls back once to the direct PHP client.  The fallback exception
+        propagates unchanged so the existing delete/orphan error logging and
+        best-effort semantics stay the same.
+        """
+        if self._imagebed_gateway_configured(settings):
+            base_url, api_path, token = self._imagebed_gateway_connection(settings)
+            try:
+                return gateway_client.imagebed_delete(
+                    base_url=base_url,
+                    api_path=api_path,
+                    token=token,
+                    id=_clean(id),
+                    path=_clean(path),
+                )
+            except Exception as exc:  # noqa: BLE001 - single fallback to PHP
+                self._log_imagebed_gateway_fallback(
+                    "delete",
+                    str(exc) or exc.__class__.__name__,
+                    token=token,
+                )
+        return self._imagebed_client(settings).delete(id=id, path=path)
 
     def _write_local_fallback(
         self,
@@ -948,36 +1080,109 @@ class ImageStorageService:
         relative_dir = Path(now.strftime("%Y"), now.strftime("%m"), now.strftime("%d"))
         return f"{relative_dir.as_posix()}/{filename}"
 
-    def _imagebed_url_wait_seconds(self) -> float:
-        micro = os.environ.get("IMAGEBED_URL_WAIT_SECONDS")
-        if micro is not None:
-            try:
-                return max(0.0, float(micro))
-            except (TypeError, ValueError):
-                pass
-        return IMAGEBED_URL_WAIT_SECS
+    @staticmethod
+    def _imagebed_url_wait_env_seconds(name: str) -> float | None:
+        raw = os.environ.get(name)
+        if raw is None:
+            return None
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            return None
+
+    def _imagebed_url_wait_seconds(self, size_bytes: int = 0) -> float:
+        """Return the URL-mode wait window for an asset of ``size_bytes``.
+
+        Priority:
+
+        1. ``IMAGEBED_URL_WAIT_SECONDS`` is the global override (``0`` disables
+           waiting); it applies to every size so existing tests/operators keep
+           one rollback knob.
+        2. Images >= ``IMAGEBED_URL_WAIT_LARGE_MIN_BYTES`` (6MiB) use
+           ``IMAGEBED_URL_WAIT_LARGE_SECS`` (240s), optionally overridden by
+           ``IMAGEBED_URL_WAIT_LARGE_SECONDS``; the large window is never
+           smaller than the base window.
+        3. Smaller images keep ``IMAGEBED_URL_WAIT_SECS`` (120s).
+        """
+        global_override = self._imagebed_url_wait_env_seconds("IMAGEBED_URL_WAIT_SECONDS")
+        if global_override is not None:
+            return global_override
+        base = IMAGEBED_URL_WAIT_SECS
+        try:
+            size = max(0, int(size_bytes or 0))
+        except (TypeError, ValueError, OverflowError):
+            size = 0
+        if size < IMAGEBED_URL_WAIT_LARGE_MIN_BYTES:
+            return base
+        large_override = self._imagebed_url_wait_env_seconds("IMAGEBED_URL_WAIT_LARGE_SECONDS")
+        large = large_override if large_override is not None else IMAGEBED_URL_WAIT_LARGE_SECS
+        return max(base, large)
 
     def _wait_for_imagebed_remote(
         self,
         rel: str,
         deadline_monotonic: float | None = None,
     ) -> dict[str, object] | None:
-        """Block briefly until the queued imagebed upload records its URL."""
-        timeout = self._imagebed_url_wait_seconds()
+        """Block briefly until the queued imagebed upload records its URL.
+
+        The wait limit follows the asset size stored in the catalog: small
+        images keep the 120s window, >=6MiB originals get 240s (1.9.56).  If the
+        item is not visible on the first pass we start with the base window and
+        recompute as soon as its real size appears.
+        """
+        started = time.monotonic()
+        timeout = self._imagebed_url_wait_seconds(0)
         if timeout <= 0:
             return None
-        started = time.monotonic()
+        size_bytes = 0
         while True:
             with self._index_guard():
                 item = self._load_clean_index().get(rel)
-            if isinstance(item, dict) and _clean(item.get("remote_url")):
-                return item
+            if isinstance(item, dict):
+                item_size = max(0, _to_int(item.get("size")))
+                if item_size != size_bytes:
+                    # The item (or its real size) just became visible: recompute
+                    # the window so a late-visible 10MB original still gets the
+                    # large-image budget.
+                    size_bytes = item_size
+                    timeout = self._imagebed_url_wait_seconds(size_bytes)
+                remote_url = _clean(item.get("remote_url"))
+                if remote_url:
+                    waited_ms = int((time.monotonic() - started) * 1000)
+                    if waited_ms >= int(IMAGEBED_URL_WAIT_SLOW_LOG_SECS * 1000):
+                        logger.info({
+                            "event": "imagebed_url_wait_done",
+                            "rel": rel,
+                            "size_bytes": size_bytes,
+                            "waited_ms": waited_ms,
+                            "url": remote_url[:300],
+                        })
+                    return item
             elapsed = time.monotonic() - started
             if elapsed >= timeout:
+                logger.warning({
+                    "event": "imagebed_url_wait_timeout",
+                    "rel": rel,
+                    "size_bytes": size_bytes,
+                    "wait_secs": timeout,
+                    "elapsed_ms": int(elapsed * 1000),
+                })
                 return item if isinstance(item, dict) else None
             if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
+                logger.warning({
+                    "event": "imagebed_url_wait_timeout",
+                    "rel": rel,
+                    "size_bytes": size_bytes,
+                    "wait_secs": timeout,
+                    "elapsed_ms": int(elapsed * 1000),
+                })
                 return item if isinstance(item, dict) else None
-            time.sleep(min(0.5, max(0.05, timeout - elapsed)))
+            next_check = min(0.5, max(0.05, timeout - elapsed))
+            if deadline_monotonic is not None:
+                remaining_deadline = deadline_monotonic - time.monotonic()
+                if remaining_deadline > 0:
+                    next_check = min(next_check, max(0.05, remaining_deadline))
+            time.sleep(next_check)
 
     def save(
         self,
@@ -1631,7 +1836,8 @@ class ImageStorageService:
                 # gallery entry (otherwise the UI keeps a permanently dead
                 # asset listed).
                 try:
-                    self._imagebed_client(self.settings()).delete(
+                    self._delete_imagebed_remote(
+                        self.settings(),
                         id=imagebed_id or None,
                         path=_clean(current.get("imagebed_path")) or rel,
                     )
@@ -2876,7 +3082,8 @@ class ImageStorageService:
         imagebed_id = _clean(meta.get("id"))
         imagebed_path = _clean(meta.get("path")) or rel
         try:
-            self._imagebed_client(settings).delete(
+            self._delete_imagebed_remote(
+                settings,
                 id=imagebed_id or None,
                 path=imagebed_path,
             )
@@ -2958,19 +3165,24 @@ class ImageStorageService:
         return self.imagebed_settings()
 
     def test_imagebed(self) -> dict[str, object]:
-        client = self._imagebed_client(self.settings())
+        settings = self.settings()
         started = time.monotonic()
-        try:
-            health = client.health()
-        except Exception as exc:  # noqa: BLE001 - surfaced as a test result
-            return {
-                "ok": False,
-                "latency_ms": int((time.monotonic() - started) * 1000),
-                "storage": False,
-                "php": "",
-                "formats": [],
-                "message": str(exc) or exc.__class__.__name__,
-            }
+        health: dict[str, object] | None = None
+        if self._imagebed_gateway_configured(settings):
+            health = self._imagebed_health_via_gateway(settings)
+        if health is None:
+            client = self._imagebed_client(settings)
+            try:
+                health = client.health()
+            except Exception as exc:  # noqa: BLE001 - surfaced as a test result
+                return {
+                    "ok": False,
+                    "latency_ms": int((time.monotonic() - started) * 1000),
+                    "storage": False,
+                    "php": "",
+                    "formats": [],
+                    "message": str(exc) or exc.__class__.__name__,
+                }
         latency_ms = int((time.monotonic() - started) * 1000)
         storage = bool(health.get("storage_writable"))
         healthy = bool(health.get("ok"))
@@ -2991,11 +3203,16 @@ class ImageStorageService:
         }
 
     def imagebed_usage(self) -> dict[str, object]:
-        client = self._imagebed_client(self.settings())
-        try:
-            data = client.stats()
-        except Exception as exc:  # noqa: BLE001 - normalized to a storage error
-            raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
+        settings = self.settings()
+        data: dict[str, object] | None = None
+        if self._imagebed_gateway_configured(settings):
+            data = self._imagebed_usage_via_gateway(settings)
+        if data is None:
+            client = self._imagebed_client(settings)
+            try:
+                data = client.stats()
+            except Exception as exc:  # noqa: BLE001 - normalized to a storage error
+                raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
         return _normalize_imagebed_usage(data)
 
     def imagebed_cleanup(self) -> dict[str, object]:
@@ -3004,14 +3221,22 @@ class ImageStorageService:
             raise ImageStorageError("自建图床未启用")
         max_mb = _setting_int(settings, "imagebed_max_mb", 0, 0, 10_485_760)
         retention_hours = _setting_int(settings, "imagebed_retention_hours", 0, 0, 87_600)
-        client = self._imagebed_client(settings)
-        try:
-            data = client.cleanup(
+        data: dict[str, object] | None = None
+        if self._imagebed_gateway_configured(settings):
+            data = self._imagebed_cleanup_via_gateway(
+                settings,
                 max_mb=max_mb,
                 retention_hours=retention_hours,
             )
-        except Exception as exc:  # noqa: BLE001 - normalized to a storage error
-            raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
+        if data is None:
+            client = self._imagebed_client(settings)
+            try:
+                data = client.cleanup(
+                    max_mb=max_mb,
+                    retention_hours=retention_hours,
+                )
+            except Exception as exc:  # noqa: BLE001 - normalized to a storage error
+                raise ImageStorageError(str(exc) or exc.__class__.__name__) from exc
         result: dict[str, object] = {
             "removed": max(0, _to_int(data.get("removed"))),
             "freed_mb": max(0.0, _to_float(data.get("freed_mb"))),

@@ -618,6 +618,9 @@ func TestResolveTimeoutAndTotalBudget(t *testing.T) {
 	if got, want := uploader.TotalBudget(300*time.Second), 1217*time.Second; got != want {
 		t.Fatalf("total budget: got %s want %s", got, want)
 	}
+	if got := uploader.Config().OpsTimeout; got != 60*time.Second {
+		t.Fatalf("default ops timeout: got %s", got)
+	}
 }
 
 func TestConfigFromEnv(t *testing.T) {
@@ -628,6 +631,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("IMAGEBED_UPLOAD_RETRY_DELAYS_MS", "10, 20, 30")
 	t.Setenv("IMAGEBED_MAX_BYTES", "12345")
 	t.Setenv("IMAGEBED_UPLOAD_TIMEOUT_SECS", "45")
+	t.Setenv("IMAGEBED_OPS_TIMEOUT_SECS", "35")
 
 	cfg := ConfigFromEnv()
 	if cfg.Root != root {
@@ -645,6 +649,9 @@ func TestConfigFromEnv(t *testing.T) {
 	if cfg.DefaultTimeout != 45*time.Second {
 		t.Fatalf("default timeout: %s", cfg.DefaultTimeout)
 	}
+	if cfg.OpsTimeout != 35*time.Second {
+		t.Fatalf("ops timeout: %s", cfg.OpsTimeout)
+	}
 
 	// Invalid values fall back to defaults instead of failing startup.
 	t.Setenv("IMAGEBED_UPLOAD_CONCURRENCY", "nope")
@@ -652,6 +659,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("IMAGEBED_UPLOAD_RETRY_DELAYS_MS", "bad,values")
 	t.Setenv("IMAGEBED_MAX_BYTES", "abc")
 	t.Setenv("IMAGEBED_UPLOAD_TIMEOUT_SECS", "9999")
+	t.Setenv("IMAGEBED_OPS_TIMEOUT_SECS", "nope")
 	fallback := ConfigFromEnv()
 	if fallback.Concurrency != DefaultConcurrency {
 		t.Fatalf("fallback concurrency: %d", fallback.Concurrency)
@@ -667,6 +675,14 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	if fallback.DefaultTimeout != 600*time.Second {
 		t.Fatalf("timeout should clamp to 600s, got %s", fallback.DefaultTimeout)
+	}
+	if fallback.OpsTimeout != 60*time.Second {
+		t.Fatalf("fallback ops timeout: %s", fallback.OpsTimeout)
+	}
+
+	t.Setenv("IMAGEBED_OPS_TIMEOUT_SECS", "9999")
+	if got := ConfigFromEnv().OpsTimeout; got != 300*time.Second {
+		t.Fatalf("ops timeout should clamp to 300s, got %s", got)
 	}
 }
 

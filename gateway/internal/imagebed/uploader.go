@@ -43,6 +43,9 @@ type Config struct {
 	DefaultTimeout time.Duration
 	MinTimeout     time.Duration
 	MaxTimeout     time.Duration
+	// OpsTimeout bounds usage/delete calls; cleanup gets OpsTimeout+30s.
+	// Operational calls are single-attempt (no retry storm).
+	OpsTimeout time.Duration
 }
 
 // ConfigFromEnv builds the production configuration.  Every variable is
@@ -55,6 +58,7 @@ type Config struct {
 //	IMAGEBED_UPLOAD_RETRY_DELAYS_MS default "1000,3000,8000"
 //	IMAGEBED_MAX_BYTES              default 33554432 (32MiB)
 //	IMAGEBED_UPLOAD_TIMEOUT_SECS    default 300, range 1..600
+//	IMAGEBED_OPS_TIMEOUT_SECS       default 60, range 1..300
 func ConfigFromEnv() Config {
 	return Config{
 		Client:         NewClient(),
@@ -66,6 +70,7 @@ func ConfigFromEnv() Config {
 		DefaultTimeout: time.Duration(envInt("IMAGEBED_UPLOAD_TIMEOUT_SECS", 300, 1, 600)) * time.Second,
 		MinTimeout:     MinAttemptTimeout,
 		MaxTimeout:     MaxAttemptTimeout,
+		OpsTimeout:     time.Duration(envInt("IMAGEBED_OPS_TIMEOUT_SECS", 60, 1, 300)) * time.Second,
 	}
 }
 
@@ -159,6 +164,9 @@ func NewUploader(cfg Config) *Uploader {
 	if cfg.DefaultTimeout > cfg.MaxTimeout {
 		cfg.DefaultTimeout = cfg.MaxTimeout
 	}
+	if cfg.OpsTimeout <= 0 {
+		cfg.OpsTimeout = DefaultOpsTimeout
+	}
 	return &Uploader{
 		cfg:      cfg,
 		client:   cfg.Client,
@@ -202,6 +210,29 @@ func (u *Uploader) Health(ctx context.Context, baseURL, apiPath, token string) (
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	return u.client.Health(ctx, baseURL, apiPath, token)
+}
+
+// Usage performs a single action=stats request (no retry; Python falls back to
+// the direct PHP client on failure).
+func (u *Uploader) Usage(ctx context.Context, baseURL, apiPath, token string) (*UsageResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.cfg.OpsTimeout)
+	defer cancel()
+	return u.client.Stats(ctx, baseURL, apiPath, token)
+}
+
+// Cleanup performs a single action=cleanup request.  Cleanup may remove many
+// files server-side, so it gets the same extra 30s budget Python uses.
+func (u *Uploader) Cleanup(ctx context.Context, baseURL, apiPath, token string, maxMB, retentionHours int64) (*CleanupResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.cfg.OpsTimeout+CleanupExtraBudget)
+	defer cancel()
+	return u.client.Cleanup(ctx, baseURL, apiPath, token, maxMB, retentionHours)
+}
+
+// Delete performs a single action=delete request.
+func (u *Uploader) Delete(ctx context.Context, baseURL, apiPath, token, id, path string) (*DeleteResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, u.cfg.OpsTimeout)
+	defer cancel()
+	return u.client.Delete(ctx, baseURL, apiPath, token, id, path)
 }
 
 // Upload uploads one local asset (or delivery copy) and returns the normalized

@@ -16,6 +16,7 @@
 //	IMAGEBED_UPLOAD_RETRY_DELAYS_MS default "1000,3000,8000"
 //	IMAGEBED_MAX_BYTES              default 33554432 (32MiB)
 //	IMAGEBED_UPLOAD_TIMEOUT_SECS    default 300, range 1..600
+//	IMAGEBED_OPS_TIMEOUT_SECS       default 60, range 1..300 (cleanup +30s)
 package main
 
 import (
@@ -149,6 +150,37 @@ type imagebedErrorResponse struct {
 	ElapsedMs int64  `json:"elapsed_ms"`
 }
 
+// Operational image-bed calls (usage/cleanup/delete) share this envelope:
+// 200 + {"ok":true,"data":<normalized>,"elapsed_ms":n}; failures reuse
+// imagebedErrorResponse so Python sees one error contract for every endpoint.
+type imagebedOpsRequest struct {
+	BaseURL string `json:"base_url"`
+	APIPath string `json:"api_path"`
+	Token   string `json:"token"`
+}
+
+type imagebedCleanupRequest struct {
+	BaseURL        string `json:"base_url"`
+	APIPath        string `json:"api_path"`
+	Token          string `json:"token"`
+	MaxMB          int64  `json:"max_mb"`
+	RetentionHours int64  `json:"retention_hours"`
+}
+
+type imagebedDeleteRequest struct {
+	BaseURL string `json:"base_url"`
+	APIPath string `json:"api_path"`
+	Token   string `json:"token"`
+	ID      string `json:"id"`
+	Path    string `json:"path"`
+}
+
+type imagebedOpsResponse struct {
+	OK        bool  `json:"ok"`
+	Data      any   `json:"data"`
+	ElapsedMs int64 `json:"elapsed_ms"`
+}
+
 func writeImagebedError(w http.ResponseWriter, status int, message, rel string, attempts int, elapsedMs int64) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -180,7 +212,7 @@ func imagebedErrorStatus(err error) int {
 		return http.StatusGatewayTimeout
 	}
 	var typed *imagebed.Error
-	if errors.As(err, &typed) {
+	if errors.As(err, &typed) && typed != nil {
 		switch typed.Kind {
 		case imagebed.KindInvalid:
 			return http.StatusBadRequest
@@ -209,6 +241,38 @@ func truncateRel(rel string) string {
 		return rel[:256]
 	}
 	return rel
+}
+
+// decodeImagebedRequest reads one small JSON body for the operational routes
+// and answers with the unified JSON error shape on failure.
+func decodeImagebedRequest(w http.ResponseWriter, r *http.Request, v any, elapsedMs int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeImagebedError(w, http.StatusRequestEntityTooLarge, "request body too large", "", 0, elapsedMs)
+			return false
+		}
+		writeImagebedError(w, http.StatusBadRequest, "bad request: "+err.Error(), "", 0, elapsedMs)
+		return false
+	}
+	// Let net/http observe a disconnected caller while the upstream request runs.
+	_, _ = io.Copy(io.Discard, r.Body)
+	return true
+}
+
+// writeImagebedOpError maps an operational call failure to the unified error
+// body.  Operational calls are single-attempt: attempts is 1 once the request
+// reached the client, 0 for caller-side validation/configuration errors.
+func writeImagebedOpError(w http.ResponseWriter, r *http.Request, err error, elapsedMs int64) {
+	if r.Context().Err() != nil {
+		return
+	}
+	attempts := 1
+	if errors.Is(err, imagebed.ErrInvalidRequest) {
+		attempts = 0
+	}
+	writeImagebedError(w, imagebedErrorStatus(err), err.Error(), "", attempts, elapsedMs)
 }
 
 // imagebedUpload handles POST /v1/imagebed/upload.
@@ -341,6 +405,78 @@ func (s *server) imagebedHealth(w http.ResponseWriter, r *http.Request) {
 		"health":     health,
 		"elapsed_ms": elapsed(),
 	})
+}
+
+// imagebedUsage handles POST /v1/imagebed/usage (alias: POST /v1/imagebed/stats).
+// It calls PHP action=stats with X-Api-Token and returns the same normalized
+// usage object as image_storage_service._normalize_imagebed_usage.
+func (s *server) imagebedUsage(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	elapsed := func() int64 { return time.Since(started).Milliseconds() }
+	if s.imagebed == nil {
+		writeImagebedError(w, http.StatusServiceUnavailable, "imagebed is not configured", "", 0, elapsed())
+		return
+	}
+	var in imagebedOpsRequest
+	if !decodeImagebedRequest(w, r, &in, elapsed()) {
+		return
+	}
+	usage, err := s.imagebed.Usage(r.Context(), in.BaseURL, in.APIPath, in.Token)
+	if err != nil {
+		writeImagebedOpError(w, r, err, elapsed())
+		return
+	}
+	reply(w, imagebedOpsResponse{OK: true, Data: usage, ElapsedMs: elapsed()})
+}
+
+// imagebedCleanup handles POST /v1/imagebed/cleanup.  It mirrors
+// ImagebedClient.cleanup(): form fields max_mb/retention_hours, clamped >= 0,
+// and returns {removed, freed_mb, after} with the after snapshot normalized.
+func (s *server) imagebedCleanup(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	elapsed := func() int64 { return time.Since(started).Milliseconds() }
+	if s.imagebed == nil {
+		writeImagebedError(w, http.StatusServiceUnavailable, "imagebed is not configured", "", 0, elapsed())
+		return
+	}
+	var in imagebedCleanupRequest
+	if !decodeImagebedRequest(w, r, &in, elapsed()) {
+		return
+	}
+	result, err := s.imagebed.Cleanup(
+		r.Context(),
+		in.BaseURL,
+		in.APIPath,
+		in.Token,
+		in.MaxMB,
+		in.RetentionHours,
+	)
+	if err != nil {
+		writeImagebedOpError(w, r, err, elapsed())
+		return
+	}
+	reply(w, imagebedOpsResponse{OK: true, Data: result, ElapsedMs: elapsed()})
+}
+
+// imagebedDelete handles POST /v1/imagebed/delete.  id and path are passed as
+// form fields exactly like ImagebedClient.delete(); at least one is required.
+func (s *server) imagebedDelete(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	elapsed := func() int64 { return time.Since(started).Milliseconds() }
+	if s.imagebed == nil {
+		writeImagebedError(w, http.StatusServiceUnavailable, "imagebed is not configured", "", 0, elapsed())
+		return
+	}
+	var in imagebedDeleteRequest
+	if !decodeImagebedRequest(w, r, &in, elapsed()) {
+		return
+	}
+	result, err := s.imagebed.Delete(r.Context(), in.BaseURL, in.APIPath, in.Token, in.ID, in.Path)
+	if err != nil {
+		writeImagebedOpError(w, r, err, elapsed())
+		return
+	}
+	reply(w, imagebedOpsResponse{OK: true, Data: result, ElapsedMs: elapsed()})
 }
 
 // --- handlers ----------------------------------------------------------------
@@ -569,12 +705,13 @@ func main() {
 	uploader := imagebed.NewUploader(imagebed.ConfigFromEnv())
 	imagebedConfig := uploader.Config()
 	log.Printf(
-		"gateway: imagebed upload root=%s concurrency=%d max_attempts=%d retry_delays=%v timeout=%s",
+		"gateway: imagebed upload root=%s concurrency=%d max_attempts=%d retry_delays=%v timeout=%s ops_timeout=%s",
 		imagebedConfig.Root,
 		imagebedConfig.Concurrency,
 		imagebedConfig.MaxAttempts,
 		imagebedConfig.RetryDelays,
 		imagebedConfig.DefaultTimeout,
+		imagebedConfig.OpsTimeout,
 	)
 	s := &server{ix: ix, st: st, token: token, imagebed: uploader}
 	mux := newMux(s)
@@ -614,5 +751,11 @@ func newMux(s *server) *http.ServeMux {
 	// falls back to services/imagebed_client.py on any non-2xx/failure.
 	mux.HandleFunc("POST /v1/imagebed/upload", s.imagebedAuth(s.imagebedUpload))
 	mux.HandleFunc("GET /v1/imagebed/health", s.imagebedAuth(s.imagebedHealth))
+	// Image-bed operations: Python prefers these over the direct PHP client and
+	// falls back once on any non-2xx/failure (single attempt, no retry storm).
+	mux.HandleFunc("POST /v1/imagebed/usage", s.imagebedAuth(s.imagebedUsage))
+	mux.HandleFunc("POST /v1/imagebed/stats", s.imagebedAuth(s.imagebedUsage)) // alias
+	mux.HandleFunc("POST /v1/imagebed/cleanup", s.imagebedAuth(s.imagebedCleanup))
+	mux.HandleFunc("POST /v1/imagebed/delete", s.imagebedAuth(s.imagebedDelete))
 	return mux
 }

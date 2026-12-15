@@ -7,6 +7,28 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.56] 2026-12-16 03:10
+
+大图原图 URL 等待延长 + 图床运维接口 Go 化。
+
+### 背景（实测）
+- 4K 原图 9.4~10.6MB 并发上传武汉图床：Go 网关单张 142~188s 成功，但 URL 模式等待仅 120s → 客户端拿到本地慢链接（`free.317ak.cc`，10MB 国内约 7 分钟）；上传完成 2~3 分钟后图库才切到 `image.317ak.com`。
+- 图床 `usage / cleanup / delete` 仍由 Python 直连 PHP；Go 网关已有 `upload / health`。
+
+### 改动
+- **大图 URL 等待**：新增 `IMAGEBED_URL_WAIT_LARGE_SECS=240`（≥6MiB 原图；`<6MiB` 仍 120s）；`IMAGEBED_URL_WAIT_SECONDS` 全局覆盖保持最高优先级；`IMAGEBED_URL_WAIT_LARGE_SECONDS` 可调且不小于基础值。等待上限按索引 `size` 动态判定（首轮条目未可见时先用基础值，可见后重算）；超时回退记 WARNING `imagebed_url_wait_timeout`，慢成功（≥30s）记 INFO `imagebed_url_wait_done`。
+- **Go 图床运维接口**：新增 `POST /v1/imagebed/usage`（别名 `/stats`）、`POST /v1/imagebed/cleanup`、`POST /v1/imagebed/delete`（`X-Gateway-Token` 鉴权）；Go 实现 PHP `stats/cleanup/delete` 协议与归一化（返回结构与 Python 一致）；`IMAGEBED_OPS_TIMEOUT_SECS`（默认 60s，cleanup +30s）；单次调用不重试。
+- **Python 接入**：`imagebed_usage` / `imagebed_cleanup` / `test_imagebed` / 两处 delete 在网关可用时优先 Go，失败单次回退直连 PHP 并记 `imagebed_gateway_fallback`（`op=usage|cleanup|delete|health`）；`gateway_client` 新增对应方法与实时 env 读取；`imagebed_client.py` 保持原样（回退/同步路径）。
+- 测试：新增 10 个 Go imagebed 用例、7 个 gateway handler 用例、34 个 Python 用例。
+
+### 验证
+- 全量 pytest：**916 passed / 1 skipped**（基线 882）；Go `go test ./...` 全绿（imagebed 52 用例）、`go vet ./...` 通过。
+- 上线后验证：4K/大图 URL 模式应返回 `image.317ak.com`；`imagebed_url_wait_done` / `timeout` 事件可观测；usage/cleanup 走 Go 网关（返回与 Python 一致）。
+
+### 说明
+- 大图 URL 模式最长等待 240s（原 120s）；若客户端（如 new-api/终端）自身读超时更短，仍可能提前断开。
+- Go 运维接口单次尝试；失败由 Python 回退直连兜底。
+
 ## [1.9.55] 2026-12-16 02:50
 
 Go 网关启动韧性修复（1.9.54 部署时发现）。

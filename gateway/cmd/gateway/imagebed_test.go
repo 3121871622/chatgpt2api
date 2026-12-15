@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +51,9 @@ func imagebedTestMux(t *testing.T, cfg imagebed.Config) http.Handler {
 	if cfg.MaxTimeout == 0 {
 		cfg.MaxTimeout = 2 * time.Second
 	}
+	if cfg.OpsTimeout == 0 {
+		cfg.OpsTimeout = 2 * time.Second
+	}
 	uploader := imagebed.NewUploader(cfg)
 	s := &server{ix: scheduler.NewIndex(32), token: testToken, imagebed: uploader}
 	return newMux(s)
@@ -67,7 +71,11 @@ func writeLocalImage(t *testing.T, root, rel string, data []byte) {
 }
 
 func postImagebed(h http.Handler, body, token string) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/v1/imagebed/upload", strings.NewReader(body))
+	return postImagebedPath(h, "/v1/imagebed/upload", body, token)
+}
+
+func postImagebedPath(h http.Handler, path, body, token string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	if token != "" {
 		req.Header.Set("X-Gateway-Token", token)
@@ -106,6 +114,23 @@ type imagebedUploadJSON struct {
 func decodeUploadJSON(t *testing.T, rec *httptest.ResponseRecorder) imagebedUploadJSON {
 	t.Helper()
 	var got imagebedUploadJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode response %q: %v", rec.Body.String(), err)
+	}
+	return got
+}
+
+type imagebedOpsJSON struct {
+	OK        bool            `json:"ok"`
+	Data      json.RawMessage `json:"data"`
+	ElapsedMs int64           `json:"elapsed_ms"`
+	Error     string          `json:"error"`
+	Attempts  int             `json:"attempts"`
+}
+
+func decodeOpsJSON(t *testing.T, rec *httptest.ResponseRecorder) imagebedOpsJSON {
+	t.Helper()
+	var got imagebedOpsJSON
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatalf("decode response %q: %v", rec.Body.String(), err)
 	}
@@ -512,5 +537,349 @@ func TestImagebedHealth(t *testing.T) {
 	}
 	if rec := getImagebedHealth(h, "", testToken); rec.Code != http.StatusBadRequest {
 		t.Fatalf("health without base_url: want 400, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+// --- imagebed operational routes (usage / cleanup / delete) ------------------
+
+type capturedImagebedOpsRequest struct {
+	method   string
+	path     string
+	rawQuery string
+	header   http.Header
+	body     []byte
+}
+
+func TestImagebedOpsRequireGatewayToken(t *testing.T) {
+	h := imagebedTestMux(t, imagebed.Config{})
+	for _, path := range []string{
+		"/v1/imagebed/usage",
+		"/v1/imagebed/stats",
+		"/v1/imagebed/cleanup",
+		"/v1/imagebed/delete",
+	} {
+		for name, token := range map[string]string{
+			"missing": "",
+			"wrong":   "wrong-token-value-xxxx",
+		} {
+			rec := postImagebedPath(h, path, `{}`, token)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s %s token: want 401, got %d body=%s", path, name, rec.Code, rec.Body.String())
+			}
+			got := decodeOpsJSON(t, rec)
+			if got.OK || got.Error != "unauthorized" {
+				t.Fatalf("%s %s token: %+v", path, name, got)
+			}
+			if strings.Contains(rec.Body.String(), testToken) {
+				t.Fatalf("%s %s token: body leaks gateway token", path, name)
+			}
+		}
+	}
+}
+
+func TestImagebedUsageEndToEnd(t *testing.T) {
+	captured := make(chan capturedImagebedOpsRequest, 2)
+	phpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedImagebedOpsRequest{
+			method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery, header: r.Header.Clone(), body: body,
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{` +
+			`"images":"12","thumbs":"12","total_files":"24","total_bytes":"1048576",` +
+			`"oldest_at":"","newest_at":"2026-12-11 12:00:00",` +
+			`"by_day":[{"date":"2026-12-11","count":"2","bytes":"4096"}]}}`))
+	}))
+	defer phpServer.Close()
+
+	h := imagebedTestMux(t, imagebed.Config{})
+	requestBody, _ := json.Marshal(map[string]any{
+		"base_url": phpServer.URL,
+		"api_path": "/GPT/api.php",
+		"token":    "imagebed-ops-token",
+	})
+	for _, path := range []string{"/v1/imagebed/usage", "/v1/imagebed/stats"} {
+		rec := postImagebedPath(h, path, string(requestBody), testToken)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status: want 200, got %d body=%s", path, rec.Code, rec.Body.String())
+		}
+		got := decodeOpsJSON(t, rec)
+		if !got.OK || got.ElapsedMs < 0 {
+			t.Fatalf("%s envelope: %+v", path, got)
+		}
+		var usage imagebed.UsageResult
+		if err := json.Unmarshal(got.Data, &usage); err != nil {
+			t.Fatalf("%s decode usage: %v data=%s", path, err, got.Data)
+		}
+		if usage.Images != 12 || usage.TotalFiles != 24 || usage.TotalBytes != 1048576 || usage.TotalMB != 1.0 {
+			t.Fatalf("%s usage: %+v", path, usage)
+		}
+		if usage.OldestAt != nil || usage.NewestAt == nil || *usage.NewestAt != "2026-12-11 12:00:00" {
+			t.Fatalf("%s timestamps: %+v", path, usage)
+		}
+		if len(usage.ByDay) != 1 || usage.ByDay[0] != (imagebed.UsageDay{Date: "2026-12-11", Count: 2, Bytes: 4096}) {
+			t.Fatalf("%s by_day: %+v", path, usage.ByDay)
+		}
+		request := <-captured
+		if request.method != http.MethodGet || request.path != "/GPT/api.php" || request.rawQuery != "action=stats" {
+			t.Fatalf("%s PHP request: %s %s?%s", path, request.method, request.path, request.rawQuery)
+		}
+		if request.header.Get("X-Api-Token") != "imagebed-ops-token" {
+			t.Fatalf("%s PHP token header: %q", path, request.header.Get("X-Api-Token"))
+		}
+	}
+}
+
+func TestImagebedCleanupEndToEnd(t *testing.T) {
+	captured := make(chan capturedImagebedOpsRequest, 3)
+	phpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedImagebedOpsRequest{
+			method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery, header: r.Header.Clone(), body: body,
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"removed":"4","freed_mb":"12.5",` +
+			`"after":{"images":"10","thumbs":"10","total_files":"20","total_bytes":"1024","total_mb":"0.0","by_day":[]}}}`))
+	}))
+	defer phpServer.Close()
+
+	h := imagebedTestMux(t, imagebed.Config{})
+	for _, tc := range []struct {
+		name     string
+		maxMB    int64
+		retHours int64
+		wantMax  string
+		wantRet  string
+	}{
+		{name: "normal", maxMB: 500, retHours: 24, wantMax: "500", wantRet: "24"},
+		{name: "negative clamped", maxMB: -5, retHours: -1, wantMax: "0", wantRet: "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requestBody, _ := json.Marshal(map[string]any{
+				"base_url":        phpServer.URL,
+				"api_path":        "/GPT/api.php",
+				"token":           "imagebed-ops-token",
+				"max_mb":          tc.maxMB,
+				"retention_hours": tc.retHours,
+			})
+			rec := postImagebedPath(h, "/v1/imagebed/cleanup", string(requestBody), testToken)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status: want 200, got %d body=%s", rec.Code, rec.Body.String())
+			}
+			got := decodeOpsJSON(t, rec)
+			if !got.OK {
+				t.Fatalf("envelope: %+v", got)
+			}
+			var result imagebed.CleanupResult
+			if err := json.Unmarshal(got.Data, &result); err != nil {
+				t.Fatalf("decode cleanup: %v data=%s", err, got.Data)
+			}
+			if result.Removed != 4 || result.FreedMB != 12.5 {
+				t.Fatalf("cleanup summary: %+v", result)
+			}
+			if result.After == nil || result.After.Images != 10 || result.After.TotalBytes != 1024 {
+				t.Fatalf("cleanup after: %+v", result.After)
+			}
+			request := <-captured
+			if request.method != http.MethodPost || request.rawQuery != "action=cleanup" {
+				t.Fatalf("PHP request: %s %s?%s", request.method, request.path, request.rawQuery)
+			}
+			if request.header.Get("X-Api-Token") != "imagebed-ops-token" {
+				t.Fatalf("PHP token header: %q", request.header.Get("X-Api-Token"))
+			}
+			form, err := url.ParseQuery(string(request.body))
+			if err != nil {
+				t.Fatalf("parse form %q: %v", request.body, err)
+			}
+			if form.Get("max_mb") != tc.wantMax || form.Get("retention_hours") != tc.wantRet {
+				t.Fatalf("cleanup form: got %v want max_mb=%s retention_hours=%s", form, tc.wantMax, tc.wantRet)
+			}
+		})
+	}
+}
+
+func TestImagebedDeleteEndToEnd(t *testing.T) {
+	captured := make(chan capturedImagebedOpsRequest, 2)
+	var calls atomic.Int32
+	phpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, _ := io.ReadAll(r.Body)
+		captured <- capturedImagebedOpsRequest{
+			method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery, header: r.Header.Clone(), body: body,
+		}
+		_, _ = w.Write([]byte(`{"code":0,"data":{"deleted":true,"id":"img-1","path":"2026/12/11/x.png"}}`))
+	}))
+	defer phpServer.Close()
+
+	h := imagebedTestMux(t, imagebed.Config{})
+	requestBody, _ := json.Marshal(map[string]any{
+		"base_url": phpServer.URL,
+		"api_path": "/GPT/api.php",
+		"token":    "imagebed-ops-token",
+		"id":       "img-1",
+		"path":     "2026/12/11/x.png",
+	})
+	rec := postImagebedPath(h, "/v1/imagebed/delete", string(requestBody), testToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status: want 200, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeOpsJSON(t, rec)
+	if !got.OK {
+		t.Fatalf("envelope: %+v", got)
+	}
+	var result imagebed.DeleteResult
+	if err := json.Unmarshal(got.Data, &result); err != nil {
+		t.Fatalf("decode delete: %v data=%s", err, got.Data)
+	}
+	if !result.Deleted || result.ID != "img-1" || result.Path != "2026/12/11/x.png" {
+		t.Fatalf("delete result: %+v", result)
+	}
+	request := <-captured
+	if request.method != http.MethodPost || request.rawQuery != "action=delete" {
+		t.Fatalf("PHP request: %s %s?%s", request.method, request.path, request.rawQuery)
+	}
+	if request.header.Get("X-Api-Token") != "imagebed-ops-token" {
+		t.Fatalf("PHP token header: %q", request.header.Get("X-Api-Token"))
+	}
+	form, _ := url.ParseQuery(string(request.body))
+	if form.Get("id") != "img-1" || form.Get("path") != "2026/12/11/x.png" {
+		t.Fatalf("delete form: %v", form)
+	}
+
+	// No id and no path is a caller error and must not reach PHP.
+	invalidBody, _ := json.Marshal(map[string]any{
+		"base_url": phpServer.URL,
+		"api_path": "/GPT/api.php",
+		"token":    "imagebed-ops-token",
+	})
+	rec = postImagebedPath(h, "/v1/imagebed/delete", string(invalidBody), testToken)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("delete without target: want 400, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("delete without target must not reach PHP: calls=%d", calls.Load())
+	}
+}
+
+func TestImagebedOpsFailureMapping(t *testing.T) {
+	cases := []struct {
+		name       string
+		route      string
+		body       map[string]any
+		status     int
+		response   string
+		wantError  string
+		wantStatus int
+	}{
+		{
+			name: "usage 5xx", route: "/v1/imagebed/usage",
+			body: map[string]any{"token": "t"}, status: 500, response: "upstream down",
+			wantError: "HTTP 500", wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "cleanup 5xx", route: "/v1/imagebed/cleanup",
+			body: map[string]any{"token": "t"}, status: 503, response: "busy",
+			wantError: "HTTP 503", wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "delete 4xx", route: "/v1/imagebed/delete",
+			body: map[string]any{"token": "t", "id": "img-1"}, status: 403, response: "denied",
+			wantError: "HTTP 403", wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "usage bad json", route: "/v1/imagebed/usage",
+			body: map[string]any{"token": "t"}, status: 200, response: "<html>not json</html>",
+			wantError: "non-JSON", wantStatus: http.StatusBadGateway,
+		},
+		{
+			name: "usage business error", route: "/v1/imagebed/usage",
+			body: map[string]any{"token": "t"}, status: 200, response: `{"code":1,"message":"令牌错误"}`,
+			wantError: "令牌错误", wantStatus: http.StatusBadGateway,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			phpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				_, _ = io.Copy(io.Discard, r.Body)
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer phpServer.Close()
+
+			h := imagebedTestMux(t, imagebed.Config{})
+			payload := map[string]any{"base_url": phpServer.URL, "api_path": "/GPT/api.php"}
+			for key, value := range tc.body {
+				payload[key] = value
+			}
+			requestBody, _ := json.Marshal(payload)
+			rec := postImagebedPath(h, tc.route, string(requestBody), testToken)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status: want %d, got %d body=%s", tc.wantStatus, rec.Code, rec.Body.String())
+			}
+			got := decodeOpsJSON(t, rec)
+			if got.OK || got.Attempts != 1 || !strings.Contains(got.Error, tc.wantError) {
+				t.Fatalf("error body: %+v", got)
+			}
+			if calls.Load() != 1 {
+				t.Fatalf("operational calls must not be retried: calls=%d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestImagebedOpsMissingParamsAndBadJSON(t *testing.T) {
+	h := imagebedTestMux(t, imagebed.Config{})
+	cases := []struct {
+		name string
+		path string
+		body string
+	}{
+		{name: "usage missing base", path: "/v1/imagebed/usage", body: `{"token":"t"}`},
+		{name: "usage missing token", path: "/v1/imagebed/usage", body: `{"base_url":"https://image.317ak.com"}`},
+		{name: "cleanup missing base", path: "/v1/imagebed/cleanup", body: `{"token":"t"}`},
+		{name: "delete missing target", path: "/v1/imagebed/delete", body: `{"base_url":"https://image.317ak.com","token":"t"}`},
+		{name: "bad json", path: "/v1/imagebed/usage", body: `{not json`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := postImagebedPath(h, tc.path, tc.body, testToken)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status: want 400, got %d body=%s", rec.Code, rec.Body.String())
+			}
+			got := decodeOpsJSON(t, rec)
+			if got.OK || got.Attempts != 0 || got.Error == "" {
+				t.Fatalf("error body: %+v", got)
+			}
+		})
+	}
+}
+
+func TestImagebedOpsTimeoutReturns504(t *testing.T) {
+	phpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer phpServer.Close()
+
+	h := imagebedTestMux(t, imagebed.Config{OpsTimeout: 50 * time.Millisecond})
+	requestBody, _ := json.Marshal(map[string]any{
+		"base_url": phpServer.URL,
+		"api_path": "/GPT/api.php",
+		"token":    "imagebed-ops-token",
+	})
+	started := time.Now()
+	rec := postImagebedPath(h, "/v1/imagebed/usage", string(requestBody), testToken)
+	if rec.Code != http.StatusGatewayTimeout {
+		t.Fatalf("status: want 504, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	got := decodeOpsJSON(t, rec)
+	if got.OK || got.Attempts != 1 {
+		t.Fatalf("timeout body: %+v", got)
+	}
+	if elapsed := time.Since(started); elapsed > 2*time.Second {
+		t.Fatalf("ops timeout took too long: %s", elapsed)
 	}
 }

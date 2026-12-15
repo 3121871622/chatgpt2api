@@ -4,8 +4,7 @@ The gateway exposes a small REST API over a local TCP socket.  Python calls
 it for account lease operations; when the gateway is not reachable the caller
 falls back to the built-in Python index without raising.
 
-Configuration (read once at import time, re-read on every call if the module
-is reloaded):
+Configuration (read live from the process environment on every call):
 
     GATEWAY_URL   base URL, default http://127.0.0.1:8081
     GATEWAY_TOKEN shared secret — must match the Go process's GATEWAY_TOKEN
@@ -22,6 +21,18 @@ GATEWAY_TOKEN is configured, so the slow retryable HTTP push runs in Go:
 
 Any failure raises ``GatewayImagebedError``; the caller falls back to the
 existing Python image-bed client exactly once per upload attempt.
+
+Operational image-bed calls (1.9.56) use the same switch/gateway config:
+
+    POST /v1/imagebed/usage      -> PHP action=stats  (normalized usage)
+    POST /v1/imagebed/cleanup    -> PHP action=cleanup
+    POST /v1/imagebed/delete     -> PHP action=delete
+    GET  /v1/imagebed/health     -> PHP action=health
+
+``imagebed_usage`` / ``imagebed_cleanup`` / ``imagebed_delete`` /
+``imagebed_health`` return the normalized ``data``/``health`` object, and raise
+``GatewayImagebedError`` on failure so callers can fall back once to the direct
+PHP client.
 """
 from __future__ import annotations
 
@@ -45,30 +56,35 @@ def _env(key: str, default: str = "") -> str:
 
 
 class _Config:
-    """Live-reloadable config snapshot."""
+    """Environment-backed gateway config, read live on every access.
+
+    Older releases cached the values at import time.  That snapshot made test
+    isolation fragile: a fixture that set GATEWAY_TOKEN via ``monkeypatch`` and
+    restored it after teardown could leave the cache enabled and leak a stale
+    gateway into later tests/operations.  Reading the environment directly
+    keeps the switch, URL and token consistent with the current process env
+    (and still supports the historical ``_refresh()`` calls).
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._refresh()
 
     def _refresh(self) -> None:
-        url = _env("GATEWAY_URL", "http://127.0.0.1:8081").rstrip("/")
-        token = _env("GATEWAY_TOKEN")
+        # Kept as a compatibility no-op: properties below always read env.
         with self._lock:
-            self._url = url
-            self._token = token
+            pass
 
     @property
     def url(self) -> str:
-        return self._url
+        return _env("GATEWAY_URL", "http://127.0.0.1:8081").rstrip("/")
 
     @property
     def token(self) -> str:
-        return self._token
+        return _env("GATEWAY_TOKEN")
 
     @property
     def enabled(self) -> bool:
-        return bool(self._token)
+        return bool(self.token)
 
 
 _cfg = _Config()
@@ -244,6 +260,10 @@ def stats() -> dict | None:
 # ---------------------------------------------------------------------------
 
 IMAGEBED_UPLOAD_PATH = "/v1/imagebed/upload"
+IMAGEBED_USAGE_PATH = "/v1/imagebed/usage"
+IMAGEBED_CLEANUP_PATH = "/v1/imagebed/cleanup"
+IMAGEBED_DELETE_PATH = "/v1/imagebed/delete"
+IMAGEBED_HEALTH_PATH = "/v1/imagebed/health"
 IMAGEBED_SWITCH_ENV = "QINGMENG_IMAGEBED_VIA_GATEWAY"
 IMAGEBED_GATEWAY_TIMEOUT_ENV = "QINGMENG_IMAGEBED_GATEWAY_TIMEOUT_SECS"
 IMAGEBED_DEFAULT_UPLOAD_TIMEOUT_SECS = 300.0
@@ -251,6 +271,9 @@ IMAGEBED_GATEWAY_TIMEOUT_GRACE_SECS = 20.0
 IMAGEBED_GATEWAY_TIMEOUT_MIN_SECS = 0.1
 IMAGEBED_GATEWAY_TIMEOUT_MAX_SECS = 3600.0
 IMAGEBED_MAX_TIMEOUT_SECS = 600
+IMAGEBED_OPS_DEFAULT_TIMEOUT_SECS = 90.0
+IMAGEBED_CLEANUP_DEFAULT_TIMEOUT_SECS = 120.0
+IMAGEBED_HEALTH_DEFAULT_TIMEOUT_SECS = 30.0
 
 
 class GatewayImagebedError(RuntimeError):
@@ -276,19 +299,24 @@ def _redact_secret(value: str, secret: str) -> str:
     return value.replace(token, "***")
 
 
-def imagebed_upload_enabled() -> bool:
-    """True when image-bed uploads should go through the Go gateway.
+def imagebed_gateway_enabled() -> bool:
+    """True when image-bed operations should go through the Go gateway.
 
     Defaults to ON once GATEWAY_TOKEN is configured (docker-entrypoint.sh only
     starts the gateway in that case).  ``QINGMENG_IMAGEBED_VIA_GATEWAY=0``
-    restores the pure-Python upload path.  The environment is re-read on every
-    call so tests and runtime switches never stick to the import-time snapshot.
+    restores the pure-Python path.  The environment is re-read on every call so
+    tests and runtime switches never stick to the import-time snapshot.
     """
     _cfg._refresh()
     switch = _env(IMAGEBED_SWITCH_ENV, "1").lower()
     if switch in {"0", "false", "no", "off"}:
         return False
     return _cfg.enabled and bool(_cfg.url)
+
+
+def imagebed_upload_enabled() -> bool:
+    """Backward-compatible alias for the upload worker (1.9.54)."""
+    return imagebed_gateway_enabled()
 
 
 def _imagebed_gateway_timeout(timeout_secs: object) -> float:
@@ -421,6 +449,169 @@ def upload_imagebed(
         suffix = f"（{detail}）" if detail else ""
         raise GatewayImagebedError(f"图床网关上传失败：HTTP {resp.status_code}{suffix}")
     return _normalize_imagebed_meta(body)
+
+
+def _imagebed_gateway_request(
+    method: str,
+    path: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    params: dict[str, str] | None = None,
+    operation: str,
+    token: str = "",
+    timeout: float,
+    data_key: str = "data",
+) -> dict[str, Any]:
+    """Call one Go-gateway image-bed endpoint and return its data object.
+
+    Raises ``GatewayImagebedError`` for transport failures, non-2xx responses,
+    ``ok: false`` bodies, non-JSON responses or a non-object data field.  The
+    image-bed token is redacted from every raised message.
+    """
+    if not imagebed_gateway_enabled():
+        raise GatewayImagebedError("图床网关操作未启用")
+    url = f"{_cfg.url}{path}"
+    headers = {"X-Gateway-Token": _cfg.token}
+    try:
+        if method.upper() == "GET":
+            resp = _get_session().get(url, params=params, headers=headers, timeout=timeout)
+        else:
+            resp = _get_session().post(url, json=payload, headers=headers, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001 - every transport failure falls back
+        detail = _redact_secret(str(exc) or exc.__class__.__name__, token)
+        raise GatewayImagebedError(f"图床网关{operation}请求失败：{detail}") from exc
+
+    body: object = None
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        snippet = ""
+        try:
+            snippet = _redact_secret(str(resp.text or "")[:200].strip(), token)
+        except Exception:  # noqa: BLE001 - error detail is best-effort only
+            snippet = ""
+        suffix = f"（{snippet}）" if snippet else ""
+        raise GatewayImagebedError(f"图床网关{operation}返回无效响应：HTTP {resp.status_code}{suffix}")
+    if resp.status_code >= 400 or not bool(body.get("ok")):
+        detail = _clean(body.get("error")) or _clean(body.get("message"))
+        detail = _redact_secret(detail, token)[:300]
+        suffix = f"（{detail}）" if detail else ""
+        raise GatewayImagebedError(f"图床网关{operation}失败：HTTP {resp.status_code}{suffix}")
+    data = body.get(data_key)
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise GatewayImagebedError(f"图床网关{operation}返回数据格式无效")
+    return data
+
+
+def imagebed_usage(
+    *,
+    base_url: str,
+    api_path: str = "/GPT/api.php",
+    token: str = "",
+    timeout: float = IMAGEBED_OPS_DEFAULT_TIMEOUT_SECS,
+) -> dict[str, Any]:
+    """Fetch image-bed usage via POST /v1/imagebed/usage (normalized)."""
+    imagebed_token = _clean(token)
+    payload: dict[str, Any] = {
+        "base_url": _clean(base_url),
+        "api_path": _clean(api_path) or "/GPT/api.php",
+        "token": imagebed_token,
+    }
+    return _imagebed_gateway_request(
+        "POST",
+        IMAGEBED_USAGE_PATH,
+        payload=payload,
+        operation="用量统计",
+        token=imagebed_token,
+        timeout=timeout,
+    )
+
+
+def imagebed_cleanup(
+    *,
+    base_url: str,
+    api_path: str = "/GPT/api.php",
+    token: str = "",
+    max_mb: int = 0,
+    retention_hours: int = 0,
+    timeout: float = IMAGEBED_CLEANUP_DEFAULT_TIMEOUT_SECS,
+) -> dict[str, Any]:
+    """Run one image-bed cleanup through POST /v1/imagebed/cleanup."""
+    imagebed_token = _clean(token)
+    payload: dict[str, Any] = {
+        "base_url": _clean(base_url),
+        "api_path": _clean(api_path) or "/GPT/api.php",
+        "token": imagebed_token,
+        "max_mb": max(0, _as_int(max_mb, 0)),
+        "retention_hours": max(0, _as_int(retention_hours, 0)),
+    }
+    return _imagebed_gateway_request(
+        "POST",
+        IMAGEBED_CLEANUP_PATH,
+        payload=payload,
+        operation="清理",
+        token=imagebed_token,
+        timeout=timeout,
+    )
+
+
+def imagebed_delete(
+    *,
+    base_url: str,
+    api_path: str = "/GPT/api.php",
+    token: str = "",
+    id: str = "",
+    path: str = "",
+    timeout: float = IMAGEBED_OPS_DEFAULT_TIMEOUT_SECS,
+) -> dict[str, Any]:
+    """Delete one image-bed object through POST /v1/imagebed/delete."""
+    target_id = _clean(id)
+    target_path = _clean(path)
+    if not target_id and not target_path:
+        raise GatewayImagebedError("删除图床图片需要提供 id 或 path")
+    imagebed_token = _clean(token)
+    payload: dict[str, Any] = {
+        "base_url": _clean(base_url),
+        "api_path": _clean(api_path) or "/GPT/api.php",
+        "token": imagebed_token,
+    }
+    if target_id:
+        payload["id"] = target_id
+    if target_path:
+        payload["path"] = target_path
+    return _imagebed_gateway_request(
+        "POST",
+        IMAGEBED_DELETE_PATH,
+        payload=payload,
+        operation="删除",
+        token=imagebed_token,
+        timeout=timeout,
+    )
+
+
+def imagebed_health(
+    *,
+    base_url: str,
+    api_path: str = "/GPT/api.php",
+    timeout: float = IMAGEBED_HEALTH_DEFAULT_TIMEOUT_SECS,
+) -> dict[str, Any]:
+    """Check image-bed health through GET /v1/imagebed/health."""
+    params = {
+        "base_url": _clean(base_url),
+        "api_path": _clean(api_path) or "/GPT/api.php",
+    }
+    return _imagebed_gateway_request(
+        "GET",
+        IMAGEBED_HEALTH_PATH,
+        params=params,
+        operation="健康检查",
+        timeout=timeout,
+        data_key="health",
+    )
 
 
 # ---------------------------------------------------------------------------
