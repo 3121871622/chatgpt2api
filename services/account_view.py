@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from services.account_credentials import project_upstream_credential_availability
+from services.account_credentials import (
+    current_credential_minute_bucket,
+    project_upstream_credential_availability_cached,
+)
 from services.proxy_management_service import project_proxy_assignment
 from utils.diagnostics import sanitize_diagnostic_text
 
@@ -92,11 +95,12 @@ def _timestamp_seconds(value: object) -> int | None:
 def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
     access_token = _text(account.get("access_token"))
     remotely_invalid = _text(account.get("last_remote_check_result")).lower() == "invalid"
-    availability = project_upstream_credential_availability(
+    availability = project_upstream_credential_availability_cached(
         access_token,
         _text(account.get("refresh_token")),
         access_confirmed_invalid=remotely_invalid,
         refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+        minute_bucket=current_credential_minute_bucket(),
     )
     access = availability.access
     refresh_status = availability.refresh_status
@@ -210,10 +214,21 @@ def _status(
 
 def account_status_category(account: dict[str, Any]) -> AccountStatusCategory:
     """Project the effective management category without mutating stored status."""
-    return _effective_status_category(
-        _backend_status_category(account),
-        _credential_lifecycle(account),
+    backend = _backend_status_category(account)
+    if backend in {"disabled", "abnormal"}:
+        return backend
+    # Status filters scan the whole pool; they only need the credential
+    # availability bucket, not the full lifecycle presentation dict built by
+    # _credential_lifecycle.  The shared minute-bucketed cache keeps this cheap
+    # for 8k pools while preserving the exact effective-category semantics.
+    availability = project_upstream_credential_availability_cached(
+        _text(account.get("access_token")),
+        _text(account.get("refresh_token")),
+        access_confirmed_invalid=_text(account.get("last_remote_check_result")).lower() == "invalid",
+        refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+        minute_bucket=current_credential_minute_bucket(),
     )
+    return "abnormal" if availability.status == "unavailable" else backend
 
 
 def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:

@@ -142,3 +142,34 @@ def project_upstream_credential_availability(
         access=access,
         refresh_status=refresh_status,
     )
+
+
+def current_credential_minute_bucket() -> int:
+    """Current minute index used to bound credential-status cache staleness."""
+    return int(time.time()) // 60
+
+
+@lru_cache(maxsize=16384)
+def project_upstream_credential_availability_cached(
+    access_token: str,
+    refresh_token: str = "",
+    *,
+    access_confirmed_invalid: bool = False,
+    refresh_confirmed_invalid: bool = False,
+    minute_bucket: int = 0,
+) -> UpstreamCredentialAvailability:
+    """Minute-bucketed cache of :func:`project_upstream_credential_availability`.
+
+    Account views project this value for every row of a page/status scan; only
+    the access-token expiry status depends on time and that transition is a
+    24h/0s boundary, so one cached value per credential pair per minute is
+    accurate enough and removes repeated base64/claim/status work on 8k pools.
+    The bucket is part of the key so a new minute always recomputes.
+    """
+    return project_upstream_credential_availability(
+        access_token,
+        refresh_token,
+        access_confirmed_invalid=access_confirmed_invalid,
+        refresh_confirmed_invalid=refresh_confirmed_invalid,
+        now_seconds=minute_bucket * 60,
+    )

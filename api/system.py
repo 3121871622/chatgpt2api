@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import threading
+import time
 from typing import Any, Literal
 from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -261,6 +264,60 @@ def _proxy_group_id(value: object) -> str:
 
 _GATEWAY_OPS_SUMMARY_TIMEOUT_SECONDS = 0.5
 _GATEWAY_OPS_SUMMARY_WAIT_SECONDS = 0.6
+
+
+# Read-only dashboard / realtime-monitor payload caches.  Both endpoints are
+# admin-only, parameter-free views built from in-memory snapshots; the
+# dashboard costs ~0.5s and the monitor snapshot ~0.5-1.6s at peak because
+# every poll rebuilds and re-serializes hundreds of records.  A short TTL
+# removes duplicate work when several tabs/refreshes overlap while keeping the
+# data at most a few seconds stale (well below their own refresh cycles).
+_VIEW_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE_DEFAULT_SECONDS = 10.0
+_MONITOR_CACHE_DEFAULT_SECONDS = 2.0
+_dashboard_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
+_monitor_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
+
+
+def _view_cache_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else 0.0
+
+
+def _read_view_cache(cache: dict[str, Any], ttl: float) -> Any | None:
+    if ttl <= 0:
+        return None
+    with _VIEW_CACHE_LOCK:
+        if cache.get("value") is not None and float(cache.get("expires_at") or 0) > time.monotonic():
+            return cache["value"]
+    return None
+
+
+def _write_view_cache(cache: dict[str, Any], ttl: float, value: Any) -> None:
+    if ttl <= 0:
+        return
+    with _VIEW_CACHE_LOCK:
+        cache["value"] = value
+        cache["expires_at"] = time.monotonic() + ttl
+
+
+def _reset_view_caches() -> None:
+    """Drop cached dashboard/monitor payloads (used by tests and manual resets)."""
+    with _VIEW_CACHE_LOCK:
+        _dashboard_cache["value"] = None
+        _dashboard_cache["expires_at"] = 0.0
+        _monitor_cache["value"] = None
+        _monitor_cache["expires_at"] = 0.0
+
+
+def _build_realtime_monitor_payload() -> dict[str, Any]:
+    return build_monitor_view(realtime_monitor_service.snapshot())
 
 
 async def _gateway_ops_summary_view() -> dict[str, Any] | None:
@@ -1176,7 +1233,17 @@ def create_router(app_version: str) -> APIRouter:
     )
     async def get_realtime_monitor(authorization: str | None = Header(default=None)):
         require_admin(authorization)
-        return build_monitor_view(realtime_monitor_service.snapshot())
+        ttl = _view_cache_seconds(
+            "QINGMENG_MONITOR_CACHE_SECS", _MONITOR_CACHE_DEFAULT_SECONDS
+        )
+        cached = _read_view_cache(_monitor_cache, ttl)
+        if cached is not None:
+            return cached
+        # Building the snapshot copies and projects up to hundreds of records;
+        # keep that work off the event loop.
+        payload = await run_in_threadpool(_build_realtime_monitor_payload)
+        _write_view_cache(_monitor_cache, ttl, payload)
+        return payload
 
     @router.get(
         "/api/monitor/realtime/{call_id}",
@@ -1321,10 +1388,18 @@ def create_router(app_version: str) -> APIRouter:
         authorization: str | None = Header(default=None),
     ):
         require_admin(authorization)
-        return await run_in_threadpool(
+        ttl = _view_cache_seconds(
+            "QINGMENG_DASHBOARD_CACHE_SECS", _DASHBOARD_CACHE_DEFAULT_SECONDS
+        )
+        cached = _read_view_cache(_dashboard_cache, ttl)
+        if cached is not None:
+            return cached
+        view = await run_in_threadpool(
             build_dashboard_view,
             app_version=app_version,
         )
+        _write_view_cache(_dashboard_cache, ttl, view)
+        return view
 
     @router.post("/api/backup/test")
     async def test_backup_connection(authorization: str | None = Header(default=None)):

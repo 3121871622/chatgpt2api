@@ -273,7 +273,10 @@ const isLoading = ref(false)
 const loadError = ref('')
 const autoRefresh = ref(true)
 const REFRESH_INTERVAL_STORAGE_KEY = 'qingmeng_monitor_refresh_interval_secs'
-const DEFAULT_REFRESH_INTERVAL_SECONDS = 5
+const REFRESH_INTERVAL_MIGRATION_KEY = 'qingmeng_monitor_refresh_interval_migrated_v2'
+// 1.9.61: the realtime monitor payload can reach ~0.9MB at peak; a 10s default
+// halves the polling load while the selector still allows 1..300s per user.
+const DEFAULT_REFRESH_INTERVAL_SECONDS = 10
 const MIN_REFRESH_INTERVAL_SECONDS = 1
 const MAX_REFRESH_INTERVAL_SECONDS = 300
 const refreshIntervalSeconds = ref(readStoredRefreshInterval())
@@ -395,7 +398,19 @@ function clampRefreshInterval(value: unknown) {
 
 function readStoredRefreshInterval() {
   try {
-    return clampRefreshInterval(window.localStorage.getItem(REFRESH_INTERVAL_STORAGE_KEY))
+    const raw = window.localStorage.getItem(REFRESH_INTERVAL_STORAGE_KEY)
+    if (raw === null || raw === '') return DEFAULT_REFRESH_INTERVAL_SECONDS
+    let seconds = clampRefreshInterval(raw)
+    // Migrate the old 5s default once; explicit choices made afterwards persist.
+    if (
+      seconds === 5
+      && window.localStorage.getItem(REFRESH_INTERVAL_MIGRATION_KEY) !== '1'
+    ) {
+      seconds = DEFAULT_REFRESH_INTERVAL_SECONDS
+      window.localStorage.setItem(REFRESH_INTERVAL_MIGRATION_KEY, '1')
+      window.localStorage.setItem(REFRESH_INTERVAL_STORAGE_KEY, String(seconds))
+    }
+    return seconds
   } catch {
     return DEFAULT_REFRESH_INTERVAL_SECONDS
   }

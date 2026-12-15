@@ -8,6 +8,7 @@ import time
 import uuid
 import zipfile
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Literal
 
 from fastapi import APIRouter, Header, HTTPException, Query
@@ -1329,6 +1330,60 @@ def _status_matches_filter(account: dict[str, Any], status_filter: str) -> bool:
     return status == expected if expected else status.lower() == status_filter
 
 
+_KEYWORD_HAYSTACK_FIELDS: tuple[str, ...] = (
+    "email",
+    "management_id",
+    "display_name",
+    "user_id",
+    "account_id",
+    "type",
+    "plan_type",
+    "source_type",
+    "status",
+    "proxy",
+    "group_id",
+)
+_KEYWORD_HAYSTACK_SEPARATOR = "\x1f"
+
+
+@lru_cache(maxsize=16384)
+def _cached_keyword_haystack(values: tuple[Any, ...]) -> str:
+    """Lower-cased search haystack for one account, cached by field values.
+
+    List/search filters scan the whole pool; rebuilding ``str(value).strip().lower()``
+    for eleven fields per account on every request made ``status=normal`` /
+    keyword queries take ~0.3s on an 8k pool even though the fields rarely
+    change.  The tuple only holds references to existing field values, so an
+    updated account simply produces a new cache key and the LRU drops the old
+    haystack.
+    """
+    return _KEYWORD_HAYSTACK_SEPARATOR.join(
+        str(value or "").strip().lower() for value in values
+    )
+
+
+def _keyword_haystack(
+    account: dict[str, Any],
+    *,
+    search_token: bool = False,
+) -> str:
+    values = tuple(account.get(name) for name in _KEYWORD_HAYSTACK_FIELDS)
+    if search_token:
+        # JWT-sized tokens change rarely enough to be cached separately, but
+        # their scan is opt-in; keep the simple direct path for it.
+        values = (*values, account.get("access_token"))
+        return _KEYWORD_HAYSTACK_SEPARATOR.join(
+            str(value or "").strip().lower() for value in values
+        )
+    try:
+        return _cached_keyword_haystack(values)
+    except TypeError:
+        # Defensive: an unexpected unhashable field value must not break search.
+        return _KEYWORD_HAYSTACK_SEPARATOR.join(
+            str(value or "").strip().lower() for value in values
+        )
+
+
 def _account_matches_keyword(
     account: dict[str, Any],
     keyword: str,
@@ -1345,22 +1400,7 @@ def _account_matches_keyword(
     needle = keyword.strip().lower()
     if not needle:
         return True
-    fields: tuple[Any, ...] = (
-        account.get("email"),
-        account.get("management_id"),
-        account.get("display_name"),
-        account.get("user_id"),
-        account.get("account_id"),
-        account.get("type"),
-        account.get("plan_type"),
-        account.get("source_type"),
-        account.get("status"),
-        account.get("proxy"),
-        account.get("group_id"),
-    )
-    if search_token:
-        fields = (*fields, account.get("access_token"))
-    return any(needle in _clean_text(value).lower() for value in fields)
+    return needle in _keyword_haystack(account, search_token=search_token)
 
 
 def _account_matches_group(account: dict[str, Any], group_id: str) -> bool:
@@ -1373,10 +1413,45 @@ def _account_matches_group(account: dict[str, Any], group_id: str) -> bool:
     return current == group_id
 
 
+@lru_cache(maxsize=16384)
+def _cached_credential_status(
+    access_token: str,
+    refresh_token: str,
+    access_confirmed_invalid: bool,
+    refresh_confirmed_invalid: bool,
+    minute_bucket: int,
+) -> tuple[str, str, str]:
+    """(availability, refresh_status, access_status) for one credential pair.
+
+    Access-token status depends on the current time (valid/expiring/invalid),
+    so the minute bucket is part of the key: a value is reused for at most one
+    minute and then recomputed, matching the 24h expiry skew semantics closely
+    without decoding/projecting every token on every list filter.
+    """
+    projection = project_upstream_credential_availability(
+        access_token,
+        refresh_token,
+        access_confirmed_invalid=access_confirmed_invalid,
+        refresh_confirmed_invalid=refresh_confirmed_invalid,
+        now_seconds=minute_bucket * 60,
+    )
+    return projection.status, projection.refresh_status, projection.access.status
+
+
+def _credential_status_snapshot(account: dict[str, Any]) -> tuple[str, str, str]:
+    return _cached_credential_status(
+        str(account.get("access_token") or ""),
+        str(account.get("refresh_token") or ""),
+        str(account.get("last_remote_check_result") or "").strip().lower() == "invalid",
+        bool(account.get("refresh_token_invalid_at")),
+        int(time.time()) // 60,
+    )
+
+
 def _account_credential_bucket(account: dict[str, Any]) -> tuple[str, str]:
     """(availability, refresh_status) for filtering by credential health."""
-    projection = _account_credential_projection(account)
-    return projection.status, projection.refresh_status
+    availability, refresh_status, _access_status = _credential_status_snapshot(account)
+    return availability, refresh_status
 
 
 def _account_credential_projection(account: dict[str, Any]) -> Any:
@@ -1394,14 +1469,12 @@ def _credential_matches_filter(account: dict[str, Any], credential: str) -> bool
     normalized = str(credential or "").strip().lower()
     if normalized in {"", "all"}:
         return True
-    projection = _account_credential_projection(account)
-    availability = projection.status
-    refresh_status = projection.refresh_status
+    availability, refresh_status, access_status = _credential_status_snapshot(account)
     if normalized in {"usable", "recoverable", "unavailable"}:
         return availability == normalized
     if normalized == "at_expiring":
         # Same definition as credential-summary's access.expiring bucket.
-        return projection.access.status == "expiring"
+        return access_status == "expiring"
     if normalized == "rt_missing":
         return refresh_status == "missing"
     if normalized == "rt_invalid":

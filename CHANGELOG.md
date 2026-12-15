@@ -7,6 +7,34 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.61] 2026-12-16 07:05
+
+只读接口性能：dashboard / monitor 短 TTL 缓存 + 账号筛选/状态投影缓存 + Monitor 默认轮询 5s→10s。
+
+### 背景（实测）
+- `/api/dashboard` 约 0.49s（历史 3~6s），每次仍重建账号/指标/运行时/存储视图；`/api/monitor/realtime` 忙时 raw ~883KB、总耗时 1.65s（TTFB ~510ms），且在事件循环内同步构建；Monitor 页默认每 5s 轮询。
+- 账号列表筛选：`status=normal` ~0.33s、`keyword=zzzz` ~0.24s、`credential=at_expiring` ~0.25s——每次全池 8.4k 账号重建 11 字段小写 haystack，并对每个账号做凭据生命周期投影（状态分类还额外构建完整展示 dict）。
+
+### 改动
+- **视图 TTL 缓存**（`api/system.py`）：`/api/dashboard` 默认 10s、`/api/monitor/realtime` 默认 2s（`QINGMENG_DASHBOARD_CACHE_SECS` / `QINGMENG_MONITOR_CACHE_SECS`，<=0 关闭）；monitor 构建移入线程池，避免阻塞事件循环；缓存按进程内单视图保存（两端点均 admin-only、无查询参数），输出 schema 不变。
+- **账号搜索/筛选缓存**（`api/accounts.py`）：
+  - `_keyword_haystack`：11 字段小写拼接结果按字段值元组做 LRU（16384），字段变更自动生成新 key；`search_token=true` 仍走直连路径；不可哈希字段有回退。
+  - `_credential_status_snapshot`：按（access_token, refresh_token, confirmed_invalid, refresh_invalid, 分钟桶）缓存凭据可用性/刷新/AT 状态；分钟桶确保 `valid→expiring→invalid` 随时间正确变化。
+  - `_account_credential_bucket` / `_credential_matches_filter` 复用同一缓存；`at_expiring` 语义不变。
+- **状态分类快路径**（`services/account_view.py`）：`account_status_category` 只计算凭据可用性桶（共享缓存 `project_upstream_credential_availability_cached`），不再为状态筛选构建完整 lifecycle 展示 dict；`_credential_lifecycle` 同样改用共享缓存。
+- **前端**（`web-vue/src/views/Monitor.vue`）：默认轮询间隔 5s→10s（可选 1~300s；旧默认 5s 通过一次性迁移键升级为 10s，之后用户显式选择仍持久化）。
+- 测试：新增 6 个视图缓存用例 + 8 个搜索/凭据缓存用例。
+
+### 验证
+- 全量 pytest：**978 passed / 1 skipped**（1.9.54~1.9.61 累计 +86）；前端 `npm run build` 通过；Go 未改（1.9.60 已通过）。
+- 本地微基准（8407 合成账号）：缓存命中后 `status=normal` 65.3→16.1ms（4.1x）、`credential=at_expiring` 67.6→12.4ms（5.5x）、`credential=usable` 68.0→13.8ms（4.9x）、keyword 18.3→15.8ms（1.2~1.4x）；冷启动与旧实现同量级。
+- 上线后测量：`/api/dashboard` 缓存命中、账号筛选耗时、monitor 忙时耗时/流量（次日高峰复核）。
+
+### 边界
+- 视图缓存为进程内单份（admin-only 视图）；多副本部署各自缓存，TTL 内数据最多陈旧 10s（dashboard）/2s（monitor）。
+- 凭据状态按分钟桶缓存：`valid→expiring` 边界最多延迟 1 分钟反映在筛选/状态分类中（实际 24h 窗口，影响可忽略）。
+- 本次未改 list 分页默认 page_size（仍 500）；Monitor payload 字段/容量未变，仅缓存与降频。
+
 ## [1.9.60] 2026-12-16 06:35
 
 Go 网关运维聚合与图床健康看门狗 + `/api/system/load` 网关视图。
