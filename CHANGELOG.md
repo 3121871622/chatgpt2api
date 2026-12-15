@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.57] 2026-12-16 03:45
+
+账号锁结构拆分：图片槽位/选号迁出全局账号锁。
+
+### 背景（实测）
+- 1.9.55 低峰实测：一次小图片突发（约 5 并发 + watcher）即产生 63 次 `account_lock` slow_wait（1.0~2.5s），调用方 `get_account` ×30、`__enter__`（图片槽位条件锁）×29；根因：`_image_slot_condition = Condition(self._lock)` 与全局账号锁共用。
+- 本地 8k 账号压测（16 图片 worker 争 10 槽位 + 4 reader，5s）：图片等待 p95 75ms→34ms、max 2.29s→69ms；`get_account` 读吞吐 +39%；极端视图切换场景（每 0.4s 全量视图重建）账号锁 slow_waits 348→170（-51%）、max_wait 463→198ms、无 deadline 失败。
+
+### 改动
+- 新增独立图片锁 `_FairReentrantLock`（FIFO 公平、可重入）+ `Condition`；图片选号、槽位等待/释放、`_image_inflight` 增减、`selection_index` 租约全部只持图片锁，不再进入账号锁。
+- 固定锁顺序 **account lock → image slot lock**；图片路径不再获取账号锁（别名解析改用锁外辅助 `_resolve_access_token_unlocked`）；rotation / 视图切换 / 更新 / 图片结果落账在持有账号锁时再取图片锁提交，保证 inflight 与租约一致。
+- 视图刷新不再借用图片条件锁；`_apply_account_view_locked` 在账号锁内取图片锁完成视图/索引替换、租约捕获与恢复（`account_index` 新增 `capture_leases()` / `restore_leases()`，修复轮换/视图切换时旧 token 租约与饱和状态丢失的隐患）。
+- 图片等待公平性：新增 `_image_slot_waiting` 等待计数，新到达请求在存在 waiter 时排队，避免释放者反复插队导致 waiter 被饿到 deadline；deadline/超时语义不变。
+- 无 schema、配置键、接口返回、日志事件名变更；`account_lock_slow` 仍只反映账号锁（图片锁不产生新的监控事件）。
+
+### 验证
+- 全量 pytest：**927 passed / 1 skipped**（基线 882；1.9.54~1.9.57 累计 +45；本次新增 11 个锁拆分/并发/轮换/公平性/无饥饿用例）。
+- Go 测试不变（1.9.56 已通过）；`go test ./...` 全绿。
+- 上线后重点观察：`account_lock_slow` 不再出现 `blocked_by: __enter__`（Condition 等待）；`image_account_selected.wait_ms` p95；晚高峰 `slow_waits`。
+
+### 边界
+- 视图切换仍持两把锁完成 8k 视图重建（本地 ~110ms 级），外部 watcher 高频换版本时图片 acquire 仍可能短暂等待图片锁；彻底无锁化（不可变索引发布/读写锁）列为 1.9.58 方向。
+- 压测脚本与结果在临时目录，未入库；生产默认 slow 阈值（1s）未改。
+
 ## [1.9.56] 2026-12-16 03:10
 
 大图原图 URL 等待延长 + 图床运维接口 Go 化。

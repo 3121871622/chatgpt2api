@@ -156,6 +156,41 @@ class AccountSelectionIndex:
                 self._saturated.add(target)
             self._enqueue(target, epoch, meta[1], meta[2])
 
+    def capture_leases(self, token: str) -> tuple[int, bool]:
+        """Snapshot one token's lease state before a rotation/store callback.
+
+        The account store's deletion callback removes the old token's index
+        entry (and with it the in-flight/saturation bookkeeping).  Rotation
+        paths capture that state first and restore it on the new token so a
+        held image slot still counts against max_concurrency after rotation.
+        """
+        normalized = str(token or "").strip()
+        if not normalized:
+            return 0, False
+        with self._lock:
+            return (
+                int(self._inflight.get(normalized, 0)),
+                normalized in self._saturated,
+            )
+
+    def restore_leases(self, token: str, inflight: int, saturated: bool) -> None:
+        """Restore captured lease state onto a rotated token."""
+        normalized = str(token or "").strip()
+        if not normalized:
+            return
+        count = max(0, int(inflight or 0))
+        with self._lock:
+            if count:
+                self._inflight[normalized] = max(
+                    int(self._inflight.get(normalized, 0)),
+                    count,
+                )
+            if saturated:
+                # The new token may already have a queued entry from add(); a
+                # saturated token is skipped by _take_from until release()
+                # requeues it below the limit.
+                self._saturated.add(normalized)
+
     def sync(self, accounts: Mapping[str, Mapping[str, object]]) -> int:
         """Reconcile the whole index with ``accounts``; returns changed rows."""
         changed = 0
@@ -280,6 +315,11 @@ class AccountSelectionIndex:
                 # stale entry: account deleted, re-bucketed or re-queued
                 continue
             if meta[1 if mode == IMAGE_MODE else 2] != bucket:
+                continue
+            if token in self._saturated:
+                # A restored rotation lease can leave a stale queue entry for a
+                # token that was already at max_concurrency before the rotate.
+                # Drop it; release() re-enqueues once capacity is available.
                 continue
             if token in excluded:
                 queue.append((token, epoch))

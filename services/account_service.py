@@ -10,7 +10,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from threading import Condition, Lock, Thread
+from threading import Condition, Lock, Thread, get_ident
 
 from services.lock_diagnostics import InstrumentedLock
 from services import gateway_client as _gw
@@ -269,6 +269,83 @@ class RefreshCredentialsChangedError(RuntimeError):
         super().__init__(message)
 
 
+class _FairReentrantLock:
+    """FIFO-fair reentrant lock used for image slots.
+
+    A plain ``threading.RLock`` is not fair: with 16 image workers and 10
+    slots, a worker that just released a slot could re-acquire it before the
+    condition waiters woke, starving them until their request deadline.  The
+    previous implementation got FIFO hand-off from the fair account lock; this
+    wrapper keeps that guarantee while still allowing nested image-lock
+    acquisition from rotation/view-swap helpers.
+    """
+
+    def __init__(self, name: str = "image-slot") -> None:
+        # Reuse the tested FIFO hand-off implementation; image waits are not
+        # account-lock waits, so no slow callback/event is emitted.
+        self._inner = InstrumentedLock(name, slow_seconds=1e9, fair=True)
+        self._meta = Lock()
+        self._owner: int | None = None
+        self._depth = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        me = get_ident()
+        with self._meta:
+            if self._owner == me:
+                self._depth += 1
+                return True
+        acquired = self._inner.acquire(blocking=blocking, timeout=timeout)
+        if acquired:
+            with self._meta:
+                self._owner = me
+                self._depth = 1
+        return acquired
+
+    def release(self) -> None:
+        me = get_ident()
+        with self._meta:
+            if self._owner != me:
+                raise RuntimeError("image slot lock released by non-owner")
+            self._depth -= 1
+            if self._depth > 0:
+                return
+            self._owner = None
+        self._inner.release()
+
+    def locked(self) -> bool:
+        with self._meta:
+            return self._owner is not None
+
+    def _is_owned(self) -> bool:
+        with self._meta:
+            return self._owner == get_ident()
+
+    def _release_save(self) -> tuple[int | None, int]:
+        me = get_ident()
+        with self._meta:
+            if self._owner != me:
+                raise RuntimeError("cannot wait on un-acquired image slot lock")
+            state = (self._owner, self._depth)
+            self._owner = None
+            self._depth = 0
+        self._inner.release()
+        return state
+
+    def _acquire_restore(self, state: tuple[int | None, int]) -> None:
+        self._inner.acquire()
+        owner, depth = state
+        with self._meta:
+            self._owner = owner
+            self._depth = depth
+
+    def __enter__(self) -> "_FairReentrantLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.release()
+
+
 class AccountService:
     """账号池服务，使用 token -> account 的 dict 保存账号。"""
 
@@ -355,7 +432,25 @@ class AccountService:
         )
         self._oauth_refresh_flights_lock = Lock()
         self._oauth_refresh_flights: dict[_CredentialGeneration, Future[str]] = {}
-        self._image_slot_condition = Condition(self._lock)
+        # Image slot/selection state has its own lock, deliberately split from
+        # the global account lock.  Image acquire/release wait on
+        # ``_image_slot_condition`` while holding only this lock, so a burst of
+        # image requests no longer queues get_account()/batch reads behind a
+        # Condition that was reusing the account lock.
+        #
+        # Lock order (never invert): account lock -> image slot lock.
+        # Image-only paths resolve token aliases with
+        # ``_resolve_access_token_unlocked``; every mutation of token keys,
+        # rotation aliases, selection-index leases and ``_image_inflight`` that
+        # can affect those reads holds the image lock (rotation/view swap
+        # acquire it while already holding the account lock).  No path may
+        # acquire ``_lock`` while holding the image slot lock.
+        self._image_slot_lock = _FairReentrantLock("image-slot")
+        self._image_slot_condition = Condition(self._image_slot_lock)
+        # Number of callers currently blocked waiting for an image slot.  New
+        # arrivals queue behind them instead of letting a worker that just
+        # released re-acquire ahead of every waiter until its deadline.
+        self._image_slot_waiting = 0
         self._account_snapshot_refresh_lock = Lock()
         self._index = 0
         self._persisted_accounts: dict[str, dict] = {}
@@ -773,25 +868,51 @@ class AccountService:
         prepared_persisted: dict[str, dict] | None = None,
     ) -> None:
         token_rotations = self._passive_token_rotations_locked(accounts)
-        self._accounts = self._build_account_store(accounts)
-        self._store_version = int(getattr(self, "_store_version", 0)) + 1
-        # deepcopy of the whole pool is pure (it only reads the argument), so a
-        # caller may hand in an already-copied mapping to keep this copy out of
-        # the lock hold.  Falling back to deepcopy keeps every other call site
-        # unchanged.
-        self._persisted_accounts = (
-            prepared_persisted
-            if prepared_persisted is not None
-            else deepcopy(persisted_accounts)
-        )
-        self._accounts_revision = revision
-        for new_token, alias_sources in token_rotations:
-            self._move_account_runtime_token_locked(new_token, alias_sources)
-        if not preserve_index:
-            self._index = self._index % len(self._accounts) if self._accounts else 0
-        if snapshot_checked:
-            self._account_snapshot_checked_at = time.monotonic()
-        self._image_slot_condition.notify_all()
+        # Caller holds the account lock (or _save_accounts' recovery path does).
+        # Image selection must not observe the half-swapped view, so hold the
+        # image lock across lease capture, the store/index swap and rotation
+        # migration.  Lock order here is account -> image.
+        with self._image_slot_condition:
+            # Capture image leases before _build_account_store()/sync removes
+            # the old token's index entry; restore them on the rotated token
+            # after migration so a held slot keeps counting toward the limit.
+            prior_leases = [
+                (
+                    new_token,
+                    self._selection_index.capture_leases(
+                        next(
+                            (
+                                source
+                                for source in alias_sources
+                                if source in self._accounts
+                            ),
+                            "",
+                        )
+                    ),
+                )
+                for new_token, alias_sources in token_rotations
+            ]
+            self._accounts = self._build_account_store(accounts)
+            self._store_version = int(getattr(self, "_store_version", 0)) + 1
+            # deepcopy of the whole pool is pure (it only reads the argument), so a
+            # caller may hand in an already-copied mapping to keep this copy out of
+            # the lock hold.  Falling back to deepcopy keeps every other call site
+            # unchanged.
+            self._persisted_accounts = (
+                prepared_persisted
+                if prepared_persisted is not None
+                else deepcopy(persisted_accounts)
+            )
+            self._accounts_revision = revision
+            for new_token, alias_sources in token_rotations:
+                self._move_account_runtime_token_locked(new_token, alias_sources)
+            for new_token, lease_state in prior_leases:
+                self._selection_index.restore_leases(new_token, *lease_state)
+            if not preserve_index:
+                self._index = self._index % len(self._accounts) if self._accounts else 0
+            if snapshot_checked:
+                self._account_snapshot_checked_at = time.monotonic()
+            self._image_slot_condition.notify_all()
         # Keep the Go gateway index in sync whenever the account view changes.
         self._sync_gateway_accounts_async()
 
@@ -851,7 +972,10 @@ class AccountService:
             # revision bump, which queued account updates and selections.
             prepared_persisted = deepcopy(loaded)
 
-            with self._image_slot_condition:
+            # View replacement needs the account lock (not the image slot
+            # condition); _apply_account_view_locked takes the image lock inside
+            # the account -> image order and wakes slot waiters itself.
+            with self._lock:
                 if self._accounts_revision != expected_revision:
                     return False
                 self._account_snapshot_checked_at = time.monotonic()
@@ -1088,14 +1212,17 @@ class AccountService:
         removed_tokens = {str(token or "").strip() for token in tokens if token}
         if not removed_tokens:
             return
-        for token in removed_tokens:
-            self._image_inflight.pop(token, None)
-            self._selection_index.remove(token)
-        self._token_aliases = {
-            source: target
-            for source, target in self._token_aliases.items()
-            if source not in removed_tokens and target not in removed_tokens
-        }
+        # Image slot state is guarded by the image lock; callers hold the
+        # account lock, so this follows the account -> image lock order.
+        with self._image_slot_condition:
+            for token in removed_tokens:
+                self._image_inflight.pop(token, None)
+                self._selection_index.remove(token)
+            self._token_aliases = {
+                source: target
+                for source, target in self._token_aliases.items()
+                if source not in removed_tokens and target not in removed_tokens
+            }
         self._index = self._index % len(self._accounts) if self._accounts else 0
 
     def _restore_accounts_after_save_error(self) -> None:
@@ -1671,13 +1798,23 @@ class AccountService:
             for fragment in cls._TERMINAL_REFRESH_MESSAGE_FRAGMENTS
         )
 
-    def _resolve_access_token_locked(self, access_token: str) -> str:
+    def _resolve_access_token_unlocked(self, access_token: str) -> str:
+        """Resolve rotation aliases without taking the account lock.
+
+        Safe for the image-slot path, which holds ``_image_slot_lock``: token
+        key, alias, selection-lease and inflight mutations are all committed
+        while that lock is held (see the lock-order note in ``__init__``).
+        """
         token = str(access_token or "").strip()
         seen: set[str] = set()
         while token and token not in self._accounts and token in self._token_aliases and token not in seen:
             seen.add(token)
             token = self._token_aliases.get(token, token)
         return token
+
+    def _resolve_access_token_locked(self, access_token: str) -> str:
+        """Alias resolver for callers holding the account lock."""
+        return self._resolve_access_token_unlocked(access_token)
 
     def resolve_access_token(self, access_token: str) -> str:
         if not access_token:
@@ -1942,22 +2079,27 @@ class AccountService:
         new_token: str,
         alias_sources: set[str],
     ) -> None:
-        for source in alias_sources:
-            if source != new_token:
-                self._token_aliases[source] = new_token
+        # Caller holds the account lock.  Alias/inflight/index-lease state is
+        # mirrored under the image lock so an image-only caller cannot read a
+        # half-migrated token; the image lock is reentrant for rotation paths
+        # that already hold it.
+        with self._image_slot_condition:
+            for source in alias_sources:
+                if source != new_token:
+                    self._token_aliases[source] = new_token
 
-        old_inflight = sum(
-            int(self._image_inflight.pop(source, 0))
-            for source in alias_sources
-            if source != new_token
-        )
-        if old_inflight:
-            self._image_inflight[new_token] = (
-                int(self._image_inflight.get(new_token, 0)) + old_inflight
+            old_inflight = sum(
+                int(self._image_inflight.pop(source, 0))
+                for source in alias_sources
+                if source != new_token
             )
-        for source in alias_sources:
-            if source != new_token:
-                self._selection_index.rekey(source, new_token)
+            if old_inflight:
+                self._image_inflight[new_token] = (
+                    int(self._image_inflight.get(new_token, 0)) + old_inflight
+                )
+            for source in alias_sources:
+                if source != new_token:
+                    self._selection_index.rekey(source, new_token)
 
         with self._image_failure_refresh_lock:
             old_scopes = [
@@ -2037,7 +2179,9 @@ class AccountService:
             str(expected_refresh_token or "").strip(),
             str(expected_last_token_refresh_at or "").strip(),
         )
-        with self._image_slot_condition:
+        # Account mutation + image lease migration are one critical section;
+        # lock order is account lock -> image slot lock.
+        with self._lock, self._image_slot_condition:
             old_token = self._resolve_access_token_locked(old_access_token)
             current = self._accounts.get(old_token)
             if current is None:
@@ -2092,7 +2236,11 @@ class AccountService:
                 for source in {old_token, *self._token_aliases}
                 if self._resolve_access_token_locked(source) == old_token
             }
+            old_lease_state = (0, False)
             if rotated:
+                # Capture before the store callback removes the old token's
+                # selection-index entry; restored onto the new token below.
+                old_lease_state = self._selection_index.capture_leases(old_token)
                 self._accounts.pop(old_token, None)
             self._accounts[new_token] = account
             saved = self._save_accounts(
@@ -2118,6 +2266,13 @@ class AccountService:
                     )
                 else:
                     self._remove_account_runtime_state_locked(alias_sources)
+                if rotated:
+                    if final_token:
+                        self._selection_index.restore_leases(final_token, *old_lease_state)
+                        if final_token != new_token:
+                            self._selection_index.remove(new_token)
+                    else:
+                        self._selection_index.remove(new_token)
                 self._image_slot_condition.notify_all()
                 raise RefreshCredentialsChangedError()
             if rotated:
@@ -2125,6 +2280,7 @@ class AccountService:
                     new_token,
                     alias_sources,
                 )
+                self._selection_index.restore_leases(new_token, *old_lease_state)
             self._image_slot_condition.notify_all()
 
         log_service.add(
@@ -2229,7 +2385,7 @@ class AccountService:
 
             key = current_generation
             if skip_if_image_busy:
-                with self._image_slot_condition:
+                with self._lock:
                     current_token = self._resolve_access_token_locked(active_token)
                     current = self._accounts.get(current_token)
                     current_generation = self._credential_generation(current_token, current)
@@ -2240,15 +2396,16 @@ class AccountService:
                         if expected_credentials is not None or credential_attempt > 0:
                             raise RefreshCredentialsChangedError()
                         continue
-                    image_busy = int(self._image_inflight.get(current_token, 0)) > 1
-                    with self._oauth_refresh_flights_lock:
-                        future = self._oauth_refresh_flights.get(key)
-                        owner = future is None
-                        if future is None:
-                            if image_busy or not needs_refresh or refresh_backoff:
-                                return active_token
-                            future = Future()
-                            self._oauth_refresh_flights[key] = future
+                    with self._image_slot_condition:
+                        image_busy = int(self._image_inflight.get(current_token, 0)) > 1
+                with self._oauth_refresh_flights_lock:
+                    future = self._oauth_refresh_flights.get(key)
+                    owner = future is None
+                    if future is None:
+                        if image_busy or not needs_refresh or refresh_backoff:
+                            return active_token
+                        future = Future()
+                        self._oauth_refresh_flights[key] = future
             else:
                 with self._oauth_refresh_flights_lock:
                     future = self._oauth_refresh_flights.get(key)
@@ -2481,6 +2638,8 @@ class AccountService:
             plan_types: set[str] | tuple[str, ...] | None = None,
     ) -> list[str]:
         max_concurrency = max(1, int(config.image_account_concurrency or 1))
+        with self._image_slot_condition:
+            inflight_snapshot = dict(self._image_inflight)
         return [
             token
             for token in self._list_ready_candidate_tokens(
@@ -2489,7 +2648,7 @@ class AccountService:
                 source_type,
                 plan_types,
             )
-            if int(self._image_inflight.get(token, 0)) < max_concurrency
+            if int(inflight_snapshot.get(token, 0)) < max_concurrency
         ]
 
     @classmethod
@@ -2734,6 +2893,11 @@ class AccountService:
             # candidate instead of burning the rest of the window here.
             return None
         with self._image_slot_condition:
+            # Re-resolve under the image lock: a rotation may have committed
+            # between resolve_access_token() and this lease increment.
+            latest_token = (
+                self._resolve_access_token_unlocked(latest_token) or latest_token
+            )
             self._image_inflight[latest_token] = (
                 int(self._image_inflight.get(latest_token, 0)) + 1
             )
@@ -2808,12 +2972,14 @@ class AccountService:
                     # upstream has already revoked (401 token_revoked). Resolve
                     # the alias so the request uses the fresh token the local
                     # store already knows about.
-                    resolved_lease = str(self.resolve_access_token(tok) or "").strip()
-                    active_lease = resolved_lease or tok
                     # Lease exists in the gateway; mirror into local inflight
                     # under the token we actually hand out so release_image_slot
                     # can find it.
                     with self._image_slot_condition:
+                        resolved_lease = str(
+                            self._resolve_access_token_unlocked(tok) or ""
+                        ).strip()
+                        active_lease = resolved_lease or tok
                         self._image_inflight[active_lease] = (
                             int(self._image_inflight.get(active_lease, 0)) + 1
                         )
@@ -2825,61 +2991,111 @@ class AccountService:
 
         plans = self._index_plan_filter(plan_type, plan_types)
         sources = self._index_source_filter(source_type)
-        while True:
-            with self._image_slot_condition:
-                remaining = (
-                    float(deadline_monotonic) - time.monotonic()
-                    if deadline_monotonic is not None
-                    else None
-                )
-                if remaining is not None and remaining <= 0:
-                    raise ImageAccountSelectionError(
-                        "deadline_exceeded",
-                        "image request deadline exceeded while waiting for an account slot",
+        is_waiter = False
+        try:
+            while True:
+                no_ready_error = False
+                # Image selection/waiting holds only the image slot lock.  Alias
+                # resolution reads token/alias maps lock-free under that lock
+                # because rotation and view-swap commit those maps under the image
+                # lock; the account lock is never acquired here, so a burst of
+                # waiting image requests cannot queue get_account()/batch reads.
+                with self._image_slot_condition:
+                    remaining = (
+                        float(deadline_monotonic) - time.monotonic()
+                        if deadline_monotonic is not None
+                        else None
                     )
-                # Token refresh can rotate an attempted account's access token while
-                # this request waits for a slot. Resolve aliases on every pass so the
-                # same account cannot be selected again under its refreshed token.
-                resolved_excluded_tokens = {
-                    self._resolve_access_token_locked(token)
-                    for token in (excluded_tokens or set())
-                    if token
-                }
-                if not self._selection_index.has_ready(
-                    IMAGE_MODE,
-                    plans=plans,
-                    sources=sources,
-                ):
-                    if not wait:
-                        return None
+                    if remaining is not None and remaining <= 0:
+                        raise ImageAccountSelectionError(
+                            "deadline_exceeded",
+                            "image request deadline exceeded while waiting for an account slot",
+                        )
+                    # Token refresh can rotate an attempted account's access token while
+                    # this request waits for a slot. Resolve aliases on every pass so the
+                    # same account cannot be selected again under its refreshed token.
+                    resolved_excluded_tokens = {
+                        self._resolve_access_token_unlocked(token)
+                        for token in (excluded_tokens or set())
+                        if token
+                    }
+                    just_joined = False
+                    if not is_waiter and self._image_slot_waiting > 0:
+                        # A worker that just released a slot loops straight back
+                        # here; without this queue it could re-acquire ahead of
+                        # woken condition waiters until their deadline (measured
+                        # in a local 16-worker/10-slot run).  Non-blocking
+                        # callers (extra power-of-three candidates) must not barge
+                        # ahead either.
+                        if not wait:
+                            return None
+                        is_waiter = True
+                        self._image_slot_waiting += 1
+                        just_joined = True
+                    if not self._selection_index.has_ready(
+                        IMAGE_MODE,
+                        plans=plans,
+                        sources=sources,
+                    ):
+                        if not wait:
+                            return None
+                        no_ready_error = True
+                    elif just_joined:
+                        # Queued behind existing waiters: wait for a wake-up
+                        # instead of taking a slot in the same pass.
+                        self._image_slot_condition.wait(
+                            timeout=min(1.0, remaining) if remaining is not None else 1.0
+                        )
+                    else:
+                        max_concurrency = max(1, int(config.image_account_concurrency or 1))
+                        access_token = self._selection_index.acquire(
+                            IMAGE_MODE,
+                            plans=plans,
+                            sources=sources,
+                            excluded=resolved_excluded_tokens,
+                            max_concurrency=max_concurrency,
+                        )
+                        if access_token:
+                            self._image_inflight[access_token] = (
+                                int(self._image_inflight.get(access_token, 0)) + 1
+                            )
+                            if is_waiter:
+                                is_waiter = False
+                                self._image_slot_waiting = max(
+                                    0,
+                                    self._image_slot_waiting - 1,
+                                )
+                                if self._image_slot_waiting > 0:
+                                    # Let the next waiter take any remaining free
+                                    # slots instead of sleeping until timeout.
+                                    self._image_slot_condition.notify_all()
+                            return access_token
+                        if not wait:
+                            return None
+                        if not is_waiter:
+                            is_waiter = True
+                            self._image_slot_waiting += 1
+                        self._image_slot_condition.wait(
+                            timeout=min(1.0, remaining) if remaining is not None else 1.0
+                        )
+                if no_ready_error:
                     raise self._no_ready_candidate_error(
                         plan_type,
                         source_type,
                         plan_types,
                         resolved_excluded_tokens,
                     )
-                max_concurrency = max(1, int(config.image_account_concurrency or 1))
-                access_token = self._selection_index.acquire(
-                    IMAGE_MODE,
-                    plans=plans,
-                    sources=sources,
-                    excluded=resolved_excluded_tokens,
-                    max_concurrency=max_concurrency,
-                )
-                if access_token:
-                    self._image_inflight[access_token] = (
-                        int(self._image_inflight.get(access_token, 0)) + 1
-                    )
-                    return access_token
-                if not wait:
-                    return None
-                self._image_slot_condition.wait(
-                    timeout=min(1.0, remaining) if remaining is not None else 1.0
-                )
-            # The wait can outlive the account snapshot TTL. Refresh outside the
-            # account lock before considering another candidate so a remote delete
-            # or disable cannot be leased from the stale in-memory view.
-            self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True)
+                # The wait can outlive the account snapshot TTL. Refresh outside the
+                # image/account lock before considering another candidate so a remote
+                # delete or disable cannot be leased from the stale in-memory view.
+                self._refresh_accounts_snapshot_if_stale(wait_for_refresh=True)
+        finally:
+            if is_waiter:
+                with self._image_slot_condition:
+                    self._image_slot_waiting = max(0, self._image_slot_waiting - 1)
+                    # A departing waiter (timeout/deadline/no-ready) must let
+                    # queued arrivals proceed even if no slot release follows.
+                    self._image_slot_condition.notify_all()
 
     def _no_ready_candidate_error(
             self,
@@ -2901,19 +3117,22 @@ class AccountService:
         excluded = set(excluded_tokens or set())
         matched = 0
         limited = 0
-        for item in self._accounts.values():
-            token = item.get("access_token") or ""
-            if not token or token in excluded:
-                continue
-            if not (
-                self._account_matches_plan_type(item, plan_type)
-                and self._account_matches_any_plan_type(item, plan_types)
-                and self._account_matches_source_type(item, source_type)
-            ):
-                continue
-            matched += 1
-            if str(item.get("status") or "") == "限流":
-                limited += 1
+        # Called after the image lock is released; the account scan takes the
+        # global lock only for the (small) set of matched accounts.
+        with self._lock:
+            for item in self._accounts.values():
+                token = item.get("access_token") or ""
+                if not token or token in excluded:
+                    continue
+                if not (
+                    self._account_matches_plan_type(item, plan_type)
+                    and self._account_matches_any_plan_type(item, plan_types)
+                    and self._account_matches_source_type(item, source_type)
+                ):
+                    continue
+                matched += 1
+                if str(item.get("status") or "") == "限流":
+                    limited += 1
         if matched > 0 and limited == matched:
             return ImageAccountSelectionError(
                 "quota_exhausted",
@@ -2977,6 +3196,11 @@ class AccountService:
         """Log every account-lock wait or hold that exceeds the slow threshold."""
         logger.warning({"event": "account_lock_slow", **event})
 
+    def _notify_image_slot_waiters(self) -> None:
+        """Wake image slot waiters; safe while holding or not holding the image lock."""
+        with self._image_slot_condition:
+            self._image_slot_condition.notify_all()
+
     def lock_diagnostics(self) -> dict[str, object]:
         """Read-only snapshot of account-lock wait/hold timing."""
         try:
@@ -2987,8 +3211,10 @@ class AccountService:
     def release_image_slot(self, access_token: str) -> None:
         if not access_token:
             return
+        # Image lock only: no account-lock acquisition on the release path, so
+        # completing image requests cannot queue foreground reads.
         with self._image_slot_condition:
-            access_token = self._resolve_access_token_locked(access_token)
+            access_token = self._resolve_access_token_unlocked(access_token)
             self._release_image_slot_locked(access_token)
             self._image_slot_condition.notify_all()
         # Notify the Go gateway outside the lock so we don't hold it during I/O.
@@ -2998,6 +3224,7 @@ class AccountService:
             _gw.release(access_token, limit=max(1, int(config.image_account_concurrency or 1)))
 
     def _release_image_slot_locked(self, access_token: str) -> None:
+        """Release one slot; caller must hold ``_image_slot_condition``."""
         current_inflight = int(self._image_inflight.get(access_token, 0))
         if current_inflight <= 1:
             self._image_inflight.pop(access_token, None)
@@ -3760,7 +3987,8 @@ class AccountService:
                 return None
             result = dict(account)
             access_token = str(result.get("access_token") or "").strip()
-            result["image_inflight"] = int(self._image_inflight.get(access_token, 0))
+            with self._image_slot_condition:
+                result["image_inflight"] = int(self._image_inflight.get(access_token, 0))
             return result
 
     def resolve_account_ids(self, account_ids: list[str]) -> tuple[list[str], list[str]]:
@@ -3798,6 +4026,8 @@ class AccountService:
             return []
         order = self._token_order
         accounts = self._accounts
+        with self._image_slot_condition:
+            inflight_snapshot = dict(self._image_inflight)
         window: list[dict] = []
         if self._token_holes == 0:
             # No tombstones: the order list is the live slicing index, so a
@@ -3808,7 +4038,7 @@ class AccountService:
                     continue
                 item = dict(account)
                 item["image_inflight"] = int(
-                    self._image_inflight.get(str(account.get("access_token") or ""), 0)
+                    inflight_snapshot.get(str(account.get("access_token") or ""), 0)
                 )
                 window.append(item)
             return window
@@ -3824,7 +4054,7 @@ class AccountService:
             if position >= start:
                 item = dict(account)
                 item["image_inflight"] = int(
-                    self._image_inflight.get(str(account.get("access_token") or ""), 0)
+                    inflight_snapshot.get(str(account.get("access_token") or ""), 0)
                 )
                 window.append(item)
             position += 1
@@ -3846,11 +4076,13 @@ class AccountService:
         """
         self._refresh_accounts_snapshot_if_stale()
         with self._lock:
+            with self._image_slot_condition:
+                inflight_snapshot = dict(self._image_inflight)
             result = []
             for item in self._accounts.values():
                 account = dict(item)
                 token = account.get("access_token") or ""
-                account["image_inflight"] = int(self._image_inflight.get(token, 0))
+                account["image_inflight"] = int(inflight_snapshot.get(token, 0))
                 result.append(account)
             return result
 
@@ -5637,17 +5869,45 @@ class AccountService:
                 if self._resolve_access_token_locked(source) == access_token
             }
             if rotated:
-                self._accounts.pop(access_token, None)
-            self._accounts[next_access_token] = account
-            saved = self._save_accounts(
-                expected_credential_generation=expected_generation,
-            )
-            if not saved:
-                return None
-            if rotated:
-                self._token_aliases.pop(next_access_token, None)
-                self._move_account_runtime_token_locked(next_access_token, alias_sources)
-                self._image_slot_condition.notify_all()
+                # Rotation changes token keys/aliases/inflight: commit it under
+                # both locks (account -> image) so the image path never sees a
+                # half-rotated view.
+                with self._image_slot_condition:
+                    old_lease_state = self._selection_index.capture_leases(access_token)
+                    self._accounts.pop(access_token, None)
+                    self._accounts[next_access_token] = account
+                    saved = self._save_accounts(
+                        expected_credential_generation=expected_generation,
+                    )
+                    if not saved:
+                        if access_token in self._accounts:
+                            self._selection_index.restore_leases(
+                                access_token,
+                                *old_lease_state,
+                            )
+                            self._selection_index.remove(next_access_token)
+                        elif next_access_token in self._accounts:
+                            self._selection_index.restore_leases(
+                                next_access_token,
+                                *old_lease_state,
+                            )
+                        else:
+                            self._selection_index.remove(next_access_token)
+                        return None
+                    self._token_aliases.pop(next_access_token, None)
+                    self._move_account_runtime_token_locked(next_access_token, alias_sources)
+                    self._selection_index.restore_leases(
+                        next_access_token,
+                        *old_lease_state,
+                    )
+                    self._image_slot_condition.notify_all()
+            else:
+                self._accounts[next_access_token] = account
+                saved = self._save_accounts(
+                    expected_credential_generation=expected_generation,
+                )
+                if not saved:
+                    return None
             access_token = self._resolve_access_token_locked(next_access_token)
             persisted = self._accounts.get(access_token)
             if persisted is None:
@@ -5946,7 +6206,7 @@ class AccountService:
         if not access_token:
             return False
         now = datetime.now(timezone.utc).isoformat()
-        with self._image_slot_condition:
+        with self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -5988,7 +6248,7 @@ class AccountService:
                 return False
             pending_marker = self._remote_check_marker(persisted)
             pending_generation = self._credential_generation(access_token, persisted)
-            self._image_slot_condition.notify_all()
+            self._notify_image_slot_waiters()
         scheduled = self._schedule_account_refresh_after_image_failure(access_token, force=True)
         if not scheduled:
             self._record_remote_check_error(
@@ -6366,7 +6626,9 @@ class AccountService:
         now = datetime.now(timezone.utc)
         should_verify_after_failure = False
         consumed_quota = success if quota_consumed is None else bool(quota_consumed)
-        with self._image_slot_condition:
+        # Account stats + image slot release are one transaction; lock order is
+        # account lock -> image slot lock.
+        with self._lock, self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
             self._release_image_slot_locked(access_token)
             try:
