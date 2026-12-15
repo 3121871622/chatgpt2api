@@ -251,7 +251,14 @@ def release(token: str, *, limit: int = 1) -> bool:
 
 
 def stats() -> dict | None:
-    """Return the gateway diagnostic snapshot, or None if unavailable."""
+    """Return the gateway diagnostic snapshot, or None if unavailable.
+
+    The ``index`` object carries the existing tracked/ready/inflight counters
+    plus the lease-safety fields added in 1.9.58 (``leases``, ``expired``,
+    ``oldest_lease_secs``, ``lease_ttl_secs``, ``by_bucket``); ``db`` appears
+    only when the gateway is configured with PostgreSQL.  Uses the same
+    Bearer-token auth as the rest of the account/lease API.
+    """
     return _get("/v1/stats")
 
 

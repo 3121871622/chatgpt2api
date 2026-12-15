@@ -6,6 +6,11 @@
 //	GATEWAY_ADDR    optional, default "127.0.0.1:8081"
 //	DATABASE_URL    optional — PostgreSQL DSN; when set accounts are persisted
 //	                to PG and loaded into the in-memory index on startup
+//	GATEWAY_LEASE_TTL_SECS optional lease TTL, default 900; range 60..3600;
+//	                <=0 disables expiry.  Leases older than TTL are released
+//	                lazily (Acquire/Release/Stats) and by a 30s sweeper, so a
+//	                Python process that dies without /v1/lease/release cannot
+//	                pin an account's concurrency slot forever.
 //
 // Image-bed uploads (POST /v1/imagebed/upload) read assets from the same local
 // image directory Python writes.  Optional operator overrides:
@@ -30,6 +35,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -673,6 +679,113 @@ func waitForStore(
 	}
 }
 
+// leaseSweepInterval is how often the gateway proactively expires overdue
+// leases when no request is touching the index.  Acquire/Release/Stats also
+// expire lazily, so correctness does not depend on this ticker.
+const leaseSweepInterval = 30 * time.Second
+
+// leaseTTLFromEnv parses GATEWAY_LEASE_TTL_SECS.
+//
+//	unset / empty -> default 900s
+//	<= 0          -> disabled (0)
+//	1..59         -> clamped to 60s
+//	> 3600        -> clamped to 3600s
+//	invalid       -> log warning + default 900s
+//
+// The gateway clamps the env value while scheduler.NewIndexWithTTL accepts any
+// positive duration so tests can use short TTLs without waiting minutes.
+func leaseTTLFromEnv(logf func(string, ...any)) time.Duration {
+	raw := strings.TrimSpace(os.Getenv("GATEWAY_LEASE_TTL_SECS"))
+	if raw == "" {
+		return scheduler.DefaultLeaseTTL
+	}
+	seconds, err := strconv.Atoi(raw)
+	if err != nil {
+		if logf != nil {
+			logf(
+				"gateway: invalid GATEWAY_LEASE_TTL_SECS=%q, using default %s",
+				raw,
+				scheduler.DefaultLeaseTTL,
+			)
+		}
+		return scheduler.DefaultLeaseTTL
+	}
+	if seconds <= 0 {
+		return 0
+	}
+	ttl := time.Duration(seconds) * time.Second
+	if ttl < scheduler.MinLeaseTTL {
+		ttl = scheduler.MinLeaseTTL
+	}
+	if ttl > scheduler.MaxLeaseTTL {
+		ttl = scheduler.MaxLeaseTTL
+	}
+	return ttl
+}
+
+// runLeaseSweeper calls ExpireLeases on a fixed interval until ctx is done or
+// the process exits.  The gateway starts it only when the lease TTL is > 0.
+func runLeaseSweeper(ctx context.Context, ix *scheduler.Index, interval time.Duration) {
+	if interval <= 0 {
+		interval = leaseSweepInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			ix.ExpireLeases()
+		}
+	}
+}
+
+// leaseTokenPrefix masks an account access token for logs.  Only the first
+// eight characters are kept, matching the existing store error log style.
+func leaseTokenPrefix(token string) string {
+	if len(token) <= 8 {
+		return token
+	}
+	return token[:8] + "…"
+}
+
+// logLeaseExpired emits one lease_expired line per expiry pass (batch), with
+// token prefixes rather than full credentials.  The Expired counter in
+// /v1/stats is the machine-readable counterpart.
+func logLeaseExpired(expired []scheduler.ExpiredLease, logf func(string, ...any)) {
+	if len(expired) == 0 || logf == nil {
+		return
+	}
+	prefixes := make([]string, 0, len(expired))
+	oldest := time.Duration(0)
+	for _, event := range expired {
+		prefixes = append(prefixes, leaseTokenPrefix(event.Token))
+		if event.Age > oldest {
+			oldest = event.Age
+		}
+	}
+	if len(prefixes) > 8 {
+		prefixes = append(prefixes[:8], "…")
+	}
+	logf(
+		"gateway: lease_expired count=%d tokens=%s oldest_age=%.1fs",
+		len(expired),
+		strings.Join(prefixes, ","),
+		oldest.Seconds(),
+	)
+}
+
+// newLeaseIndex builds the gateway's scheduler index with the configured TTL
+// and the lease_expired log hook.  Tests use it to assert the log wiring.
+func newLeaseIndex(leaseTTL time.Duration, logf func(string, ...any)) *scheduler.Index {
+	ix := scheduler.NewIndexWithTTL(32, leaseTTL)
+	ix.SetExpireHook(func(expired []scheduler.ExpiredLease) {
+		logLeaseExpired(expired, logf)
+	})
+	return ix
+}
+
 func main() {
 	token := os.Getenv("GATEWAY_TOKEN")
 	if len(token) < 16 {
@@ -683,7 +796,20 @@ func main() {
 		addr = "127.0.0.1:8081"
 	}
 
-	ix := scheduler.NewIndex(32)
+	leaseTTL := leaseTTLFromEnv(log.Printf)
+	ix := newLeaseIndex(leaseTTL, log.Printf)
+	if leaseTTL > 0 {
+		log.Printf(
+			"gateway: lease ttl=%s sweep=%s (GATEWAY_LEASE_TTL_SECS)",
+			leaseTTL,
+			leaseSweepInterval,
+		)
+		go runLeaseSweeper(context.Background(), ix, leaseSweepInterval)
+	} else {
+		log.Println(
+			"gateway: lease ttl=disabled (GATEWAY_LEASE_TTL_SECS<=0); leases never expire automatically",
+		)
+	}
 	var st *store.Store
 
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
@@ -739,6 +865,8 @@ func newMux(s *server) *http.ServeMux {
 		reply(w, map[string]bool{"ok": true})
 	})
 	mux.HandleFunc("GET /v1/stats", s.auth(s.stats))
+	// Lease-focused alias for dashboards; same payload/auth as /v1/stats.
+	mux.HandleFunc("GET /v1/lease/stats", s.auth(s.stats))
 	mux.HandleFunc("POST /v1/accounts/upsert", s.auth(s.upsert))
 	mux.HandleFunc("POST /v1/accounts/remove", s.auth(s.remove))
 	mux.HandleFunc("POST /v1/lease/acquire", s.auth(s.acquire))

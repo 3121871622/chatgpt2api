@@ -8,6 +8,7 @@ import time
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Condition, Lock, Thread, get_ident
@@ -280,10 +281,22 @@ class _FairReentrantLock:
     acquisition from rotation/view-swap helpers.
     """
 
-    def __init__(self, name: str = "image-slot") -> None:
-        # Reuse the tested FIFO hand-off implementation; image waits are not
-        # account-lock waits, so no slow callback/event is emitted.
-        self._inner = InstrumentedLock(name, slow_seconds=1e9, fair=True)
+    def __init__(
+        self,
+        name: str = "image-slot",
+        *,
+        slow_seconds: float = 1.0,
+        on_slow: Callable[[dict], None] | None = None,
+    ) -> None:
+        # Reuse the tested FIFO hand-off implementation and its wait/hold
+        # counters; slow image-slot waits emit their own event name so they are
+        # never confused with account_lock_slow.
+        self._inner = InstrumentedLock(
+            name,
+            slow_seconds=slow_seconds,
+            on_slow=on_slow,
+            fair=True,
+        )
         self._meta = Lock()
         self._owner: int | None = None
         self._depth = 0
@@ -345,6 +358,28 @@ class _FairReentrantLock:
     def __exit__(self, *exc_info: object) -> None:
         self.release()
 
+    def snapshot(self) -> dict[str, object]:
+        """Same wait/hold counters as InstrumentedLock (max_*, slow_*)."""
+        return self._inner.snapshot()
+
+
+@dataclass(slots=True)
+class _AccountView:
+    """A fully built account view ready to be published under the locks.
+
+    ``_prepare_account_view`` builds this off-lock; publishing swaps references
+    and migrates image leases/rotations in a short critical section.
+    """
+
+    accounts: "_AccountStore"
+    persisted_accounts: dict[str, dict]
+    revision: str
+    by_management_id: dict[str, str]
+    token_order: list[str]
+    group_counts: dict[str, int]
+    management_id_to_token: dict[str, str]
+    selection_index: AccountSelectionIndex
+
 
 class AccountService:
     """账号池服务，使用 token -> account 的 dict 保存账号。"""
@@ -359,6 +394,10 @@ class AccountService:
     _REFRESH_PROGRESS_PRUNE_INTERVAL_SECONDS = 60
     _REFRESH_PROGRESS_EVENT_LIMIT = ACCOUNT_OPERATION_EVENT_LIMIT
     _STORAGE_MUTATION_MAX_ATTEMPTS = 4
+    # Image-slot lock wait/hold warning threshold (same shape as the account
+    # lock's 1s diagnostic threshold).  Tests/benchmarks may override it before
+    # construction; it does not affect lock behaviour or fairness.
+    _IMAGE_SLOT_LOCK_SLOW_SECONDS = 1.0
     # Snapshot rebuild interval for external (pool-manager) writes.  Each
     # rebuild re-applies the whole view under the account lock (~85ms for 8.3k
     # accounts) and the read path waited behind those applies (2026-11-29:
@@ -445,7 +484,11 @@ class AccountService:
         # can affect those reads holds the image lock (rotation/view swap
         # acquire it while already holding the account lock).  No path may
         # acquire ``_lock`` while holding the image slot lock.
-        self._image_slot_lock = _FairReentrantLock("image-slot")
+        self._image_slot_lock = _FairReentrantLock(
+            "image-slot",
+            slow_seconds=self._IMAGE_SLOT_LOCK_SLOW_SECONDS,
+            on_slow=self._on_image_slot_lock_slow,
+        )
         self._image_slot_condition = Condition(self._image_slot_lock)
         # Number of callers currently blocked waiting for an image slot.  New
         # arrivals queue behind them instead of letting a worker that just
@@ -478,6 +521,7 @@ class AccountService:
         # taking the account lock or waiting for a TTL.
         self._store_version = 0
         self._accounts = self._build_account_store(self._load_accounts())
+        self._rebuild_runtime_indexes(self._accounts)
         self._account_snapshot_checked_at = time.monotonic()
         # Kick off a background sync to the Go gateway so it has accounts ready
         # from the first request onward.  Non-blocking and best-effort.
@@ -495,13 +539,20 @@ class AccountService:
         self._cumulative_total = self._load_cumulative_total()
 
     def _build_account_store(self, accounts: dict[str, dict]) -> "_AccountStore":
-        """Wrap a plain account mapping and rebuild every derived index."""
+        """Wrap a plain account mapping in a store (pure; no service mutation).
+
+        View construction calls this off-lock; the init path pairs it with
+        ``_rebuild_runtime_indexes``.  Keeping the store construction here gives
+        tests and profilers one hook for the pool-copy step.
+        """
         store = _AccountStore(self._on_account_store_change)
         dict.update(store, accounts)
-        self._rebuild_runtime_indexes(store)
         return store
 
-    def _rebuild_runtime_indexes(self, store: dict[str, dict]) -> None:
+    @staticmethod
+    def _runtime_indexes(
+        store: dict[str, dict],
+    ) -> tuple[dict[str, str], list[str], dict[str, int]]:
         by_id: dict[str, str] = {}
         order: list[str] = []
         group_counts: dict[str, int] = {}
@@ -513,6 +564,10 @@ class AccountService:
             if group_id:
                 group_counts[group_id] = group_counts.get(group_id, 0) + 1
             order.append(token)
+        return by_id, order, group_counts
+
+    def _rebuild_runtime_indexes(self, store: dict[str, dict]) -> None:
+        by_id, order, group_counts = self._runtime_indexes(store)
         self._by_management_id = by_id
         self._token_order = order
         self._token_holes = 0
@@ -537,6 +592,47 @@ class AccountService:
         ]
         keyed.sort(key=lambda item: (item[0], item[1]))
         return {token: account for _, _, token, account in keyed}
+
+    def _prepare_account_view(
+        self,
+        accounts: dict[str, dict],
+        *,
+        persisted_accounts: dict[str, dict],
+        revision: str,
+        prepared_persisted: dict[str, dict] | None = None,
+    ) -> _AccountView:
+        """Build a complete immutable-ish view WITHOUT holding either lock.
+
+        The expensive pool-scale work (account store, derived indexes, a fresh
+        selection index, the persisted mirror copy) runs here so a publisher
+        only has to validate the revision, swap references and migrate active
+        image leases.  The new store's change callback is bound to this
+        service, but nothing mutates the store until it is published.
+        """
+        store = self._build_account_store(accounts)
+        by_id, order, group_counts = self._runtime_indexes(store)
+        management_id_to_token = {
+            str(account.get("management_id") or "").strip(): token
+            for token, account in store.items()
+            if str(account.get("management_id") or "").strip()
+        }
+        selection_index = AccountSelectionIndex(classify_account_for_index)
+        selection_index.sync(self._least_recently_used_view(store))
+        persisted = (
+            prepared_persisted
+            if prepared_persisted is not None
+            else deepcopy(persisted_accounts)
+        )
+        return _AccountView(
+            accounts=store,
+            persisted_accounts=persisted,
+            revision=revision,
+            by_management_id=by_id,
+            token_order=order,
+            group_counts=group_counts,
+            management_id_to_token=management_id_to_token,
+            selection_index=selection_index,
+        )
 
     def group_counts(self) -> dict[str, int]:
         """Account count per group, cached until a group membership changes."""
@@ -866,48 +962,83 @@ class AccountService:
         snapshot_checked: bool = True,
         preserve_index: bool = False,
         prepared_persisted: dict[str, dict] | None = None,
+        prebuilt_view: _AccountView | None = None,
     ) -> None:
-        token_rotations = self._passive_token_rotations_locked(accounts)
-        # Caller holds the account lock (or _save_accounts' recovery path does).
-        # Image selection must not observe the half-swapped view, so hold the
-        # image lock across lease capture, the store/index swap and rotation
-        # migration.  Lock order here is account -> image.
-        with self._image_slot_condition:
-            # Capture image leases before _build_account_store()/sync removes
-            # the old token's index entry; restore them on the rotated token
-            # after migration so a held slot keeps counting toward the limit.
-            prior_leases = [
-                (
-                    new_token,
-                    self._selection_index.capture_leases(
-                        next(
-                            (
-                                source
-                                for source in alias_sources
-                                if source in self._accounts
-                            ),
-                            "",
-                        )
-                    ),
-                )
-                for new_token, alias_sources in token_rotations
-            ]
-            self._accounts = self._build_account_store(accounts)
-            self._store_version = int(getattr(self, "_store_version", 0)) + 1
-            # deepcopy of the whole pool is pure (it only reads the argument), so a
-            # caller may hand in an already-copied mapping to keep this copy out of
-            # the lock hold.  Falling back to deepcopy keeps every other call site
-            # unchanged.
-            self._persisted_accounts = (
-                prepared_persisted
-                if prepared_persisted is not None
-                else deepcopy(persisted_accounts)
+        """Publish a new account view; caller must hold the account lock.
+
+        Snapshot reloads build a ``prebuilt_view`` off-lock and pass it in;
+        rare conflict/recovery callers build in place under the account lock
+        and then share the same short publish section.
+        """
+        view = prebuilt_view
+        if view is None:
+            view = self._prepare_account_view(
+                accounts,
+                persisted_accounts=persisted_accounts,
+                revision=revision,
+                prepared_persisted=prepared_persisted,
             )
-            self._accounts_revision = revision
+        if view.revision != revision:
+            raise ValueError("prebuilt account view revision mismatch")
+        self._publish_account_view_locked(
+            view,
+            snapshot_checked=snapshot_checked,
+            preserve_index=preserve_index,
+        )
+
+    def _publish_account_view_locked(
+        self,
+        view: _AccountView,
+        *,
+        snapshot_checked: bool = True,
+        preserve_index: bool = False,
+    ) -> None:
+        """Short account -> image critical section for a prebuilt view.
+
+        Pool-scale store/index construction already happened in
+        ``_prepare_account_view``.  Here we only validate rotation aliases,
+        migrate account-side inflight and old-index leases onto the freshly
+        built index, swap references and wake image waiters.
+        """
+        # Only old tokens absent from the new view can be rotations; computing
+        # the key difference in C keeps the publish critical section independent
+        # of pool size for the common add/delete/no-op rebuild cases.
+        missing_tokens = self._accounts.keys() - view.accounts.keys()
+        token_rotations = (
+            self._passive_token_rotations_locked(
+                view.accounts,
+                loaded_by_management_id=view.management_id_to_token,
+                candidate_tokens=missing_tokens,
+            )
+            if missing_tokens
+            else []
+        )
+        with self._image_slot_condition:
+            # Migrate account-side inflight/aliases and the OLD index's leases
+            # onto rotated tokens before exporting them for the new index.
             for new_token, alias_sources in token_rotations:
                 self._move_account_runtime_token_locked(new_token, alias_sources)
-            for new_token, lease_state in prior_leases:
-                self._selection_index.restore_leases(new_token, *lease_state)
+            old_inflight, old_saturated = self._selection_index.export_leases()
+            lease_inflight = {
+                token: count
+                for token, count in old_inflight.items()
+                if token in view.accounts
+            }
+            lease_saturated = {
+                token for token in old_saturated if token in view.accounts
+            }
+            self._accounts = view.accounts
+            self._by_management_id = view.by_management_id
+            self._token_order = view.token_order
+            self._token_holes = 0
+            self._group_counts = view.group_counts
+            self._group_counts_dirty = False
+            self._selection_index = view.selection_index
+            if lease_inflight or lease_saturated:
+                self._selection_index.import_leases(lease_inflight, lease_saturated)
+            self._store_version = int(getattr(self, "_store_version", 0)) + 1
+            self._persisted_accounts = view.persisted_accounts
+            self._accounts_revision = view.revision
             if not preserve_index:
                 self._index = self._index % len(self._accounts) if self._accounts else 0
             if snapshot_checked:
@@ -936,6 +1067,12 @@ class AccountService:
         if not self._account_snapshot_refresh_lock.acquire(blocking=wait_for_refresh):
             return False
         try:
+            # Another refresh may have completed while we waited for the refresh
+            # lock.  Re-check the unlocked timestamp first so waiters do not
+            # queue on the account lock just to discover the snapshot is fresh
+            # (the top-of-function fast path uses the same unlocked read).
+            if time.monotonic() - self._account_snapshot_checked_at < ttl:
+                return False
             with self._lock:
                 if (
                     time.monotonic() - self._account_snapshot_checked_at
@@ -943,6 +1080,7 @@ class AccountService:
                 ):
                     return False
                 expected_revision = self._accounts_revision
+                expected_store_version = self._store_version
 
             # O(1) revision probe: a 7k-account reload costs seconds, so ask the
             # adapter whether anything changed before paying for it.
@@ -954,7 +1092,10 @@ class AccountService:
                     external_revision = None
                 if external_revision is not None and external_revision == expected_revision:
                     with self._lock:
-                        if self._accounts_revision == expected_revision:
+                        if (
+                            self._accounts_revision == expected_revision
+                            and self._store_version == expected_store_version
+                        ):
                             self._account_snapshot_checked_at = time.monotonic()
                     return False
 
@@ -962,7 +1103,19 @@ class AccountService:
                 loaded, revision, _ = self._read_accounts_snapshot()
             except Exception:
                 with self._lock:
-                    if self._accounts_revision == expected_revision:
+                    if (
+                        self._accounts_revision == expected_revision
+                        and self._store_version == expected_store_version
+                    ):
+                        self._account_snapshot_checked_at = time.monotonic()
+                return False
+
+            if revision == expected_revision:
+                with self._lock:
+                    if (
+                        self._accounts_revision == expected_revision
+                        and self._store_version == expected_store_version
+                    ):
                         self._account_snapshot_checked_at = time.monotonic()
                 return False
 
@@ -972,20 +1125,33 @@ class AccountService:
             # revision bump, which queued account updates and selections.
             prepared_persisted = deepcopy(loaded)
 
-            # View replacement needs the account lock (not the image slot
-            # condition); _apply_account_view_locked takes the image lock inside
-            # the account -> image order and wakes slot waiters itself.
+            # Build the new account store, derived indexes and a fresh selection
+            # index OUTSIDE both locks. A concurrent write/rotation/other view
+            # replacement bumps _accounts_revision/_store_version; the publish
+            # below then abandons this build instead of overwriting it.
+            view = self._prepare_account_view(
+                loaded,
+                persisted_accounts=loaded,
+                revision=revision,
+                prepared_persisted=prepared_persisted,
+            )
+
+            # Only the short publish section holds the account lock (and then
+            # the image lock inside it): validate revision -> swap references ->
+            # migrate leases/aliases -> notify.
             with self._lock:
-                if self._accounts_revision != expected_revision:
+                if (
+                    self._accounts_revision != expected_revision
+                    or self._store_version != expected_store_version
+                ):
                     return False
                 self._account_snapshot_checked_at = time.monotonic()
-                if revision == expected_revision:
-                    return False
                 self._apply_account_view_locked(
                     loaded,
                     persisted_accounts=loaded,
                     revision=revision,
                     prepared_persisted=prepared_persisted,
+                    prebuilt_view=view,
                 )
                 return True
         finally:
@@ -2140,15 +2306,24 @@ class AccountService:
     def _passive_token_rotations_locked(
         self,
         loaded: dict[str, dict],
+        *,
+        loaded_by_management_id: dict[str, str] | None = None,
+        candidate_tokens: Iterable[str] | None = None,
     ) -> list[tuple[str, set[str]]]:
-        loaded_by_management_id = {
-            str(account.get("management_id") or "").strip(): token
-            for token, account in loaded.items()
-            if str(account.get("management_id") or "").strip()
-        }
+        if loaded_by_management_id is None:
+            loaded_by_management_id = {
+                str(account.get("management_id") or "").strip(): token
+                for token, account in loaded.items()
+                if str(account.get("management_id") or "").strip()
+            }
+        if candidate_tokens is None:
+            candidate_tokens = [
+                token for token in self._accounts if token not in loaded
+            ]
         rotations: list[tuple[str, set[str]]] = []
-        for old_token, old_account in self._accounts.items():
-            if old_token in loaded:
+        for old_token in candidate_tokens:
+            old_account = self._accounts.get(old_token)
+            if old_account is None or old_token in loaded:
                 continue
             management_id = str(old_account.get("management_id") or "").strip()
             new_token = loaded_by_management_id.get(management_id)
@@ -3196,6 +3371,10 @@ class AccountService:
         """Log every account-lock wait or hold that exceeds the slow threshold."""
         logger.warning({"event": "account_lock_slow", **event})
 
+    def _on_image_slot_lock_slow(self, event: dict) -> None:
+        """Log slow image-slot lock waits/holds under a distinct event name."""
+        logger.warning({"event": "image_slot_lock_slow", **event})
+
     def _notify_image_slot_waiters(self) -> None:
         """Wake image slot waiters; safe while holding or not holding the image lock."""
         with self._image_slot_condition:
@@ -3207,6 +3386,24 @@ class AccountService:
             return self._lock.snapshot()
         except Exception:
             return {}
+
+    def image_slot_lock_diagnostics(self) -> dict[str, object]:
+        """Read-only snapshot of image-slot lock timing and current slot waiters.
+
+        Deliberately lock-free: ``/api/system/load`` polls this and must never
+        block while image selection is actively holding the slot lock.
+        """
+        try:
+            snapshot = self._image_slot_lock.snapshot()
+        except Exception:
+            snapshot = {}
+        return {
+            "max_wait_ms": int(snapshot.get("max_wait_ms") or 0),
+            "max_hold_ms": int(snapshot.get("max_hold_ms") or 0),
+            "slow_waits": int(snapshot.get("slow_waits") or 0),
+            "slow_holds": int(snapshot.get("slow_holds") or 0),
+            "waiting": int(getattr(self, "_image_slot_waiting", 0) or 0),
+        }
 
     def release_image_slot(self, access_token: str) -> None:
         if not access_token:

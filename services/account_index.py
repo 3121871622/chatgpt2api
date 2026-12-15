@@ -191,6 +191,41 @@ class AccountSelectionIndex:
                 # requeues it below the limit.
                 self._saturated.add(normalized)
 
+    def export_leases(self) -> tuple[dict[str, int], set[str]]:
+        """Copy all per-token lease state before an index swap.
+
+        View replacement can now build a fresh index off-lock and swap it in;
+        exporting the old index's in-flight/saturation state lets the new index
+        inherit active image slots without rebuilding under the lock.
+        """
+        with self._lock:
+            inflight = {
+                token: int(count or 0)
+                for token, count in self._inflight.items()
+                if int(count or 0) > 0
+            }
+            saturated = {token for token in self._saturated if token}
+            return inflight, saturated
+
+    def import_leases(
+        self,
+        inflight: Mapping[str, int] | None,
+        saturated: Iterable[str] | None = None,
+    ) -> None:
+        """Apply lease state captured from a previous index onto this index."""
+        with self._lock:
+            for token, count in (inflight or {}).items():
+                value = max(0, int(count or 0))
+                if value:
+                    self._inflight[str(token)] = max(
+                        value,
+                        int(self._inflight.get(str(token), 0)),
+                    )
+            for token in saturated or ():
+                normalized = str(token or "").strip()
+                if normalized:
+                    self._saturated.add(normalized)
+
     def sync(self, accounts: Mapping[str, Mapping[str, object]]) -> int:
         """Reconcile the whole index with ``accounts``; returns changed rows."""
         changed = 0

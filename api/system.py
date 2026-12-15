@@ -562,7 +562,13 @@ def create_router(app_version: str) -> APIRouter:
 
     @router.get("/api/system/load")
     async def get_load_status(authorization: str | None = Header(default=None)):
-        """当前准入闸门与线程池状态（500 并发的第一手观测数据）。"""
+        """当前准入闸门与线程池状态（500 并发的第一手观测数据）。
+
+        ``image_slot_lock`` 是 1.9.58 新增的图片槽位锁同口径指标
+        （max_wait_ms/max_hold_ms/slow_waits/slow_holds/waiting），
+        ``image_inflight_total`` 为当前图片在途槽位总数；``account_lock``
+        字段及语义保持不变。
+        """
         require_admin(authorization)
         gate = admission_gate()
         try:
@@ -580,6 +586,8 @@ def create_router(app_version: str) -> APIRouter:
             "scheduler": task_scheduler().snapshot(),
             "account_index": account_service.selection_index_stats(),
             "account_lock": account_service.lock_diagnostics(),
+            "image_slot_lock": account_service.image_slot_lock_diagnostics(),
+            "image_inflight_total": account_service.image_inflight_total(),
             "queue": job_queue().stats(),
             "upstream_circuit": upstream_circuit.snapshot(),
             "egress": egress_snapshot(),

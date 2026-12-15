@@ -7,6 +7,32 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.58] 2026-12-16 04:05
+
+视图重建锁外化 + Go 租约 TTL 安全网 + 图片槽位锁可观测性。
+
+### 背景（实测）
+- 1.9.57 后视图切换（快照刷新）仍持账号锁→图片锁完成 8k 全量构建/索引同步（约 110ms 持锁）；强制重建压力下 `account_lock` slow_holds 9 次、slow_waits 167~181；外部写入/轮换触发的 snapshot reload 仍会让 `get_account` 等待。
+- Go 网关 `scheduler` 租约无 TTL：若 Python 异常漏调 release，账号 `inflight/saturated` 永久泄漏；`/v1/stats` 缺少租约生命周期观测。
+- 1.9.57 新拆出的图片槽位锁没有指标，巡检无法观测图片等待/持锁。
+
+### 改动
+- **视图重建锁外化**：新增 `_AccountView` 与 `_prepare_account_view()`：`_build_account_store()`（纯化）、runtime 索引、management_id→token 映射、新 `AccountSelectionIndex` + sync、persisted 深拷贝全部在**账号锁/图片锁之外**构建；`_publish_account_view_locked()` 仅做 revision/store_version 校验、轮换 key 差集、租约/inflight/别名迁移与引用交换（8k 池约 10ms）；构建期间若 revision 变化则**放弃本次构建**，绝不覆盖并发写；refresh 前增加无锁 TTL 快检；`_passive_token_rotations_locked` 支持 candidate 集合，避免 O(池) 扫描。
+- **租约迁移**：`AccountSelectionIndex.export_leases()` / `import_leases()`；发布时把旧索引租约/饱和状态导入新索引，保持 `_image_inflight`、别名、selection_index 一致。
+- **图片槽位锁指标**：`_FairReentrantLock` 复用 InstrumentedLock 口径（`max_wait_ms / max_hold_ms / slow_waits / slow_holds`，阈值 1s；慢事件 `image_slot_lock_slow`，与 `account_lock_slow` 分离）；`/api/system/load` 新增 `image_slot_lock`（含 waiting）与 `image_inflight_total`。
+- **Go 租约 TTL 安全网**：`scheduler.Index` 为每条租约记录时间戳（FIFO，`Acquire/Release` 协议不变）；`GATEWAY_LEASE_TTL_SECS`（默认 900s，范围 60~3600，<=0 关闭）；惰性（Acquire/Release/Stats）+ 30s sweeper 过期回收，恢复 saturated 并重新入队；过期批次日志 `lease_expired`（只打印 token 前 8 位）；`/v1/stats` 新增 `leases / expired / oldest_lease_secs / lease_ttl_secs / by_bucket`，新增 `/v1/lease/stats` 别名。
+- 测试：新增 16 个 scheduler 用例、5 个 cmd/gateway 用例、11 个 Python 用例。
+
+### 验证
+- 全量 pytest：**939 passed / 1 skipped**（基线 882；1.9.54~1.9.58 累计 +57）。
+- Go：`go test ./...` 全绿（scheduler 24 用例、cmd/gateway 31 用例）、`go vet ./...`、`gofmt` 通过。
+- 压测（8k 池、每 0.4s 强制重建）：账号锁单次持锁 104~115ms → **10~12ms（约 -90%）**；5s 内视图发布持锁总量 0.82s → 0.085s；slow_holds 9 → 0；稳态 slow_waits=0、image wait p95 约 35ms。
+- 上线后观察：`/api/system/load` 的 `image_slot_lock / image_inflight_total`；`/v1/stats`（容器内）的 `leases/expired/oldest_lease_secs`；晚高峰 `account_lock.slow_waits`。
+
+### 边界
+- 保存事务冲突/恢复路径仍锁内构建视图（极少触发、构建时不持图片锁）；强制高频重建下 reader 公平队列/GIL 竞争仍在（已非视图持锁导致）。
+- 无租约续期心跳；TTL 900s 为安全网，远大于当前最长 4K 请求（约 5~6 分钟），如未来更长请求需调大 TTL 或加续期。
+
 ## [1.9.57] 2026-12-16 03:45
 
 账号锁结构拆分：图片槽位/选号迁出全局账号锁。
