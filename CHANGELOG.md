@@ -7,6 +7,34 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.59] 2026-12-16 04:35
+
+Go 网关租约释放配对修复（1.9.58 线上回归发现）。
+
+### 背景（线上证据）
+- 1.9.58 上线后回归：1 笔图片请求结束、Python `image_inflight_total=0`，但 Go `/v1/stats` 显示 `acquires=6 / inflight=2 / leases=2`；04:00~04:15 泄漏累积到 13 条（TTL 900s 在 04:14:48 自动回收 2 条：`lease_expired count=2 oldest_age=925.5s`，安全网有效）。
+- 根因（三处）：
+  1. `release_image_slot` 把 alias 解析后的新 token 传给 `_gw.release`，网关租约登记在旧 token → 轮换账号租约无法释放；
+  2. `mark_image_result` 落账路径只释放本地 inflight/selection lease，**从未调用 `_gw.release`**（winner 租约泄漏；与 acquires=6/inflight=2 吻合）；
+  3. power-of-three 候选解析后落到同一 active token 时，重复的 winner 候选租约不会释放。
+
+### 改动
+- 新增 `_gateway_lease_tokens: dict[str, deque[str]]`（active token → 网关 raw lease token FIFO，由图片锁保护）；acquire 快路径在图片锁内同时记 inflight 与映射（deadline 过期/记录异常先释放 raw 租约）。
+- `release_image_slot`：按输入 token → resolved token 查映射 FIFO 弹出，锁外 `_gw.release(raw_token)`；本地释放仍按 resolved token；映射缺失时保留 best-effort 兜底；无槽位/无映射的重复释放跳过。
+- `mark_image_result` 外层 finally 释放映射中的网关租约（正常/早退/异常均覆盖，不重复）。
+- `_move_account_runtime_token_locked` 轮换时映射随 inflight 迁移（FIFO 保序）；`_remove_account_runtime_state_locked` / `delete_accounts` 清理映射并（锁外/异步）释放网关租约；视图发布保留映射。
+- `_select_available_access_token` 新增候选释放：重复 active 候选与获取下一候选异常时释放多余租约。
+- 测试：新增 15 个网关租约配对用例（alias/旧 token/轮换/删除/视图/mark 异常/重复候选/deadline/并发）。
+
+### 验证
+- 全量 pytest：**954 passed / 1 skipped**（基线 939；1.9.54~1.9.59 累计 +62）。
+- 修复后回归预期：正常 1~3 笔请求结束，Go `/v1/stats` 的 `inflight/leases` 回到 0（并发期间允许 >0），`expired` 不再增长；TTL 900s 继续兜底。
+- Go 代码不变（1.9.58 已上线）。
+
+### 说明
+- `mark_image_result` 现做一次 best-effort `_gw.release`（客户端超时 2s，网关健康时毫秒级，不持锁）。
+- 回退仅需还原 `services/account_service.py`（但会重新引入租约泄漏）。
+
 ## [1.9.58] 2026-12-16 04:05
 
 视图重建锁外化 + Go 租约 TTL 安全网 + 图片槽位锁可观测性。

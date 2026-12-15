@@ -527,6 +527,13 @@ class AccountService:
         # from the first request onward.  Non-blocking and best-effort.
         self._sync_gateway_accounts_async()
         self._image_inflight: dict[str, int] = {}
+        # Gateway leases are keyed by the token handed back to callers (the
+        # alias-resolved active token), while the Go gateway tracks the lease
+        # under the raw token it returned.  Keep the FIFO of raw gateway tokens
+        # per active token under the image lock so releases pair 1:1 with
+        # acquires even after alias/rotation changes.  Local (non-gateway)
+        # leases have no entry here.
+        self._gateway_lease_tokens: dict[str, deque[str]] = {}
         self._image_failure_refresh_lock = Lock()
         self._image_failure_refresh_active: set[str] = set()
         self._image_failure_refresh_active_scopes: dict[str, str] = {}
@@ -1027,6 +1034,10 @@ class AccountService:
             lease_saturated = {
                 token for token in old_saturated if token in view.accounts
             }
+            # ``_gateway_lease_tokens`` is service-instance state, not part of
+            # the rebuilt view: preserve it across the swap (rotations above
+            # already rekeyed its keys). Tokens removed by this view keep their
+            # mapping until their in-flight request releases its gateway lease.
             self._accounts = view.accounts
             self._by_management_id = view.by_management_id
             self._token_order = view.token_order
@@ -1374,14 +1385,32 @@ class AccountService:
                 compacted[source] = token
         self._token_aliases = compacted
 
-    def _remove_account_runtime_state_locked(self, tokens: set[str]) -> None:
+    def _remove_account_runtime_state_locked(
+        self,
+        tokens: set[str],
+        *,
+        async_gateway_release: bool = True,
+    ) -> list[str]:
         removed_tokens = {str(token or "").strip() for token in tokens if token}
         if not removed_tokens:
-            return
+            return []
         # Image slot state is guarded by the image lock; callers hold the
         # account lock, so this follows the account -> image lock order.
+        removed_gateway_leases: list[str] = []
         with self._image_slot_condition:
-            for token in removed_tokens:
+            removed_aliases = {
+                source
+                for source, target in self._token_aliases.items()
+                if source in removed_tokens or target in removed_tokens
+            }
+            # Drop gateway lease mappings owned by deleted tokens (and aliases
+            # pointing at them); the raw gateway tokens are released off-lock
+            # below so the gateway cannot retain a lease for a deleted account.
+            for token in removed_tokens | removed_aliases:
+                leases = self._gateway_lease_tokens.pop(token, None)
+                if leases:
+                    removed_gateway_leases.extend(leases)
+            for token in removed_tokens | removed_aliases:
                 self._image_inflight.pop(token, None)
                 self._selection_index.remove(token)
             self._token_aliases = {
@@ -1390,6 +1419,12 @@ class AccountService:
                 if source not in removed_tokens and target not in removed_tokens
             }
         self._index = self._index % len(self._accounts) if self._accounts else 0
+        if removed_gateway_leases:
+            # Never perform gateway network I/O while holding account/image
+            # locks (some callers already hold the image lock reentrantly).
+            if async_gateway_release:
+                self._release_gateway_leases_async(removed_gateway_leases)
+        return removed_gateway_leases
 
     def _restore_accounts_after_save_error(self) -> None:
         fallback = deepcopy(self._persisted_accounts)
@@ -2263,6 +2298,23 @@ class AccountService:
                 self._image_inflight[new_token] = (
                     int(self._image_inflight.get(new_token, 0)) + old_inflight
                 )
+            # Gateway leak mappings follow the same key migration; otherwise a
+            # lease acquired under the old token could never be matched after
+            # rotation and would leak until the gateway TTL.
+            moved_gateway_leases: deque[str] = deque()
+            for source in sorted(alias_sources):
+                if source == new_token:
+                    continue
+                leases = self._gateway_lease_tokens.pop(source, None)
+                if leases:
+                    moved_gateway_leases.extend(leases)
+            if moved_gateway_leases:
+                existing_leases = self._gateway_lease_tokens.get(new_token)
+                if existing_leases:
+                    # New-token leases were acquired after the rotation; older
+                    # migrated leases stay at the front to preserve FIFO order.
+                    moved_gateway_leases.extend(existing_leases)
+                self._gateway_lease_tokens[new_token] = moved_gateway_leases
             for source in alias_sources:
                 if source != new_token:
                     self._selection_index.rekey(source, new_token)
@@ -3149,15 +3201,33 @@ class AccountService:
                     # store already knows about.
                     # Lease exists in the gateway; mirror into local inflight
                     # under the token we actually hand out so release_image_slot
-                    # can find it.
-                    with self._image_slot_condition:
-                        resolved_lease = str(
-                            self._resolve_access_token_unlocked(tok) or ""
-                        ).strip()
-                        active_lease = resolved_lease or tok
-                        self._image_inflight[active_lease] = (
-                            int(self._image_inflight.get(active_lease, 0)) + 1
+                    # can find it.  Keep the raw gateway token in the FIFO map:
+                    # release must pair with what the gateway leased, not with
+                    # the alias-resolved token we returned to the caller.
+                    if (
+                        deadline_monotonic is not None
+                        and time.monotonic() >= deadline_monotonic
+                    ):
+                        # The gateway lease arrived after this request's
+                        # deadline.  Return it before surfacing the timeout so
+                        # it cannot become an orphaned lease.
+                        self._release_gateway_lease(tok)
+                        raise ImageAccountSelectionError(
+                            "deadline_exceeded",
+                            "image request deadline exceeded while acquiring gateway account slot",
                         )
+                    try:
+                        with self._image_slot_condition:
+                            resolved_lease = str(
+                                self._resolve_access_token_unlocked(tok) or ""
+                            ).strip()
+                            active_lease = resolved_lease or tok
+                            self._record_gateway_lease_locked(active_lease, tok)
+                    except BaseException:
+                        # The gateway lease exists even though local bookkeeping
+                        # failed; release it after the image lock has unwound.
+                        self._release_gateway_lease(tok)
+                        raise
                     return active_lease
                 if tok == "" and not wait:
                     # Gateway says pool is exhausted and caller doesn't want to block.
@@ -3405,32 +3475,186 @@ class AccountService:
             "waiting": int(getattr(self, "_image_slot_waiting", 0) or 0),
         }
 
+    def _record_gateway_lease_locked(
+        self,
+        active_lease: str,
+        lease_token: str,
+    ) -> None:
+        """Record one gateway lease + local inflight atomically (image lock held).
+
+        ``active_lease`` is what callers receive (alias-resolved); ``lease_token``
+        is the raw token the Go gateway leased and must later be released.
+        """
+        self._image_inflight[active_lease] = (
+            int(self._image_inflight.get(active_lease, 0)) + 1
+        )
+        try:
+            self._gateway_lease_tokens.setdefault(
+                active_lease,
+                deque(),
+            ).append(lease_token)
+        except BaseException:
+            current_inflight = int(self._image_inflight.get(active_lease, 0))
+            if current_inflight <= 1:
+                self._image_inflight.pop(active_lease, None)
+            else:
+                self._image_inflight[active_lease] = current_inflight - 1
+            raise
+
+    def _pop_gateway_lease_token_locked(
+        self,
+        access_token: str,
+        lookup_tokens: Iterable[str] = (),
+    ) -> tuple[str | None, str | None]:
+        """Pop the oldest gateway lease token for ``access_token`` (FIFO).
+
+        Lookup order is the caller's original input token first, then the
+        alias-resolved token, matching release_image_slot's contract.  As a
+        last resort scan active mapping keys whose alias resolves to the active
+        token (covers a caller passing the rotated token after an alias was
+        installed without a runtime rekey).  Returns ``(mapping_key, lease)``.
+        """
+        keys: list[str] = []
+        for candidate in (*lookup_tokens, access_token):
+            normalized = str(candidate or "").strip()
+            if normalized and normalized not in keys:
+                keys.append(normalized)
+        for key in keys:
+            leases = self._gateway_lease_tokens.get(key)
+            if not leases:
+                self._gateway_lease_tokens.pop(key, None)
+                continue
+            lease_token = leases.popleft()
+            if not leases:
+                self._gateway_lease_tokens.pop(key, None)
+            return key, lease_token
+        for key in list(self._gateway_lease_tokens):
+            if key in keys:
+                continue
+            if self._resolve_access_token_unlocked(key) != access_token:
+                continue
+            leases = self._gateway_lease_tokens.get(key)
+            if not leases:
+                self._gateway_lease_tokens.pop(key, None)
+                continue
+            lease_token = leases.popleft()
+            if not leases:
+                self._gateway_lease_tokens.pop(key, None)
+            return key, lease_token
+        return None, None
+
+    def _release_gateway_lease(
+        self,
+        lease_token: str | None,
+        *,
+        fallback_token: str | None = None,
+    ) -> None:
+        """Best-effort release of one Go gateway lease; never hold image lock.
+
+        ``lease_token`` is the raw token recorded at acquire time.  When the
+        mapping is absent (local/bypass/legacy edge) the resolved token is used
+        as the existing best-effort fallback.
+        """
+        if not _gw.is_enabled():
+            return
+        token = str(lease_token or fallback_token or "").strip()
+        if not token:
+            return
+        try:
+            _gw.release(
+                token,
+                limit=max(1, int(config.image_account_concurrency or 1)),
+            )
+        except Exception:
+            # Gateway release is best-effort; never turn cleanup into a request
+            # failure.  The gateway's 900s lease TTL remains the backstop.
+            pass
+
+    def _release_gateway_leases_async(self, lease_tokens: Iterable[str]) -> None:
+        """Release leases popped by account removal outside every lock."""
+        tokens = [
+            str(token or "").strip()
+            for token in lease_tokens
+            if str(token or "").strip()
+        ]
+        if not tokens or not _gw.is_enabled():
+            return
+
+        def _run() -> None:
+            self._release_gateway_leases(tokens)
+
+        Thread(
+            target=_run,
+            name="gateway-lease-release",
+            daemon=True,
+        ).start()
+
+    def _release_gateway_leases(self, lease_tokens: Iterable[str]) -> None:
+        """Synchronous best-effort release of multiple leases (outside locks)."""
+        for token in lease_tokens:
+            self._release_gateway_lease(token)
+
     def release_image_slot(self, access_token: str) -> None:
-        if not access_token:
+        raw_token = str(access_token or "").strip()
+        if not raw_token:
             return
         # Image lock only: no account-lock acquisition on the release path, so
         # completing image requests cannot queue foreground reads.
         with self._image_slot_condition:
-            access_token = self._resolve_access_token_unlocked(access_token)
-            self._release_image_slot_locked(access_token)
+            resolved_token = (
+                self._resolve_access_token_unlocked(raw_token) or raw_token
+            )
+            lease_token, had_local_slot = self._release_image_slot_locked(
+                resolved_token,
+                lookup_tokens=(raw_token,),
+            )
             self._image_slot_condition.notify_all()
         # Notify the Go gateway outside the lock so we don't hold it during I/O.
         # Best-effort: a failure here only means the gateway's lease counter drifts
         # temporarily; it self-corrects on the next acquire/release cycle.
-        if _gw.is_enabled():
-            _gw.release(access_token, limit=max(1, int(config.image_account_concurrency or 1)))
+        self._release_gateway_lease(
+            lease_token,
+            fallback_token=resolved_token if had_local_slot else None,
+        )
 
-    def _release_image_slot_locked(self, access_token: str) -> None:
-        """Release one slot; caller must hold ``_image_slot_condition``."""
-        current_inflight = int(self._image_inflight.get(access_token, 0))
-        if current_inflight <= 1:
-            self._image_inflight.pop(access_token, None)
-        else:
-            self._image_inflight[access_token] = current_inflight - 1
-        self._selection_index.release(
+    def _release_image_slot_locked(
+        self,
+        access_token: str,
+        *,
+        lookup_tokens: Iterable[str] = (),
+    ) -> tuple[str | None, bool]:
+        """Release one local slot; caller must hold ``_image_slot_condition``.
+
+        Also pops the matching gateway lease token (if any) from the FIFO.  The
+        caller is responsible for calling ``_gw.release`` outside the image
+        lock.  Returns ``(gateway_lease_token, had_local_slot)``.
+        """
+        lease_key, lease_token = self._pop_gateway_lease_token_locked(
             access_token,
+            lookup_tokens,
+        )
+        # Normally local inflight lives under the resolved active token.  If a
+        # legacy/artificial alias change left both mapping and inflight under
+        # the old key, release that key instead of creating a ghost count.
+        release_key = access_token
+        if (
+            lease_key is not None
+            and lease_key != access_token
+            and int(self._image_inflight.get(access_token, 0)) <= 0
+            and int(self._image_inflight.get(lease_key, 0)) > 0
+        ):
+            release_key = lease_key
+        current_inflight = int(self._image_inflight.get(release_key, 0))
+        had_local_slot = current_inflight > 0
+        if current_inflight <= 1:
+            self._image_inflight.pop(release_key, None)
+        else:
+            self._image_inflight[release_key] = current_inflight - 1
+        self._selection_index.release(
+            release_key,
             max_concurrency=max(1, int(config.image_account_concurrency or 1)),
         )
+        return lease_token, had_local_slot
 
     def get_available_access_token(
             self,
@@ -3523,6 +3747,24 @@ class AccountService:
             key = type(exc).__name__ if exc is not None else "unknown"
             selection_failures[key] = selection_failures.get(key, 0) + 1
 
+        def release_candidates(
+            candidates: list[str],
+            winner: str | None = None,
+        ) -> None:
+            """Release every acquired candidate except one occurrence of winner.
+
+            Gateway leases can resolve several raw old-alias tokens to the same
+            active token, so ``candidates`` may contain duplicates.  Releasing
+            only ``token != winner`` would leave extra leases/slots for the
+            winner's active token and leak them past finalization.
+            """
+            kept_winner = False
+            for token in candidates:
+                if winner is not None and token == winner and not kept_winner:
+                    kept_winner = True
+                    continue
+                self.release_image_slot(token)
+
         def remaining_selection_seconds() -> float:
             return selection_deadline - time.monotonic()
 
@@ -3597,10 +3839,14 @@ class AccountService:
                     )
                 except ImageAccountSelectionError as exc:
                     if exc.kind == "deadline_exceeded":
-                        for token in candidates:
-                            self.release_image_slot(token)
+                        release_candidates(candidates)
                         raise
                     break
+                except BaseException:
+                    # An unexpected acquisition failure must not strand the
+                    # already-leased candidates (gateway leases or local slots).
+                    release_candidates(candidates)
+                    raise
                 if not next_token:
                     break
                 candidates.append(next_token)
@@ -3642,8 +3888,7 @@ class AccountService:
                 if trusted_winner:
                     for token in candidates:
                         attempted_tokens.add(token)
-                        if token != trusted_winner:
-                            self.release_image_slot(token)
+                    release_candidates(candidates, trusted_winner)
                     wait_ms = int((time.monotonic() - selection_started) * 1000)
                     if wait_ms >= 2000:
                         logger.info({
@@ -3695,8 +3940,7 @@ class AccountService:
                     ]
                     probe_timeout = selection_remote_timeout(5.0)
                     if probe_timeout is None:
-                        for token in candidates:
-                            self.release_image_slot(token)
+                        release_candidates(candidates)
                         raise_selection_timeout("during remote validation")
                     winner, failures = self._probe_candidates_parallel(
                         probe_tokens,
@@ -3735,9 +3979,7 @@ class AccountService:
                     saw_unavailable_failure = True
                     count_selection_failure(probe_exc)
                     self._note_selection_probe_failure(token, probe_exc)
-                for token in candidates:
-                    if token != winner:
-                        self.release_image_slot(token)
+                release_candidates(candidates, winner)
                 if winner is not None:
                     cache_hits += 1
                     winner_account = self.get_account(winner) or {}
@@ -3766,8 +4008,7 @@ class AccountService:
                 chosen_token = random.choice(scored)[1]
             for token in candidates:
                 attempted_tokens.add(token)
-                if token != chosen_token:
-                    self.release_image_slot(token)
+            release_candidates(candidates, chosen_token)
             access_token = chosen_token
             if time.monotonic() >= selection_deadline:
                 self.release_image_slot(access_token)
@@ -5668,6 +5909,7 @@ class AccountService:
             "prepare_accounts",
             len(requested_tokens),
         )
+        deferred_gateway_leases: list[str] = []
         with self._lock:
             target_tokens: list[str] = []
             candidate_ids: list[str] = []
@@ -5696,7 +5938,10 @@ class AccountService:
                     removed,
                 )
                 self._save_accounts()
-                self._remove_account_runtime_state_locked(target_set)
+                deferred_gateway_leases = self._remove_account_runtime_state_locked(
+                    target_set,
+                    async_gateway_release=False,
+                )
                 self._add_account_log_best_effort(
                     f"删除 {removed} 个账号",
                     {"removed": removed},
@@ -5712,6 +5957,10 @@ class AccountService:
                 if management_id not in existing_ids
             ]
             items = [dict(item) for item in self._accounts.values()] if return_items else []
+        if deferred_gateway_leases:
+            # Gateway I/O runs after the account lock is released; the mapping
+            # was already cleaned synchronously for the deletion.
+            self._release_gateway_leases(deferred_gateway_leases)
         self._report_account_mutation_progress(
             progress_callback,
             "publish_results",
@@ -6817,6 +7066,53 @@ class AccountService:
         expected_refresh_token: str | None = None,
         expected_last_token_refresh_at: str | None = None,
     ) -> dict | None:
+        """Record an image result and release the image slot.
+
+        The local slot + gateway lease-token pairing is released under the
+        locks; the actual Go gateway release always happens after both locks
+        have been released (including exception/early-return paths).
+        """
+        if not access_token:
+            return None
+        release_info: dict[str, str | None] = {
+            "lease": None,
+            "fallback": None,
+        }
+        try:
+            return self._apply_image_result(
+                access_token,
+                success,
+                failure=failure,
+                quota_consumed=quota_consumed,
+                capabilities=capabilities,
+                duration_ms=duration_ms,
+                expected_access_token=expected_access_token,
+                expected_refresh_token=expected_refresh_token,
+                expected_last_token_refresh_at=expected_last_token_refresh_at,
+                original_access_token=access_token,
+                release_info=release_info,
+            )
+        finally:
+            self._release_gateway_lease(
+                release_info.get("lease"),
+                fallback_token=release_info.get("fallback"),
+            )
+
+    def _apply_image_result(
+        self,
+        access_token: str,
+        success: bool,
+        *,
+        failure: ImageFailure | None = None,
+        quota_consumed: bool | None = None,
+        capabilities: set[str] | tuple[str, ...] | None = None,
+        duration_ms: float | None = None,
+        expected_access_token: str | None = None,
+        expected_refresh_token: str | None = None,
+        expected_last_token_refresh_at: str | None = None,
+        original_access_token: str,
+        release_info: dict[str, str | None],
+    ) -> dict | None:
         # Capability successes are recorded for soft model/GIF routing.
         if not access_token:
             return None
@@ -6827,7 +7123,15 @@ class AccountService:
         # account lock -> image slot lock.
         with self._lock, self._image_slot_condition:
             access_token = self._resolve_access_token_locked(access_token)
-            self._release_image_slot_locked(access_token)
+            gateway_lease_token, had_local_slot = self._release_image_slot_locked(
+                access_token,
+                lookup_tokens=(original_access_token,),
+            )
+            release_info["lease"] = gateway_lease_token
+            if had_local_slot and not gateway_lease_token:
+                # Local/bypass slot with no gateway mapping: keep the existing
+                # best-effort fallback to the resolved token.
+                release_info["fallback"] = access_token
             try:
                 current = self._accounts.get(access_token)
                 if current is None:
