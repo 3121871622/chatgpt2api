@@ -490,6 +490,53 @@ func loadFromDB(ctx context.Context, st *store.Store, ix *scheduler.Index) error
 	return nil
 }
 
+type storeOpener func(context.Context, string) (*store.Store, error)
+
+// waitForStore retries the PostgreSQL connection until it succeeds or the
+// deadline/ctx expires. Deployment recreates the database container and the
+// app container together; starting the gateway before PostgreSQL is ready must
+// not permanently kill the process.
+func waitForStore(
+	ctx context.Context,
+	dsn string,
+	open storeOpener,
+	logf func(format string, args ...any),
+	initialBackoff time.Duration,
+	maxWait time.Duration,
+) (*store.Store, error) {
+	if initialBackoff <= 0 {
+		initialBackoff = 2 * time.Second
+	}
+	const maxBackoff = 30 * time.Second
+	backoff := initialBackoff
+	deadline := time.Now().Add(maxWait)
+	var lastErr error
+	for attempt := 1; ; attempt++ {
+		attemptCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		st, err := open(attemptCtx, dsn)
+		cancel()
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		if time.Now().Add(backoff).After(deadline) {
+			return nil, lastErr
+		}
+		logf("gateway: PostgreSQL not ready (attempt %d): %v; retrying in %s", attempt, err, backoff)
+		select {
+		case <-ctx.Done():
+			return nil, lastErr
+		case <-time.After(backoff):
+		}
+		if backoff < maxBackoff {
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+		}
+	}
+}
+
 func main() {
 	token := os.Getenv("GATEWAY_TOKEN")
 	if len(token) < 16 {
@@ -504,14 +551,14 @@ func main() {
 	var st *store.Store
 
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
 		var err error
-		st, err = store.New(ctx, dsn)
+		st, err = waitForStore(context.Background(), dsn, store.New, log.Printf, 2*time.Second, 2*time.Minute)
 		if err != nil {
 			log.Fatalf("gateway: connect to PostgreSQL: %v", err)
 		}
 		defer st.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
 		if err = loadFromDB(ctx, st, ix); err != nil {
 			log.Fatalf("gateway: load accounts: %v", err)
 		}

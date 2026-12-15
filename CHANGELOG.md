@@ -7,6 +7,27 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.55] 2026-12-16 02:50
+
+Go 网关启动韧性修复（1.9.54 部署时发现）。
+
+### 背景（实测）
+- 1.9.54 部署时 compose 同时重建 qingmeng-postgres 与 qingmeng-gpt，Go 网关启动早于 PostgreSQL 就绪，`gateway: connect to PostgreSQL ... ping` 失败后直接 `log.Fatal` 退出；容器入口只启动一次、不会拉起，导致 PG 就绪后网关仍缺席：
+  - 账号租约同步失败（`gateway_sync_errors`），
+  - 图床上传全部 `imagebed_gateway_fallback`（回退 Python，功能不受影响但 Go 并发/重试未生效）。
+- 手动 `docker restart qingmeng-gpt` 后网关立即恢复（加载 35,963 个 PG 账号），Go 图床上传实测成功：`imagebed_gateway_upload_done` attempts=1、elapsed_ms=4379（2.1MB 原图），国内下载 3.84MB/s。
+- 1.9.54 其余验证：按 `management_id` 搜索命中、`at_expiring` 正常、`credential-summary` 0.29s→3ms（缓存）、列表 50 条 16~20ms、图床链接/清理均正常。
+
+### 改动
+- `gateway/cmd/gateway/main.go`：新增 `waitForStore()` —— PostgreSQL 连接失败时 2s 起步指数退避重试（上限 30s、最长 2 分钟），不再首次失败即退出；连接成功后再加载账号索引。
+- `deploy/docker-entrypoint.sh`：Go 网关改为守护循环 —— 进程退出后按 2s→4s→…→30s 退避自动重启，不再只启动一次。
+- 新增测试 `gateway/cmd/gateway/store_retry_test.go`：重试后成功、达到上限放弃、context 取消；`go test ./...` 全绿。
+
+### 验证
+- Go：`go test ./...`、`go vet ./...`、`go build ./...` 通过；`sh -n deploy/docker-entrypoint.sh` 通过。
+- 部署后：容器重建（PG + 应用同时重建）时网关自动重试并就绪，无需人工重启；图床上传走 `imagebed_gateway_upload_done`，无新增 `imagebed_gateway_fallback`。
+- 全量 pytest：882 passed / 1 skipped（本次仅 Go/入口脚本改动，无 Python 变更）。
+
 ## [1.9.54] 2026-12-16 02:40
 
 号池管理企业级优化（性能 / 交互 / Go 图床上传）+ 图床迁移武汉新机。

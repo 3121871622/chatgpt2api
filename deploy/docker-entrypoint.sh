@@ -129,13 +129,26 @@ log "启动：DATA_DIR=${DATA_DIR} 版本=$(cat /opt/qingmeng/VERSION 2>/dev/nul
 if [ -n "${GATEWAY_TOKEN:-}" ]; then
   if [ -x /usr/local/bin/qingmeng-gateway ]; then
     log "启动 Go 网关（GATEWAY_ADDR=${GATEWAY_ADDR:-127.0.0.1:8081}）"
-    if [ "$(id -u)" = "0" ] && command -v gosu >/dev/null 2>&1; then
-      gosu "${RUN_UID}:${RUN_GID}" /usr/local/bin/qingmeng-gateway &
-    else
-      /usr/local/bin/qingmeng-gateway &
-    fi
-    # 给网关一点时间完成 TCP 绑定和 PG 连接，Python 客户端会在第一次调用时
-    # 自动降级到本地索引，所以这里不需要严格等待。
+    (
+      gateway_backoff=2
+      while true; do
+        set +e
+        if [ "$(id -u)" = "0" ] && command -v gosu >/dev/null 2>&1; then
+          gosu "${RUN_UID}:${RUN_GID}" /usr/local/bin/qingmeng-gateway
+        else
+          /usr/local/bin/qingmeng-gateway
+        fi
+        gateway_rc=$?
+        set -e
+        log "警告：Go 网关退出（code ${gateway_rc}），${gateway_backoff}s 后自动重启"
+        sleep "${gateway_backoff}"
+        if [ "${gateway_backoff}" -lt 30 ]; then
+          gateway_backoff=$((gateway_backoff * 2))
+        fi
+      done
+    ) &
+    # 给网关一点时间完成 TCP 绑定和 PG 连接（网关自身会重试连接 PostgreSQL）；
+    # Python 客户端在第一次调用失败时会自动降级到本地索引，所以这里不严格等待。
     sleep 1
   else
     log "警告：未找到 qingmeng-gateway 二进制，跳过 Go 网关启动"
