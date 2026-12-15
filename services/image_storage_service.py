@@ -462,6 +462,13 @@ class ImageStorageService:
     def __init__(self, index_file: Path = IMAGE_INDEX_FILE):
         self.index_file = index_file
         self._index_lock = IMAGE_INDEX_LOCK
+        # Parsed raw index cache keyed by (mtime_ns, size).  The gallery lists
+        # ~11k assets per request and re-reading/parsing the 11MB JSON file on
+        # every call dominated the remaining latency; _load_clean_index copies
+        # each item before returning so callers can mutate their snapshot
+        # freely without touching the cached raw records.
+        self._raw_index_cache_lock = Lock()
+        self._raw_index_cache: tuple[tuple[int, int], dict[str, dict[str, object]]] | None = None
         self._index_file_lock = index_file.with_suffix(index_file.suffix + ".lock")
         self._item_lock_dir = index_file.with_suffix(index_file.suffix + ".item-locks")
         self._sync_file_lock = index_file.with_suffix(index_file.suffix + ".sync.lock")
@@ -859,11 +866,28 @@ class ImageStorageService:
         return item
 
     def _load_index(self) -> dict[str, dict[str, object]]:
+        signature: tuple[int, int] | None = None
+        try:
+            stat = self.index_file.stat()
+            signature = (stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            signature = None
+        if signature is not None:
+            with self._raw_index_cache_lock:
+                cached = self._raw_index_cache
+                if cached is not None and cached[0] == signature:
+                    return cached[1]
         raw = _read_json_object(self.index_file)
         items = raw.get("items")
-        if not isinstance(items, dict):
-            return {}
-        return {str(key): value for key, value in items.items() if isinstance(value, dict)}
+        parsed = (
+            {str(key): value for key, value in items.items() if isinstance(value, dict)}
+            if isinstance(items, dict)
+            else {}
+        )
+        if signature is not None:
+            with self._raw_index_cache_lock:
+                self._raw_index_cache = (signature, parsed)
+        return parsed
 
     def _load_clean_index(self) -> dict[str, dict[str, object]]:
         items = self._load_index()
@@ -889,11 +913,14 @@ class ImageStorageService:
                 updates["imagebed"] = True
             if "local" not in item and item.get("imagebed_pending"):
                 updates["local"] = True
-            clean[rel] = {**item, **updates} if updates else item
+            # Always copy: the raw records may be shared via the parse cache.
+            clean[rel] = {**item, **updates} if updates else dict(item)
         return clean
 
     def _save_index(self, items: dict[str, dict[str, object]]) -> None:
         _write_json_object(self.index_file, {"items": items})
+        with self._raw_index_cache_lock:
+            self._raw_index_cache = None
 
     @staticmethod
     def _new_generation() -> str:
