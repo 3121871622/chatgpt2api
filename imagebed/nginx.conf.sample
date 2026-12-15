@@ -1,0 +1,71 @@
+# 图床 Nginx 参考配置（API-only，宝塔面板 / 通用 Nginx 均适用）
+#
+# 假设：
+#   站点根目录：/www/wwwroot/img.example.com
+#   API 目录：  /www/wwwroot/img.example.com/GPT   （api.php / lib.php / config.php）
+#   图片目录：  /www/wwwroot/img.example.com/GPT/i
+#   对外 API：  https://img.example.com/GPT/api.php
+#   对外图片：  https://img.example.com/i/年/月/日/文件名
+#
+# 宝塔推荐做法：把下面内容保存为独立文件，放到
+#   /www/server/panel/vhost/nginx/extension/<域名>/gpt-imagebed.conf
+# 该目录会被站点配置自动 include（在 server 块内），无需直接改宝塔生成的主配置。
+# 请把下面所有 /www/wwwroot/img.example.com 和 img.example.com 替换成你自己的域名与路径。
+
+# 1) 上传大小与超时（server 级；只影响本站点）
+client_max_body_size 32m;
+fastcgi_read_timeout 120;
+
+# 2) 图片静态直出：/i/ 映射到 GPT/i/，由 Nginx 直接返回，不经过 PHP，最快。
+#    用 root 覆盖而不是 alias，try_files 行为最稳。
+location ^~ /i/ {
+    root /www/wwwroot/img.example.com/GPT;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, max-age=2592000, immutable";
+    add_header X-Content-Type-Options nosniff;
+    # 存储目录禁止执行任何脚本（防伪造图片落盘后被当作 PHP 执行）
+    location ~* \.(php|phtml|phar|php5|php7|php8|shtml)$ {
+        deny all;
+        return 403;
+    }
+}
+
+# 3) 若有人直接用 /GPT/i/ 访问，也走静态（URL 带 GPT 前缀，root 用站点根目录）
+location ^~ /GPT/i/ {
+    root /www/wwwroot/img.example.com;
+    try_files $uri =404;
+    expires 30d;
+    add_header Cache-Control "public, max-age=2592000, immutable";
+    add_header X-Content-Type-Options nosniff;
+    location ~* \.(php|phtml|phar|php5|php7|php8|shtml)$ {
+        deny all;
+        return 403;
+    }
+}
+
+# 4) 数据目录绝不能对外暴露（预留目录，将来可能放状态文件）
+location ^~ /data/ {
+    root /www/wwwroot/img.example.com/GPT;
+    deny all;
+    return 403;
+}
+location ^~ /GPT/data/ {
+    root /www/wwwroot/img.example.com;
+    deny all;
+    return 403;
+}
+
+# 5) 配置与公共库不允许直接访问（PHP 本身执行也无输出，这里直接 404 更干净）
+location = /GPT/config.php { return 404; }
+location = /GPT/lib.php { return 404; }
+
+# 6) /GPT/api.php 由宝塔通用 PHP location（enable-php-XX.conf）处理；
+#    client_max_body_size 已在 server 级设为 32m，无需重复。
+#
+# 7) 可选防刷：需要先在 http 块定义 limit_req_zone，然后：
+# location = /GPT/api.php {
+#     limit_req zone=imgbed burst=20 nodelay;
+#     include enable-php-82.conf;   # 注意：该文件本身是 location 块，不能 include 进 location
+# }
+# 宝塔环境更简单的做法是在「网站设置 → 流量限制」里给该站点加限速，或直接套 CDN。

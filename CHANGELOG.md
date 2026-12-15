@@ -7,6 +7,34 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.62] 2026-12-16 07:10
+
+自建 PHP 图床源码一键下载 + Go 上传指标 + 账号行投影缓存。
+
+### 背景
+- 自建 PHP 图床原先只有部署在服务器上的源码，设置界面没有下载入口，用户无法自行搭建图床。
+- Go 网关 `/v1/ops/summary` 只有租约/清理/用量观测，没有上传成功/失败/重试/合并等运行指标（巡检只能数 Python 日志）。
+- 账号列表默认 `page_size=500` 的行投影（凭据展示块、代理投影、记忆投影）逐行重复计算；默认分页约 0.17s，筛选页同样受此影响。
+
+### 改动
+- **图床源码包与下载**：
+  - 仓库新增 `imagebed/` 通用源码包：`api.php`、`lib.php`、`config.example.php`、`nginx.conf.sample`、`.htaccess`、`upload.html`、`upload_image.py`、`README.md`（通用部署说明；占位域名 `img.example.com`；不含 `config.php` 与内部主机信息）；`Dockerfile` 打入镜像。
+  - 新增 `GET /api/image-storage/imagebed/source`（admin）：按固定清单打包 ZIP（`qingmeng-imagebed-php-source.zip`，顶层目录 `qingmeng-imagebed/`），按（路径, mtime, 大小）缓存、文件变更自动重建；清单缺文件返回 404；**永不打包 `config.php`**。
+  - 设置 → 自建 PHP 图床：新增「下载源码」按钮与提示；前端经 Bearer fetch + Blob 下载（`downloadApiFile`），并在面板说明里提示可下载源码自行部署。
+- **Go 上传指标**（`gateway/internal/imagebed/stats.go`）：`Upload` 记录 started / completed / succeeded / failed / retries / coalesced / inflight / avg_ms / last_ms / total_ms / last_at / last_error（token 脱敏、截断）；`/v1/ops/summary` 的 `imagebed.uploads` 输出（`uploads` 恒存在，无上传时为 0）；既有 `/v1/stats`、`/v1/lease/stats`、`/v1/imagebed/*` 字段不变。
+- **账号行投影缓存**（`services/account_view.py`）：凭据展示块、代理投影、记忆投影按输入值做 LRU（凭据含分钟桶）；`_text` 增加字符串快路径；结果只读共享、`account_row` 展开为独立 dict。本地 500 行热投影基准 15.6ms→8.0ms（约 2x）。
+- 测试：新增 4 个源码下载用例、6 个账号行投影缓存用例、6 个 Go 上传统计用例、2 个 ops summary uploads 用例。
+
+### 验证
+- 全量 pytest：**988 passed / 1 skipped**（1.9.54~1.9.62 累计 +96）；前端 `npm run build` 通过。
+- Go：`go test ./...` 全绿（cmd/gateway 38、imagebed 70、scheduler 24 用例）、`go vet`/`gofmt` 通过。
+- 上线后验证：设置页「下载源码」ZIP 内容与解压；`/api/system/load` 的 `gateway.imagebed.uploads` 随上传变化；账号列表 page_size=500 / 筛选延迟。
+
+### 边界
+- 源码包为通用发行版（不含测试脚本与任何真实配置）；用户仍需自行准备域名、证书与 PHP/Nginx。
+- 上传指标为网关进程内累计（重启归零），只统计经 Go 网关的上传；Python 回退路径不计入。
+- 行投影缓存：账号字段变化即生成新 key；凭据 `valid→expiring` 边界按分钟桶最多延后 1 分钟反映（与 1.9.61 一致）。
+
 ## [1.9.61] 2026-12-16 07:05
 
 只读接口性能：dashboard / monitor 短 TTL 缓存 + 账号筛选/状态投影缓存 + Monitor 默认轮询 5s→10s。

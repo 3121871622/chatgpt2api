@@ -112,6 +112,7 @@ COPY contracts ./contracts
 COPY services ./services
 COPY utils ./utils
 COPY scripts ./scripts
+COPY imagebed ./imagebed
 COPY --from=image-upscale-build /usr/local/bin/node /usr/local/bin/node
 COPY --from=image-upscale-build /app/scripts/image_upscale/node_modules ./scripts/image_upscale/node_modules
 COPY --from=web-build /app/web-vue/dist ./web_dist

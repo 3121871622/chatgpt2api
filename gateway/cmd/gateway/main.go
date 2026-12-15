@@ -635,10 +635,28 @@ func (s *server) stats(w http.ResponseWriter, _ *http.Request) {
 //	uptime_secs   gateway process uptime (0 in legacy test servers without startedAt)
 //	db            status counts; null when DATABASE_URL is unset or the query fails
 //	index         same object as /v1/stats "index"
-//	imagebed      {"watch": {...}, "last_cleanup": {...}|null, "last_usage_at": "..."|null}
+//	imagebed      {"watch": {...}, "last_cleanup": {...}|null, "last_usage_at": "..."|null,
+//	               "uploads": {...}}
 //
 // No image-bed history is represented by watch.target=null, watch.last_probe_*=null
 // and last_cleanup=null (the watch object itself is always present).
+// uploads is always present (zero counters when no upload has run).
+type opsImagebedView struct {
+	imagebed.ImagebedSnapshot
+	Uploads imagebed.UploadStats `json:"uploads"`
+}
+
+func (s *server) opsImagebedSummary() opsImagebedView {
+	var uploads imagebed.UploadStats
+	if s.imagebed != nil {
+		uploads = s.imagebed.Stats()
+	}
+	return opsImagebedView{
+		ImagebedSnapshot: s.watch.Snapshot(),
+		Uploads:          uploads,
+	}
+}
+
 func (s *server) opsSummary(w http.ResponseWriter, r *http.Request) {
 	var db map[string]int
 	if s.st != nil {
@@ -658,7 +676,7 @@ func (s *server) opsSummary(w http.ResponseWriter, r *http.Request) {
 		"uptime_secs": uptime,
 		"db":          db,
 		"index":       s.ix.Stats(),
-		"imagebed":    s.watch.Snapshot(),
+		"imagebed":    s.opsImagebedSummary(),
 	})
 }
 

@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import threading
 import time
+import zipfile
+from pathlib import Path
 from typing import Any, Literal
 from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -318,6 +321,63 @@ def _reset_view_caches() -> None:
 
 def _build_realtime_monitor_payload() -> dict[str, Any]:
     return build_monitor_view(realtime_monitor_service.snapshot())
+
+
+# Bundled PHP image-bed source package.  The repository copy under ``imagebed/``
+# is the generic, secret-free distribution (config.example.php only; never the
+# live config.php), so the settings panel can offer a "download source" button
+# without shipping a PHP script in the console bundle.
+_IMAGEBED_SOURCE_DIRNAME = "imagebed"
+_IMAGEBED_SOURCE_ARCHIVE_NAME = "qingmeng-imagebed-php-source.zip"
+_IMAGEBED_SOURCE_PACKAGE_FILES: tuple[str, ...] = (
+    "README.md",
+    "api.php",
+    "lib.php",
+    "config.example.php",
+    "nginx.conf.sample",
+    ".htaccess",
+    "upload.html",
+    "upload_image.py",
+)
+_imagebed_source_cache: dict[str, Any] = {"key": None, "payload": b""}
+
+
+def _imagebed_source_root() -> Path:
+    override = os.getenv("QINGMENG_IMAGEBED_SOURCE_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[1] / _IMAGEBED_SOURCE_DIRNAME
+
+
+def _imagebed_source_package() -> tuple[bytes, str]:
+    """Return ``(zip_bytes, filename)`` for the bundled PHP image-bed source.
+
+    Cached by (path, mtime_ns, size) of every packaged file so a checkout
+    change is picked up without a restart; missing files raise
+    ``FileNotFoundError`` so the endpoint answers 404 instead of serving a
+    partial archive.  The live ``config.php`` is never included.
+    """
+    root = _imagebed_source_root()
+    entries: list[tuple[str, Path, int, int]] = []
+    for name in _IMAGEBED_SOURCE_PACKAGE_FILES:
+        path = root / name
+        if not path.is_file():
+            raise FileNotFoundError(f"imagebed source package is missing {name}")
+        stat = path.stat()
+        entries.append((name, path, stat.st_mtime_ns, stat.st_size))
+    cache_key = (str(root), tuple((n, m, s) for n, _p, m, s in entries))
+    with _VIEW_CACHE_LOCK:
+        if _imagebed_source_cache.get("key") == cache_key and _imagebed_source_cache.get("payload"):
+            return _imagebed_source_cache["payload"], _IMAGEBED_SOURCE_ARCHIVE_NAME
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, path, _mtime, _size in entries:
+            archive.write(path, arcname=f"qingmeng-imagebed/{name}")
+    payload = buffer.getvalue()
+    with _VIEW_CACHE_LOCK:
+        _imagebed_source_cache["key"] = cache_key
+        _imagebed_source_cache["payload"] = payload
+    return payload, _IMAGEBED_SOURCE_ARCHIVE_NAME
 
 
 async def _gateway_ops_summary_view() -> dict[str, Any] | None:
@@ -1555,6 +1615,25 @@ def create_router(app_version: str) -> APIRouter:
             return await run_in_threadpool(image_storage_service.imagebed_cleanup)
         except ImageStorageError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.get("/api/image-storage/imagebed/source")
+    async def download_imagebed_source_endpoint(
+        authorization: str | None = Header(default=None),
+    ):
+        """下载自建 PHP 图床源码包（ZIP：README / api.php / lib.php / 配置模板 / Nginx 示例）。"""
+        require_admin(authorization)
+        try:
+            payload, filename = await run_in_threadpool(_imagebed_source_package)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
+        return Response(
+            content=payload,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @router.get("/api/backups")
     async def get_backups(authorization: str | None = Header(default=None)):

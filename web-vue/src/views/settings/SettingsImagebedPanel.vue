@@ -32,6 +32,7 @@
           出图将上传到图床，返回图床 URL（图床域名 + 接口路径，例如 https://image.example.com/GPT/api.php）。
           「公开访问域名」留空时直接使用图床域名；填写后返回的图片 URL 会走该 CDN 域名。
           首次启用时请先在本面板填好域名与 API 令牌并点「保存设置」，再点页面顶部「保存设置」切换存储模式。
+          还没有图床服务？点下方「下载源码」获取 PHP 图床源码包（含部署说明、Nginx 示例与配置模板）。
         </p>
       </CalloutBox>
 
@@ -119,6 +120,12 @@
           :disabled="imagebedBusy !== '' || imagebedLoading"
           @click="$emit('usage')"
         >{{ imagebedBusy === 'usage' ? '查询中...' : '查看用量' }}</Button>
+        <Button
+          size="xs"
+          variant="outline"
+          :disabled="imagebedBusy !== '' || imagebedLoading"
+          @click="$emit('downloadSource')"
+        >{{ imagebedBusy === 'source' ? '下载中...' : '下载源码' }}</Button>
         <Button
           size="xs"
           variant="outline"
@@ -213,6 +220,7 @@ const emit = defineEmits<{
   save: []
   test: []
   usage: []
+  downloadSource: []
   cleanup: []
 }>()
 

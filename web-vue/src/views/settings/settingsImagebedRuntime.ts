@@ -10,6 +10,7 @@ import {
 } from '@/api/settings'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
+import { downloadApiFile } from '@/lib/downloads'
 import { errorMessage } from '@/lib/errorMessage'
 
 export type ImagebedSettingsForm = {
@@ -262,6 +263,22 @@ export function useSettingsImagebedRuntime() {
     }
   }
 
+  async function downloadImagebedSource() {
+    if (imagebedBusy.value) return
+    imagebedBusy.value = 'source'
+    try {
+      await downloadApiFile(
+        '/api/image-storage/imagebed/source',
+        'qingmeng-imagebed-php-source.zip',
+      )
+      toast.success('已开始下载自建 PHP 图床源码包')
+    } catch (error) {
+      toast.error(errorMessage(error, '下载图床源码失败'))
+    } finally {
+      imagebedBusy.value = ''
+    }
+  }
+
   async function runImagebedCleanup() {
     if (imagebedBusy.value) return
     if (!warnIfDirty('执行清理')) return
@@ -330,6 +347,7 @@ export function useSettingsImagebedRuntime() {
     saveImagebedSettings,
     testImagebedConnection,
     loadImagebedUsage,
+    downloadImagebedSource,
     runImagebedCleanup,
     invalidate,
   }

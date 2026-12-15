@@ -1,0 +1,39 @@
+# Apache 部署时的参考配置（宝塔用 Nginx 的话忽略本文件）
+# 作用：/i/ 静态直出、禁止在存储目录执行 PHP、data 目录禁止访问、上传接口可放行大文件。
+
+Options -Indexes
+DirectoryIndex index.php index.html
+
+# 存储目录：禁止执行脚本
+<Directory "i">
+    <FilesMatch "\.(php|phtml|phar|php5|php7|php8|shtml)$">
+        Require all denied
+    </FilesMatch>
+</Directory>
+
+# 数据目录：禁止访问
+<Directory "data">
+    Require all denied
+</Directory>
+
+# 配置文件：禁止直接访问
+<Files "config.php">
+    Require all denied
+</Files>
+
+# 静态缓存
+<IfModule mod_expires.c>
+    ExpiresActive On
+    ExpiresByType image/png "access plus 30 days"
+    ExpiresByType image/jpeg "access plus 30 days"
+    ExpiresByType image/gif "access plus 30 days"
+    ExpiresByType image/webp "access plus 30 days"
+    ExpiresByType image/bmp "access plus 30 days"
+    ExpiresByType image/avif "access plus 30 days"
+</IfModule>
+
+# 上传大小（需要 php.ini 的 upload_max_filesize / post_max_size 配合）
+<IfModule mod_php.c>
+    php_value upload_max_filesize 32M
+    php_value post_max_size 32M
+</IfModule>

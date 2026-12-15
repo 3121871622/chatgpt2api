@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>倾梦图床 · 测试上传</title>
+  <style>
+    body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;padding:24px;background:#f6f7fb;color:#222}
+    .card{max-width:760px;margin:0 auto;background:#fff;border-radius:12px;padding:20px 24px;box-shadow:0 2px 12px rgba(0,0,0,.06)}
+    h1{font-size:18px;margin:0 0 12px}
+    input[type=text],input[type=password]{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d9dce3;border-radius:8px;margin:4px 0 12px}
+    #drop{border:2px dashed #c4c9d4;border-radius:10px;padding:34px;text-align:center;color:#666;cursor:pointer;background:#fafbff}
+    #drop.hover{border-color:#4c7dff;background:#eef3ff}
+    button{margin-top:12px;padding:10px 16px;border:0;border-radius:8px;background:#4c7dff;color:#fff;font-size:14px;cursor:pointer}
+    pre{background:#0e1220;color:#d6e2ff;padding:12px;border-radius:8px;overflow:auto;font-size:12.5px;margin-top:16px}
+    .row{display:flex;gap:10px}
+    .row>div{flex:1}
+    a{color:#2d5bff}
+  </style>
+</head>
+<body>
+<div class="card">
+  <h1>倾梦图床 · 测试上传</h1>
+  <div class="row">
+    <div>
+      <label>API 令牌（X-Api-Token）</label>
+      <input id="token" type="password" placeholder="填 config.php 里的 IMAGE_BED_TOKEN">
+    </div>
+    <div>
+      <label>接口地址</label>
+      <input id="endpoint" type="text">
+    </div>
+  </div>
+  <div id="drop">点击或拖拽图片到这里上传</div>
+  <input id="file" type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden>
+  <pre id="out">等待上传…</pre>
+</div>
+<script>
+const endpoint = document.getElementById('endpoint');
+endpoint.value = location.origin + location.pathname.replace(/\/[^/]*$/, '/') + 'api.php?action=upload';
+const drop = document.getElementById('drop');
+const fileInput = document.getElementById('file');
+const out = document.getElementById('out');
+
+async function upload(file) {
+  const token = document.getElementById('token').value.trim();
+  if (!token) { out.textContent = '请先填 API 令牌'; return; }
+  if (!file) return;
+  out.textContent = '上传中：' + file.name + '（' + (file.size / 1024).toFixed(1) + ' KB）…';
+  const fd = new FormData();
+  fd.append('file', file);
+  try {
+    const resp = await fetch(endpoint.value, {
+      method: 'POST',
+      headers: { 'X-Api-Token': token },
+      body: fd
+    });
+    const data = await resp.json();
+    if (data.code === 0) {
+      const d = data.data;
+      out.innerHTML = '成功 ✅\n' + JSON.stringify(d, null, 2) + '\n\n原图：<a href="' + d.url + '" target="_blank">' + d.url + '</a>'
+        + (d.thumb_url ? '\n缩略图：<a href="' + d.thumb_url + '" target="_blank">' + d.thumb_url + '</a>' : '');
+    } else {
+      out.textContent = '失败：' + JSON.stringify(data, null, 2);
+    }
+  } catch (err) {
+    out.textContent = '请求异常：' + err;
+  }
+}
+
+drop.addEventListener('click', () => fileInput.click());
+fileInput.addEventListener('change', () => upload(fileInput.files[0]));
+drop.addEventListener('dragover', e => { e.preventDefault(); drop.classList.add('hover'); });
+drop.addEventListener('dragleave', () => drop.classList.remove('hover'));
+drop.addEventListener('drop', e => {
+  e.preventDefault();
+  drop.classList.remove('hover');
+  upload(e.dataTransfer.files[0]);
+});
+</script>
+</body>
+</html>

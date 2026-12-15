@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Literal
 
 from services.account_credentials import (
@@ -70,6 +71,9 @@ _SOURCE_LABELS = {
 
 
 def _text(value: object) -> str:
+    # Hot path: account_row/status helpers call this tens of times per row.
+    if isinstance(value, str):
+        return value.strip()
     return str(value or "").strip()
 
 
@@ -92,15 +96,24 @@ def _timestamp_seconds(value: object) -> int | None:
     return int(parsed.timestamp())
 
 
-def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
-    access_token = _text(account.get("access_token"))
-    remotely_invalid = _text(account.get("last_remote_check_result")).lower() == "invalid"
+def _credential_lifecycle_values(
+    access_token: str,
+    refresh_token: str,
+    id_token: object,
+    proxy: object,
+    remote_result: str,
+    refresh_invalid_at: object,
+    last_refresh_at: object,
+    last_refresh_error: object,
+    last_refresh_error_at: object,
+    minute_bucket: int,
+) -> dict[str, Any]:
     availability = project_upstream_credential_availability_cached(
         access_token,
-        _text(account.get("refresh_token")),
-        access_confirmed_invalid=remotely_invalid,
-        refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
-        minute_bucket=current_credential_minute_bucket(),
+        refresh_token,
+        access_confirmed_invalid=remote_result == "invalid",
+        refresh_confirmed_invalid=bool(refresh_invalid_at),
+        minute_bucket=minute_bucket,
     )
     access = availability.access
     refresh_status = availability.refresh_status
@@ -120,13 +133,69 @@ def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
         "credential_availability": availability.status,
         "credential_availability_label": availability_label,
         "credential_availability_tone": availability_tone,
-        "refresh_token_invalid_at": _timestamp_seconds(account.get("refresh_token_invalid_at")),
-        "last_token_refresh_at": _timestamp_seconds(account.get("last_token_refresh_at")),
-        "last_token_refresh_error": _diagnostic(
-            account.get("last_token_refresh_error"), account, 2000
+        "refresh_token_invalid_at": _timestamp_seconds(refresh_invalid_at),
+        "last_token_refresh_at": _timestamp_seconds(last_refresh_at),
+        "last_token_refresh_error": sanitize_diagnostic_text(
+            last_refresh_error,
+            sensitive_values=(access_token, refresh_token, id_token),
+            proxy_values=(proxy,),
+            limit=2000,
         ) or None,
-        "last_token_refresh_error_at": _timestamp_seconds(account.get("last_token_refresh_error_at")),
+        "last_token_refresh_error_at": _timestamp_seconds(last_refresh_error_at),
     }
+
+
+@lru_cache(maxsize=16384)
+def _credential_lifecycle_cached(
+    access_token: str,
+    refresh_token: str,
+    id_token: object,
+    proxy: object,
+    remote_result: str,
+    refresh_invalid_at: object,
+    last_refresh_at: object,
+    last_refresh_error: object,
+    last_refresh_error_at: object,
+    minute_bucket: int,
+) -> dict[str, Any]:
+    return _credential_lifecycle_values(
+        access_token,
+        refresh_token,
+        id_token,
+        proxy,
+        remote_result,
+        refresh_invalid_at,
+        last_refresh_at,
+        last_refresh_error,
+        last_refresh_error_at,
+        minute_bucket,
+    )
+
+
+def _credential_lifecycle(account: dict[str, Any]) -> dict[str, Any]:
+    """Project the credential presentation block (cached; read-only result).
+
+    ``account_row`` spreads the returned mapping into a fresh dict, so sharing
+    the cached mapping is safe.  The minute bucket bounds access-token
+    ``valid``/``expiring`` transitions; all other inputs are part of the key.
+    """
+    args = (
+        _text(account.get("access_token")),
+        _text(account.get("refresh_token")),
+        account.get("id_token"),
+        account.get("proxy"),
+        _text(account.get("last_remote_check_result")).lower(),
+        account.get("refresh_token_invalid_at"),
+        account.get("last_token_refresh_at"),
+        account.get("last_token_refresh_error"),
+        account.get("last_token_refresh_error_at"),
+        current_credential_minute_bucket(),
+    )
+    try:
+        return _credential_lifecycle_cached(*args)
+    except TypeError:
+        # Unhashable token/proxy payloads must not break the projection.
+        return _credential_lifecycle_values(*args)
 
 
 def _diagnostic(value: object, account: dict[str, Any], limit: int = 500) -> str:
@@ -231,10 +300,10 @@ def account_status_category(account: dict[str, Any]) -> AccountStatusCategory:
     return "abnormal" if availability.status == "unavailable" else backend
 
 
-def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:
+def _proxy_values(proxy: object, legacy_group_id: object) -> tuple[str, str, str, str]:
     projection = project_proxy_assignment(
-        account.get("proxy"),
-        legacy_group_id=account.get("proxy_group_id"),
+        proxy,
+        legacy_group_id=legacy_group_id,
     )
     mode = "custom" if projection.mode == "profile" else projection.mode
     safe_reference = "custom" if projection.mode == "custom" else projection.reference
@@ -246,15 +315,36 @@ def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:
     )
 
 
-def _memory_projection(account: dict[str, Any]) -> dict[str, Any]:
-    result = _text(account.get("memory_disable_result")).lower()
-    explicit = _text(account.get("memory_state")).lower()
-    settings = account.get("memory_settings")
-    flags = settings if isinstance(settings, dict) else {}
+@lru_cache(maxsize=8192)
+def _proxy_cached(proxy: object, legacy_group_id: object) -> tuple[str, str, str, str]:
+    return _proxy_values(proxy, legacy_group_id)
+
+
+def _proxy(account: dict[str, Any]) -> tuple[str, str, str, str]:
+    proxy = account.get("proxy")
+    legacy_group_id = account.get("proxy_group_id")
+    try:
+        return _proxy_cached(proxy, legacy_group_id)
+    except TypeError:
+        return _proxy_values(proxy, legacy_group_id)
+
+
+def _memory_projection_values(
+    result: str,
+    explicit: str,
+    m3m: object,
+    sunshine: object,
+    moonshine: object,
+    flags_present: bool,
+    disabled_at: object,
+    enabled_at: object,
+    cleared_at: object,
+    error: object,
+) -> dict[str, Any]:
     disabled_by_flags = (
-        flags.get("m3m") is False
-        and not bool(flags.get("sunshine"))
-        and not bool(flags.get("moonshine"))
+        m3m is False
+        and not bool(sunshine)
+        and not bool(moonshine)
     )
     if explicit == "enabled":
         state, label, tone = "enabled", "记忆开", "warning"
@@ -264,7 +354,7 @@ def _memory_projection(account: dict[str, Any]) -> dict[str, Any]:
         state, label, tone = "disabled", "记忆关", "success"
     elif result == "failed" or explicit == "failed":
         state, label, tone = "failed", "记忆失败", "danger"
-    elif flags:
+    elif flags_present:
         state, label, tone = "enabled", "记忆开", "warning"
     else:
         state, label, tone = "unknown", "记忆未检测", "muted"
@@ -272,11 +362,61 @@ def _memory_projection(account: dict[str, Any]) -> dict[str, Any]:
         "memory_state": state,
         "memory_label": label,
         "memory_tone": tone,
-        "memory_disabled_at": _timestamp_seconds(account.get("memory_disabled_at")),
-        "memory_enabled_at": _timestamp_seconds(account.get("memory_enabled_at")),
-        "memory_cleared_at": _timestamp_seconds(account.get("memory_cleared_at")),
-        "memory_error": _text(account.get("memory_disable_error")),
+        "memory_disabled_at": _timestamp_seconds(disabled_at),
+        "memory_enabled_at": _timestamp_seconds(enabled_at),
+        "memory_cleared_at": _timestamp_seconds(cleared_at),
+        "memory_error": _text(error),
     }
+
+
+@lru_cache(maxsize=8192)
+def _memory_projection_cached(
+    result: str,
+    explicit: str,
+    m3m: object,
+    sunshine: object,
+    moonshine: object,
+    flags_present: bool,
+    disabled_at: object,
+    enabled_at: object,
+    cleared_at: object,
+    error: object,
+) -> dict[str, Any]:
+    return _memory_projection_values(
+        result,
+        explicit,
+        m3m,
+        sunshine,
+        moonshine,
+        flags_present,
+        disabled_at,
+        enabled_at,
+        cleared_at,
+        error,
+    )
+
+
+def _memory_projection(account: dict[str, Any]) -> dict[str, Any]:
+    result = _text(account.get("memory_disable_result")).lower()
+    explicit = _text(account.get("memory_state")).lower()
+    settings = account.get("memory_settings")
+    flags = settings if isinstance(settings, dict) else {}
+    args = (
+        result,
+        explicit,
+        flags.get("m3m"),
+        flags.get("sunshine"),
+        flags.get("moonshine"),
+        bool(flags),
+        account.get("memory_disabled_at"),
+        account.get("memory_enabled_at"),
+        account.get("memory_cleared_at"),
+        account.get("memory_disable_error"),
+    )
+    try:
+        return _memory_projection_cached(*args)
+    except TypeError:
+        return _memory_projection_values(*args)
 
 
 def account_row(

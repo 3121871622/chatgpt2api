@@ -119,6 +119,10 @@ type Uploader struct {
 
 	mu       sync.Mutex
 	inflight map[string]*inflightCall
+
+	// Live upload counters for /v1/ops/summary (see stats.go).
+	statsMu sync.Mutex
+	stats   uploadCounters
 }
 
 // NewUploader normalizes cfg and constructs an uploader.
@@ -240,6 +244,11 @@ func (u *Uploader) Delete(ctx context.Context, baseURL, apiPath, token, id, path
 // coalesced: waiters receive the leader's result instead of uploading twice.
 func (u *Uploader) Upload(ctx context.Context, req Request) (res Result, err error) {
 	started := time.Now()
+	attempts := 0
+	u.statsBegin()
+	defer func() {
+		u.statsFinish(time.Since(started), attempts, err, req.Token)
+	}()
 	res.Rel = strings.TrimSpace(req.Rel)
 	fail := func(cause error, attempts int) (Result, error) {
 		res.Attempts = attempts
@@ -264,6 +273,7 @@ func (u *Uploader) Upload(ctx context.Context, req Request) (res Result, err err
 	u.mu.Lock()
 	if call, ok := u.inflight[key]; ok {
 		u.mu.Unlock()
+		u.statsCoalesce()
 		select {
 		case <-call.done:
 			waiterResult := call.result
@@ -314,7 +324,8 @@ func (u *Uploader) Upload(ctx context.Context, req Request) (res Result, err err
 	// attempt's slice; the overall budget still allows retrying if time remains
 	// (for example a dial/TLS timeout that returned early).
 	var lastErr error
-	attempts := 0
+	// attempts was declared before the stats defer so retries are reported
+	// even when an early error returns before the loop.
 	for attempts < u.cfg.MaxAttempts {
 		if runCtx.Err() != nil {
 			if lastErr == nil {

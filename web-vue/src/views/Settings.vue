@@ -119,6 +119,7 @@
         @save-imagebed="saveImagebedSettings"
         @test-imagebed="testImagebedConnection"
         @load-imagebed-usage="loadImagebedUsage"
+        @download-source="downloadImagebedSource"
         @run-imagebed-cleanup="runImagebedCleanup"
       />
 
@@ -572,6 +573,7 @@ const loadImagebedSettings = imagebedRuntime.loadImagebedSettings
 const saveImagebedSettings = imagebedRuntime.saveImagebedSettings
 const testImagebedConnection = imagebedRuntime.testImagebedConnection
 const loadImagebedUsage = imagebedRuntime.loadImagebedUsage
+const downloadImagebedSource = imagebedRuntime.downloadImagebedSource
 const runImagebedCleanup = imagebedRuntime.runImagebedCleanup
 const settingsFields = computed<SettingsFields>(() => settingsStore.view?.fields || {})
 const fieldReadOnly = (path: string) => settingsFieldReadOnly(settingsFields.value, path)

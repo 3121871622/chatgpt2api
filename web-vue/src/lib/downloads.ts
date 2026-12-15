@@ -152,3 +152,15 @@ export async function downloadPublicUrlAsFile(url: string, filename: string) {
     throw new Error(error?.message || 'file source is not readable by the browser')
   }
 }
+
+/**
+ * Download an admin-protected API response (e.g. the image-bed source ZIP) as
+ * a file.  A plain <a href> would miss the Bearer token, so the fetch carries
+ * the auth header and the blob is saved through an object URL.
+ */
+export async function downloadApiFile(endpoint: string, filename: string) {
+  const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`
+  const url = `${apiBaseUrl}${path}`
+  const blob = await fetchBlob(url, true)
+  saveBlob(blob, filename, url)
+}
