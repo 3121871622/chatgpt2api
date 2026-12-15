@@ -105,6 +105,33 @@ func (s *Store) Delete(ctx context.Context, accessToken string) error {
 	return err
 }
 
+// RetainUpdatedBefore deletes every account row that was not refreshed since
+// cutoff and returns the removed access tokens.
+//
+// Python pushes a full account snapshot (upsert refreshes updated_at) and only
+// calls retain after an error-free sync, with a cutoff just before the sync
+// started.  Rows older than the cutoff are credentials that no longer exist in
+// the operator's local pool (old pool generations, rotated/revoked tokens);
+// keeping them let the gateway lease dead credentials and open auth-bypass
+// windows under batch revocation.
+func (s *Store) RetainUpdatedBefore(ctx context.Context, cutoff time.Time) ([]string, error) {
+	rows, err := s.pool.Query(ctx,
+		`DELETE FROM gw_accounts WHERE updated_at < $1 RETURNING access_token`, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	removed := make([]string, 0)
+	for rows.Next() {
+		var token string
+		if err = rows.Scan(&token); err != nil {
+			return nil, err
+		}
+		removed = append(removed, token)
+	}
+	return removed, rows.Err()
+}
+
 // LoadAll returns every account row, sorted by last_used_at ascending (never-used first).
 func (s *Store) LoadAll(ctx context.Context) ([]Account, error) {
 	rows, err := s.pool.Query(ctx, `

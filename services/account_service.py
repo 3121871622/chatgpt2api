@@ -3417,25 +3417,64 @@ class AccountService:
             return
 
         def _run() -> None:
-            try:
-                sent, errors = _gw.sync_accounts(accounts, request_timeout=10.0)
-                if errors:
-                    logger.warning({
-                        "event": "gateway_sync_errors",
-                        "total": len(accounts),
-                        "sent": sent,
-                        "errors": errors,
-                    })
-                else:
-                    logger.debug({
-                        "event": "gateway_sync_done",
-                        "sent": sent,
-                    })
-            except Exception as exc:
-                logger.debug("gateway sync thread error: %s", exc)
+            self._push_gateway_accounts(accounts)
 
         t = Thread(target=_run, name="gateway-sync", daemon=True)
         t.start()
+
+    def _push_gateway_accounts(self, accounts: list[dict]) -> None:
+        """Sync one full snapshot to the gateway and prune stale rows.
+
+        Pruning only runs after an error-free upsert pass: every current account
+        has then refreshed ``updated_at``, so rows older than (sync start - 60s)
+        are stale credentials from previous pool generations / rotated tokens.
+        Leaving those in the gateway pool let leases hand out revoked tokens,
+        triggering auth failures and gateway bypass windows under batch
+        revocation.  Errors are logged but never raised.
+        """
+        started_at = time.time()
+        try:
+            sent, errors = _gw.sync_accounts(accounts, request_timeout=10.0)
+            if errors:
+                logger.warning({
+                    "event": "gateway_sync_errors",
+                    "total": len(accounts),
+                    "sent": sent,
+                    "errors": errors,
+                })
+                return
+            logger.debug({
+                "event": "gateway_sync_done",
+                "sent": sent,
+            })
+            if sent <= 0:
+                return
+            retain = getattr(_gw, "retain_accounts", None)
+            if not callable(retain):
+                return
+            result = retain(updated_before=started_at - 60.0, request_timeout=10.0)
+            if isinstance(result, dict):
+                removed = int(result.get("removed") or 0)
+                payload = {
+                    "event": "gateway_retain_done",
+                    "sent": sent,
+                    "removed": removed,
+                }
+                if removed > 0:
+                    logger.info(payload)
+                else:
+                    logger.debug(payload)
+            elif result is None:
+                logger.debug({
+                    "event": "gateway_retain_failed",
+                    "sent": sent,
+                })
+        except Exception as exc:
+            logger.debug({
+                "event": "gateway_sync_thread_error",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            })
 
     def selection_index_stats(self) -> dict[str, object]:
         """Read-only diagnostics for image/text selection fairness."""

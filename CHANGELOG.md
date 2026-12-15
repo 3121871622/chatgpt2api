@@ -7,6 +7,33 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.66] 2026-12-16 08:15
+
+网关账号池裁剪：同步后清理陈旧账号，消除失效 token 租约与旁路窗口。
+
+### 背景（线上观察，07:38 压测）
+- 8 并发图片压测成功 8/8，但期间触发 `gateway_auth_bypass_open`（120s）：网关 `tracked=41,655`，本地号池仅 8,407 → 约 3.3 万个历史/轮换后的旧 token 长期留在 `gw_accounts`（`sync_accounts` 只 upsert 不删除）。
+- 网关因此可能租到已吊销 token → `auth_invalid` 尝试 → 触发旁路窗口；旧 token 也污染索引并干扰租约观测。
+
+### 改动
+- **Go**：
+  - `store.RetainUpdatedBefore(ctx, cutoff)`：删除 `gw_accounts.updated_at < cutoff` 的行并返回被删 token。
+  - 新增 `POST /v1/accounts/retain`（Bearer，`{"updated_before": RFC3339}`）：校验时间格式且必须早于当前至少 30s（防误删正在同步的池）；删除 DB 行并从调度索引 `Remove`；返回 `{ok, removed, scheduler_removed, updated_before}`；未配置 store 返回 503。
+  - 单测覆盖鉴权 / 非法时间 / 过近 cutoff / 无 store。
+- **Python**：
+  - `gateway_client.retain_accounts(updated_before, request_timeout=10.0)`：epoch 或 RFC3339 → UTC RFC3339；失败返回 None。
+  - `_sync_gateway_accounts_async` 抽出 `_push_gateway_accounts`：仅当 `errors == 0 且 sent > 0` 时调用 retain（cutoff = 同步开始 - 60s），记录 `gateway_retain_done`（removed>0 用 INFO）；retain 失败不影响主流程。
+  - 新增 7 个用例（客户端格式/禁用/失败、同步后 retain 条件、错误不裁剪、缺方法/失败容错）。
+
+### 验证
+- 全量 pytest：**1028 passed / 1 skipped**（1.9.54~1.9.66 累计 +136）；Go `go test ./...` 全绿（cmd/gateway 40、imagebed 70、scheduler 24）、`go vet` 通过。
+- 上线后：等待快照刷新/启动同步触发 retain，观察 `/v1/stats` tracked 从 ~41.6k 降至 ~8.4k、`db` 同步下降、`gateway_retain_done` 记录 removed≈33k；随后 `auth_invalid` / `gateway_auth_bypass_open` 应显著减少；再跑并发验证网关租约路径。
+
+### 边界
+- 仅在全量 upsert 无错误时裁剪；同步部分失败时跳过，避免误删尚未更新的当前账号。
+- 若本地号池临时为空（同步 sent=0）不调用 retain；cutoff 必须早于 30s 前，双重防误删。
+- 网关池裁剪后，`gw_accounts` 与本地号池一致；旧账号的租约/历史统计不保留（按设计）。
+
 ## [1.9.65] 2026-12-16 07:50
 
 账号可选性/索引分类共享凭据投影缓存：dashboard 与账号列表继续提速。

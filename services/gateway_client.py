@@ -49,6 +49,7 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime, timezone
 from typing import Any
 
 import requests
@@ -717,3 +718,37 @@ def sync_accounts(
             time.sleep(0.05)
 
     return sent, errors
+
+
+def retain_accounts(
+    updated_before: float | str,
+    *,
+    request_timeout: float = 10.0,
+) -> dict | None:
+    """Prune gateway accounts not refreshed since ``updated_before``.
+
+    Called only after a complete, error-free snapshot sync: every current
+    account was just upserted (refreshing ``updated_at``), so older rows belong
+    to stale credentials from previous pool generations or rotated tokens.
+    ``updated_before`` accepts epoch seconds or an RFC3339 string.  Returns the
+    gateway reply (``removed`` / ``scheduler_removed`` / ``updated_before``) or
+    None on any failure / when the gateway is disabled.
+    """
+    if not _cfg.enabled:
+        return None
+    if isinstance(updated_before, (int, float)):
+        stamp = (
+            datetime.fromtimestamp(float(updated_before), tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+    else:
+        stamp = str(updated_before or "").strip()
+    if not stamp:
+        return None
+    result = _post(
+        "/v1/accounts/retain",
+        {"updated_before": stamp},
+        timeout=request_timeout,
+    )
+    return result if isinstance(result, dict) else None

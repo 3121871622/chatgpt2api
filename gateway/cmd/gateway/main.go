@@ -586,6 +586,56 @@ func (s *server) remove(w http.ResponseWriter, r *http.Request) {
 	reply(w, map[string]bool{"removed": removed})
 }
 
+// retain prunes stale accounts after a complete Python snapshot sync.
+//
+// The sync upserts every current account (refreshing updated_at), so rows older
+// than a cutoff just before the sync started belong to accounts that no longer
+// exist locally (old pool generations / rotated credentials).  Leaving them in
+// the gateway pool made leases hand out revoked tokens, causing auth failures
+// and gateway bypass windows under batch revocation.
+func (s *server) retain(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		UpdatedBefore string `json:"updated_before"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	raw := strings.TrimSpace(in.UpdatedBefore)
+	cutoff, err := time.Parse(time.RFC3339, raw)
+	if raw == "" || err != nil {
+		http.Error(w, "updated_before must be an RFC3339 timestamp", http.StatusBadRequest)
+		return
+	}
+	// Never allow a future/near-now cutoff: a bad clock or buggy caller must not
+	// be able to wipe the pool that is being synced right now.
+	if cutoff.After(time.Now().Add(-30 * time.Second)) {
+		http.Error(w, "updated_before must be at least 30s in the past", http.StatusBadRequest)
+		return
+	}
+	if s.st == nil {
+		http.Error(w, "account store is not configured", http.StatusServiceUnavailable)
+		return
+	}
+	removed, err := s.st.RetainUpdatedBefore(r.Context(), cutoff)
+	if err != nil {
+		log.Printf("store retain updated_before=%s: %v", raw, err)
+		http.Error(w, "store retain failed", http.StatusInternalServerError)
+		return
+	}
+	schedulerRemoved := 0
+	for _, token := range removed {
+		if s.ix.Remove(token) {
+			schedulerRemoved++
+		}
+	}
+	reply(w, map[string]any{
+		"ok":                true,
+		"removed":           len(removed),
+		"scheduler_removed": schedulerRemoved,
+		"updated_before":    cutoff.UTC().Format(time.RFC3339),
+	})
+}
+
 func (s *server) acquire(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Plans    []string `json:"plans"`
@@ -1018,6 +1068,7 @@ func newMux(s *server) *http.ServeMux {
 	mux.HandleFunc("GET /v1/ops/summary", s.auth(s.opsSummary))
 	mux.HandleFunc("POST /v1/accounts/upsert", s.auth(s.upsert))
 	mux.HandleFunc("POST /v1/accounts/remove", s.auth(s.remove))
+	mux.HandleFunc("POST /v1/accounts/retain", s.auth(s.retain))
 	mux.HandleFunc("POST /v1/lease/acquire", s.auth(s.acquire))
 	mux.HandleFunc("POST /v1/lease/release", s.auth(s.release))
 	// Upstream proxy: Python delegates SSE streams and conversation polling here.
