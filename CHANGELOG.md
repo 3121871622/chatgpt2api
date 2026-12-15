@@ -7,6 +7,26 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.65] 2026-12-16 07:50
+
+账号可选性/索引分类共享凭据投影缓存：dashboard 与账号列表继续提速。
+
+### 背景（线上 profile，07:25）
+- `/api/dashboard` 冷构建 0.48s、`/api/accounts?page_size=500` 0.16~0.21s；cProfile 显示 `_is_account_selectable` 在 3 次 dashboard 构建中被调用 25,221 次，每次调用未缓存的 `project_upstream_credential_availability`（JWT 解码/生命周期投影）。
+- 该函数同时被 `get_stats()`（额度统计）、每行 `_account_available`（`is_image_account_available`）和 `classify_account_for_index`（视图/索引重建）调用。
+
+### 改动
+- `services/account_service.py` 新增 `_credential_availability(account)`，统一走 `project_upstream_credential_availability_cached`（分钟桶共享缓存）；`classify_account_for_index`、`_is_account_selectable`、`_credential_projection` 改用它。
+- 语义不变（状态门禁 / 限流允许 / pending scope / 恢复型凭据可选中）；`valid→expiring` 边界按分钟桶最多延后 1 分钟（与 1.9.61+ 其它投影一致）。
+- 测试：新增 2 个用例（可选性/分类语义 + 缓存命中 + token 轮换即时生效）。
+
+### 验证
+- 全量 pytest：**1021 passed / 1 skipped**（1.9.54~1.9.65 累计 +129）；Go 与前端未改。
+- 上线后测量 dashboard 冷构建、账号列表 page_size=500/筛选、credential-summary、load。
+
+### 边界
+- 与 1.9.61/1.9.62 相同的分钟桶语义；无接口/字段/配置变化。
+
 ## [1.9.64] 2026-12-16 07:40
 
 图库索引解析缓存：`/api/images` 再提速。

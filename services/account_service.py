@@ -22,8 +22,9 @@ from services.account_credentials import (
     ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
     access_token_expires_in_seconds,
     access_token_issued_at,
+    current_credential_minute_bucket,
     decode_access_token_payload,
-    project_upstream_credential_availability,
+    project_upstream_credential_availability_cached,
 )
 from services.account_index import IMAGE_MODE, TEXT_MODE, AccountSelectionIndex
 from services.account_scoring import (
@@ -87,6 +88,26 @@ def _index_source_key(account: dict) -> str:
     return AccountService._normalize_source_type(account.get("source_type"))
 
 
+def _credential_availability(account: dict) -> Any:
+    """Cached credential projection shared by status/selection/index helpers.
+
+    ``classify_account_for_index`` and ``_is_account_selectable`` run for every
+    account on index rebuilds, stats/dashboard queries and per-row availability
+    checks.  The projection is a pure function of the token pair/flags plus a
+    minute bucket for the ``valid -> expiring`` boundary, so sharing the
+    minute-bucketed LRU removes repeated token decoding work on 8k pools.
+    """
+    return project_upstream_credential_availability_cached(
+        str(account.get("access_token") or ""),
+        str(account.get("refresh_token") or ""),
+        access_confirmed_invalid=(
+            str(account.get("last_remote_check_result") or "").strip().lower() == "invalid"
+        ),
+        refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+        minute_bucket=current_credential_minute_bucket(),
+    )
+
+
 def classify_account_for_index(account: dict) -> tuple[bool, bool, str, str]:
     """Selection topology of one account for :mod:`services.account_index`.
 
@@ -94,14 +115,7 @@ def classify_account_for_index(account: dict) -> tuple[bool, bool, str, str]:
     text readiness checks: it decodes the access token, so asking twice per
     write (and twice per row projection) dominated bulk operations.
     """
-    availability = project_upstream_credential_availability(
-        str(account.get("access_token") or ""),
-        str(account.get("refresh_token") or ""),
-        access_confirmed_invalid=(
-            str(account.get("last_remote_check_result") or "").strip().lower() == "invalid"
-        ),
-        refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
-    )
+    availability = _credential_availability(account)
     credentials_usable = availability.status != "unavailable"
     check_ready = (
         account.get("last_remote_check_result") != "pending"
@@ -1586,14 +1600,7 @@ class AccountService:
         allowed_statuses = {"正常", "限流"} if allow_limited else {"正常"}
         if account.get("status") not in allowed_statuses:
             return False
-        credential_availability = project_upstream_credential_availability(
-            str(account.get("access_token") or ""),
-            str(account.get("refresh_token") or ""),
-            access_confirmed_invalid=(
-                str(account.get("last_remote_check_result") or "").strip().lower() == "invalid"
-            ),
-            refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
-        )
+        credential_availability = _credential_availability(account)
         if credential_availability.status == "unavailable":
             return False
         if account.get("last_remote_check_result") != "pending":
@@ -4528,15 +4535,7 @@ class AccountService:
 
     @staticmethod
     def _credential_projection(account: dict) -> Any:
-        return project_upstream_credential_availability(
-            str(account.get("access_token") or ""),
-            str(account.get("refresh_token") or ""),
-            access_confirmed_invalid=(
-                str(account.get("last_remote_check_result") or "").strip().lower()
-                == "invalid"
-            ),
-            refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
-        )
+        return _credential_availability(account)
 
     @staticmethod
     def _identity_projection(account: dict) -> dict[str, Any]:
