@@ -6,6 +6,7 @@ import os
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from datetime import timedelta
 from heapq import heappop, heappush
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Condition, Event, Lock, Thread
@@ -35,7 +36,12 @@ from services.storage.image_storage_target_repository import (
 )
 from utils.image_tokens import image_extension_for_mime, image_mime_type
 from utils.log import logger
-from utils.timezone import beijing_datetime_from_timestamp, beijing_now, beijing_now_str
+from utils.timezone import (
+    beijing_datetime_from_timestamp,
+    beijing_now,
+    beijing_now_str,
+    parse_to_beijing_naive,
+)
 
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
@@ -921,6 +927,46 @@ class ImageStorageService:
         _write_json_object(self.index_file, {"items": items})
         with self._raw_index_cache_lock:
             self._raw_index_cache = None
+
+    def prune_expired_imagebed_index(
+        self,
+        retention_hours: int,
+        *,
+        grace_minutes: int = 30,
+    ) -> int:
+        """Drop index rows for image-bed originals already removed by retention.
+
+        The PHP image bed deletes files older than ``retention_hours`` on every
+        cleanup, but the local index used to keep those rows forever: the
+        gallery then listed thousands of dead image URLs (and the 11MB index /
+        per-request work kept growing).  Only rows without a local fallback
+        copy, not awaiting upload, and older than ``retention_hours`` plus a
+        small grace window are pruned; the grace covers the upload delay
+        between local creation and the remote file's mtime used by cleanup.
+        Returns the number of removed index rows.
+        """
+        if retention_hours <= 0:
+            return 0
+        cutoff = beijing_now().replace(tzinfo=None) - timedelta(
+            hours=float(retention_hours),
+            minutes=float(max(0, grace_minutes)),
+        )
+        removed = 0
+        with self._index_guard():
+            indexed = self._load_clean_index()
+            for rel, item in list(indexed.items()):
+                if not bool(item.get("imagebed")) or bool(item.get("local")):
+                    continue
+                if bool(item.get("imagebed_pending")):
+                    continue
+                created = parse_to_beijing_naive(item.get("created_at"))
+                if created is None or created > cutoff:
+                    continue
+                indexed.pop(rel, None)
+                removed += 1
+            if removed:
+                self._save_index(indexed)
+        return removed
 
     @staticmethod
     def _new_generation() -> str:
@@ -3297,6 +3343,18 @@ class ImageStorageService:
         }
         after = data.get("after")
         result["after"] = _normalize_imagebed_usage(after) if isinstance(after, dict) else None
+        if retention_hours > 0:
+            # Best-effort index hygiene: cleanup already removed the remote
+            # files; drop their dead gallery rows so the index stays bounded.
+            try:
+                pruned = self.prune_expired_imagebed_index(retention_hours)
+                if pruned > 0:
+                    result["index_pruned"] = pruned
+            except Exception as exc:  # noqa: BLE001 - never fail a successful cleanup
+                logger.warning({
+                    "event": "imagebed_index_prune_failed",
+                    "error": str(exc)[:200],
+                })
         return result
 
 
@@ -3357,19 +3415,27 @@ def run_imagebed_cleanup_once() -> dict[str, object]:
         }
     removed = max(0, _to_int(result.get("removed")))
     freed_mb = max(0.0, _to_float(result.get("freed_mb")))
-    logger.info({
+    index_pruned = max(0, _to_int(result.get("index_pruned")))
+    event: dict[str, object] = {
         "event": "imagebed_scheduled_cleanup_done",
         "removed": removed,
         "freed_mb": freed_mb,
         "max_mb": max_mb,
         "retention_hours": retention_hours,
-    })
-    return {
+    }
+    response: dict[str, object] = {
         "skipped": False,
         "ok": True,
         "removed": removed,
         "freed_mb": freed_mb,
     }
+    if index_pruned > 0:
+        # Only surfaced when rows were actually pruned; legacy payloads (and
+        # tests) without index cleanup keep their exact shape.
+        event["index_pruned"] = index_pruned
+        response["index_pruned"] = index_pruned
+    logger.info(event)
+    return response
 
 
 def start_imagebed_cleanup_scheduler(

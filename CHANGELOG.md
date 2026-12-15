@@ -7,6 +7,28 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.67] 2026-12-16 08:35
+
+图库索引陈旧条目清理：图床清理后同步裁剪死链。
+
+### 背景（线上实测）
+- 图库索引 10,995 项（11MB），其中 imagebed-only 8,801 项；PHP 图床 10h 保留清理后只剩 ~306 张图片，但索引从不删除对应行 → 图库出现大量死链、`total` / `total_size_bytes` 虚高（10,964 项 / 15GB，实际 ~306 张 / 725MB），且列表耗时与索引体积随天数增长。
+- 本地 24h 保留原图 2,194 张（索引 `local=true` 2,194，与磁盘一致）；imagebed 资源按 10h 清理。
+
+### 改动
+- `ImageStorageService.prune_expired_imagebed_index(retention_hours, grace_minutes=30)`：删除满足「`imagebed=true` 且 `local=false` 且非 pending 且 `created_at < now - retention - grace`」的索引行；保留本地回退副本、待上传、宽限期内条目与本地资源；持久化并返回删除数。
+- `imagebed_cleanup` 在 `retention_hours > 0` 且清理成功后调用（best-effort，失败只记 `imagebed_index_prune_failed`，不影响清理结果）；有裁剪时在返回/日志追加 `index_pruned`（无裁剪时保持旧结构，兼容既有调用与测试）；`imagebed_scheduled_cleanup_done` 同样仅在 >0 时追加 `index_pruned`。
+- 测试：新增 2 个用例（旧 imagebed-only 裁剪、grace / 本地回退 / pending / 坏时间保留、持久化与幂等、retention=0 / 空索引）；既有清理测试保持通过。
+
+### 验证
+- 全量 pytest：**1030 passed / 1 skipped**（1.9.54~1.9.67 累计 +138）；Go 与前端未改。
+- 上线后触发一次手动清理验证：索引条目应从 ~10,995 降到 ~2,500（本地 24h 副本 + 近 10.5h 图床条目），`/api/images` 的 `total` / `total_size_bytes` 与图床实际一致，列表延迟进一步下降；`imagebed_scheduled_cleanup_done` 出现 `index_pruned`。
+
+### 边界
+- 裁剪依据 `created_at` + retention + 30min 宽限（覆盖上传延迟）；刚过保留期但仍在宽限内的死链最多短暂保留至下次清理。
+- 仅裁剪 imagebed-only 行；本地副本按 24h 图库保留策略处理；tags 文件不主动清理（按路径，量极小）。
+- 手动清理接口响应模型不含 `index_pruned`（只保留既有字段）；内部结果/日志可见。
+
 ## [1.9.66] 2026-12-16 08:15
 
 网关账号池裁剪：同步后清理陈旧账号，消除失效 token 租约与旁路窗口。
