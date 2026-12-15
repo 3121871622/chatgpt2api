@@ -14,7 +14,7 @@ from threading import Condition, Lock, Thread
 
 from services.lock_diagnostics import InstrumentedLock
 from services import gateway_client as _gw
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 from uuid import uuid4
 
 from services.account_credentials import (
@@ -378,6 +378,10 @@ class AccountService:
         self._token_holes = 0
         self._group_counts: dict[str, int] = {}
         self._group_counts_dirty = False
+        # Monotonic in-memory view version.  Read-only projections (credential
+        # summary) cache against it so a write/refresh invalidates without
+        # taking the account lock or waiting for a TTL.
+        self._store_version = 0
         self._accounts = self._build_account_store(self._load_accounts())
         self._account_snapshot_checked_at = time.monotonic()
         # Kick off a background sync to the Go gateway so it has accounts ready
@@ -476,6 +480,7 @@ class AccountService:
         current: object,
     ) -> None:
         """Keep derived indexes consistent with an in-place account write."""
+        self._store_version = int(getattr(self, "_store_version", 0)) + 1
         if operation == "set" and isinstance(current, dict):
             previous_account = previous if isinstance(previous, dict) else None
             old_id = str((previous_account or {}).get("management_id") or "").strip().lower()
@@ -769,6 +774,7 @@ class AccountService:
     ) -> None:
         token_rotations = self._passive_token_rotations_locked(accounts)
         self._accounts = self._build_account_store(accounts)
+        self._store_version = int(getattr(self, "_store_version", 0)) + 1
         # deepcopy of the whole pool is pure (it only reads the argument), so a
         # caller may hand in an already-copied mapping to keep this copy out of
         # the lock hold.  Falling back to deepcopy keeps every other call site
@@ -3644,6 +3650,102 @@ class AccountService:
                     return dict(candidate)
         return None
 
+    def store_version(self) -> int:
+        """Monotonic version of the in-memory account view.
+
+        Bumped on every store write and every view replacement (snapshot
+        refresh, conflict merge, save rollback).  Cheap read-only projections
+        use it to invalidate their caches without touching the account lock.
+        """
+        return self._store_version
+
+    @staticmethod
+    def _normalized_batch_tokens(tokens: Iterable[str]) -> list[str]:
+        normalized = [str(token or "").strip() for token in tokens]
+        return list(dict.fromkeys(token for token in normalized if token))
+
+    def accounts_for_tokens(self, tokens: Iterable[str]) -> dict[str, dict | None]:
+        """Resolve many tokens to account copies with ONE account-lock acquisition.
+
+        Batch endpoints used to call :meth:`get_account` once per selected
+        account, so an 8k-account refresh queued 8k acquires on the global
+        account lock before the job even started.  Rotation aliases are resolved
+        exactly like ``get_account``; keys are the stripped input tokens.
+        """
+        requested = self._normalized_batch_tokens(tokens)
+        if not requested:
+            return {}
+        self._refresh_accounts_snapshot_if_stale()
+        result: dict[str, dict | None] = {}
+        with self._lock:
+            for token in requested:
+                resolved = self._resolve_access_token_locked(token)
+                account = self._accounts.get(resolved)
+                result[token] = dict(account) if account else None
+        return result
+
+    def accounts_for_token_identities(self, tokens: Iterable[str]) -> dict[str, dict | None]:
+        """Batch version of :meth:`get_account_by_token_identity`.
+
+        Resolves current tokens, rotation aliases and persisted token
+        fingerprints under one lock acquisition.  The fingerprint scan only
+        runs when at least one token misses, so importing brand-new tokens
+        stays O(n) instead of scanning the pool once per token.
+        """
+        requested = self._normalized_batch_tokens(tokens)
+        if not requested:
+            return {}
+        self._refresh_accounts_snapshot_if_stale()
+        result: dict[str, dict | None] = {}
+        unresolved: list[str] = []
+        with self._lock:
+            for token in requested:
+                resolved = self._resolve_access_token_locked(token)
+                account = self._accounts.get(resolved)
+                if account is not None:
+                    result[token] = dict(account)
+                else:
+                    unresolved.append(token)
+            if unresolved:
+                fingerprint_owners: dict[str, dict] = {}
+                for candidate in self._accounts.values():
+                    fingerprints = candidate.get("access_token_fingerprints")
+                    if not isinstance(fingerprints, list):
+                        continue
+                    for fingerprint in fingerprints:
+                        fingerprint_owners.setdefault(str(fingerprint), candidate)
+                for token in unresolved:
+                    candidate = fingerprint_owners.get(self._access_token_fingerprint(token))
+                    result[token] = dict(candidate) if candidate is not None else None
+        return result
+
+    def credential_snapshots(
+        self,
+        tokens: Iterable[str],
+    ) -> list[tuple[str, str, dict | None]]:
+        """Batch ``_credential_snapshot`` under one lock acquisition.
+
+        Returns ``(active_token, refresh_token, account)`` per unique input
+        token, in input order.  Duplicate inputs are collapsed; callers align
+        against their own deduplicated token list.
+        """
+        requested = self._normalized_batch_tokens(tokens)
+        if not requested:
+            return []
+        self._refresh_accounts_snapshot_if_stale()
+        snapshots: list[tuple[str, str, dict | None]] = []
+        with self._lock:
+            for token in requested:
+                resolved = self._resolve_access_token_locked(token)
+                account = self._accounts.get(resolved)
+                copied = dict(account) if account else None
+                active_token = str(
+                    (copied or {}).get("access_token") or resolved or token
+                ).strip()
+                refresh_token = str((copied or {}).get("refresh_token") or "").strip()
+                snapshots.append((active_token, refresh_token, copied))
+        return snapshots
+
     def get_account_by_id(self, account_id: str) -> dict | None:
         management_id = str(account_id or "").strip().lower()
         if not management_id:
@@ -4345,6 +4447,7 @@ class AccountService:
                 return False
             account["last_image_stream_ms"] = int(stream_ms)
             account["image_slow_until_ts"] = time.time() + max(60, int(cooldown_seconds))
+            self._store_version = int(getattr(self, "_store_version", 0)) + 1
             try:
                 self._save_account_row_locked(str(token))
             except Exception:
@@ -4404,6 +4507,7 @@ class AccountService:
                 return False
             account["last_image_failure"] = normalized
             account["image_fail_until_ts"] = time.time() + max(60, int(cooldown_seconds))
+            self._store_version = int(getattr(self, "_store_version", 0)) + 1
             try:
                 self._save_account_row_locked(str(token))
             except Exception:
@@ -6864,7 +6968,9 @@ class AccountService:
         finalize_progress: bool = True,
     ) -> dict[str, Any]:
         """Exchange RT-to-AT credentials without querying account metadata."""
-        requested_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        # Normalize/dedupe the same way credential_snapshots() does so the
+        # batch snapshot and this list stay index-aligned.
+        requested_tokens = self._normalized_batch_tokens(access_tokens)
         if not requested_tokens:
             result = {
                 "refreshed": 0,
@@ -6882,8 +6988,14 @@ class AccountService:
 
         targets: list[tuple[str, str]] = []
         initial_errors: list[dict[str, Any]] = []
-        for requested_token in requested_tokens:
-            active_token, _refresh_token, account = self._credential_snapshot(requested_token)
+        # One batch snapshot for the whole request: the old per-token
+        # _credential_snapshot loop acquired the global account lock once per
+        # account before any exchange worker started.
+        snapshots = self.credential_snapshots(requested_tokens)
+        for requested_token, (active_token, _refresh_token, account) in zip(
+            requested_tokens,
+            snapshots,
+        ):
             account_id = str((account or {}).get("management_id") or "").strip()
             if not account or not account_id:
                 error = {
@@ -7073,7 +7185,7 @@ class AccountService:
         finalize_progress: bool = True,
     ) -> dict[str, Any]:
         """Synchronize remote account metadata and image quota."""
-        access_tokens = list(dict.fromkeys(token for token in access_tokens if token))
+        access_tokens = self._normalized_batch_tokens(access_tokens)
         if not access_tokens:
             items = self.list_accounts()
             result = {"synced": 0, "errors": [], "items": items}
@@ -7093,9 +7205,16 @@ class AccountService:
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures = {}
-            for token in access_tokens:
+            # Build every target identity from one account snapshot instead of
+            # calling get_account() (one global lock each) per token before the
+            # workers are even submitted.
+            snapshots = self.credential_snapshots(access_tokens)
+            for token, (_active_token, _refresh_token, account) in zip(
+                access_tokens,
+                snapshots,
+            ):
                 account_id, account_label = self._account_operation_identity(
-                    self.get_account(token)
+                    account
                 )
                 future = executor.submit(
                     self.fetch_remote_info,
@@ -7189,6 +7308,27 @@ class AccountService:
             finalize_progress=finalize_progress,
         )
         return {**result, "refreshed": int(result.get("synced") or 0)}
+
+    def build_export_tokens(self, access_tokens: list[str] | None = None) -> list[str]:
+        """Collect only access tokens for the TXT export path.
+
+        The TXT export used to call build_export_items(full=True), copying every
+        account and every credential field just to discard all but the access
+        token.  This reads the live store once and serialises no account rows.
+        Order matches build_export_items: store insertion order.
+        """
+        self._refresh_accounts_snapshot_if_stale()
+        target_tokens = {token for token in (access_tokens or []) if token}
+        with self._lock:
+            tokens: list[str] = []
+            for account in self._accounts.values():
+                access_token = str(account.get("access_token") or "").strip()
+                if not access_token:
+                    continue
+                if target_tokens and access_token not in target_tokens:
+                    continue
+                tokens.append(access_token)
+            return tokens
 
     def build_export_items(
             self,

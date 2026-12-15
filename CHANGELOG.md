@@ -7,6 +7,37 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.54] 2026-12-16 02:40
+
+号池管理企业级优化（性能 / 交互 / Go 图床上传）+ 图床迁移武汉新机。
+
+### 背景（实测）
+- 晚高峰账号锁 `slow_wait` 1~4.8s、`slow_waits` 持续上升：1.9.47 的维护并发上限未覆盖账号页批量任务（refresh/sync/check 走 484+ worker），导入/同步/AT 续期仍逐账号取全局锁。
+- 账号列表搜索搜不到账号 ID（placeholder 与实际不符）、Token 全量 `.lower()` 扫描慢；`credential-summary` 全量扫描无缓存；筛选类请求 TTFB 0.5~5s。
+- 交互：加载失败静默、无页码跳转/URL 保持、批量删除范围不明确、AT 临期无入口、导出无进度/ZIP、批量轮询无法恢复。
+- 4K 原图（16~22MB）上传慢/超时；图床迁移至武汉 171.80.2.230（16C/16G，电信 BGP，数据盘 89G）。
+
+### 改动
+- **批量任务并发上限**：新增 `account_batch_concurrency`（默认 16，refresh/sync）、`account_check_batch_concurrency`（默认 32，check）；`account_check_queue` 支持 `max_active`，达到上限的 job 跳过而不阻塞 worker（Condition 精确唤醒）。
+- **消除逐账号取锁**：新增 `accounts_for_tokens` / `accounts_for_token_identities` / `credential_snapshots` 批量快照；导入身份检查、同步目标构造、AT 续期、记忆调度、目标解析均改为一次批量读取。
+- **搜索**：默认不再扫描 `access_token`（显式 `search_token=1` 才查 Token）；新增 `management_id` / `display_name` / `account_id` / `plan_type` 匹配；前端加“包含 Token”开关、300ms 防抖、AbortController 取消过期请求。
+- **汇总与筛选**：`credential-summary` 5s TTL 缓存（按 `store_version` 失效）；新增 `credential=at_expiring`；账号页摘要卡（总数/可用/可恢复/AT 临期/RT 失效/死号）点击筛选。
+- **导出**：TXT 走轻量 `build_export_tokens()`；JSON/ZIP 支持 `fields=full|compact`；全量构造、ZIP 打包、序列化移入线程池；前端暴露 ZIP（精简备份）与 TXT（仅 Token）、导出进度提示。
+- **审计**：refresh-access-token / sync / check / import / export / group bind 写审计（操作人、选择范围/数量、job_id/progress_id，不记明文 token 或 keyword 原文）。
+- **前端账号页**：持久错误条+重试、失败与空态区分、已有数据时加载进度；分页页码跳转+首尾页、`page/page_size/keyword/status/group_id/credential/search_token` 写入 URL；常驻选择条、删除确认显示范围/筛选、大数量需输入“删除”；批量轮询接入 AbortSignal/页面隐藏暂停/sessionStorage 恢复；移动端自动卡片视图。
+- **Go 网关图床上传**：新增 `gateway/internal/imagebed`（PHP 图床协议客户端、并发/超时/重试/去重、`rel` 路径安全校验）+ `POST /v1/imagebed/upload`、`GET /v1/imagebed/health`（X-Gateway-Token 鉴权）；Python 异步 worker 优先走 Go（`QINGMENG_IMAGEBED_VIA_GATEWAY` 默认开），网关失败单次回退 Python 逻辑并记录 `imagebed_gateway_fallback`；原图从 `/data/images` 流式读取，无需改 compose/.env。
+- **图床迁移**：`image.317ak.com` → 武汉 171.80.2.230（宝塔 9.5.0 / nginx 1.30.9 / PHP 8.2.36 + 8.1 / MySQL 5.7.44 / Docker / 数据盘 89G 挂载 /www）；旧站点 1.5G、证书、nginx 配置迁移；清理策略保持 10h。
+
+### 验证
+- 全量 pytest：**882 passed / 1 skipped**（基线 832 passed；新增 50 用例）。
+- Go：`go test ./...` 全绿（新增 54 个测试）、`go vet ./...`、`go build ./...` 通过。
+- 前端：`tsc --noEmit`、`npm run build` 通过（Accounts chunk 134KB）。
+- 新图床端到端：生成 41.5s → `https://image.317ak.com/i/...`；国内下载 3.09MB/0.72s（4.3MB/s）；法兰克福→武汉上传单流 103KB/s、4 并发聚合 516KB/s；手动清理 removed=970、释放 514MB（10h 保留正常）。
+
+### 风险/说明
+- ZIP“精简备份”为 compact 字段集，仍含 AT/RT/ID Token，仅建议可信环境保存；完整备份请用“完整 JSON”。
+- 锁结构拆分（图片槽位独立锁、读快照/RW lock、分片批量写库）与导入导出流式化列为 1.9.55 方向。
+
 ## [1.9.53] 2026-12-13 22:30
 
 图片放大器（2K/4K 放大）链接修复。

@@ -107,8 +107,13 @@ export function useAccountActionMenuRuntime(options: AccountActionMenuRuntimeOpt
         disabled: options.selectedCount.value === 0,
       },
       {
+        key: 'selected_zip',
+        label: `选中账号 · 精简备份 (ZIP)${options.selectedCount.value ? ` (${options.selectedCount.value})` : ''}`,
+        disabled: options.selectedCount.value === 0,
+      },
+      {
         key: 'selected_txt',
-        label: '选中账号 · Access Token TXT',
+        label: '选中账号 · TXT（仅 Token）',
         disabled: options.selectedCount.value === 0,
       },
     ],
@@ -119,8 +124,13 @@ export function useAccountActionMenuRuntime(options: AccountActionMenuRuntimeOpt
         disabled: options.accountAllTotal.value === 0,
       },
       {
+        key: 'all_zip',
+        label: '全部账号 · 精简备份 (ZIP)',
+        disabled: options.accountAllTotal.value === 0,
+      },
+      {
         key: 'all_txt',
-        label: '全部账号 · Access Token TXT',
+        label: '全部账号 · TXT（仅 Token）',
         disabled: options.accountAllTotal.value === 0,
       },
     ],
@@ -197,7 +207,7 @@ export function useAccountActionMenuRuntime(options: AccountActionMenuRuntimeOpt
   }
 
   async function handleExportAction(key: string) {
-    const match = /^(selected|all)_(json|txt)$/.exec(key)
+    const match = /^(selected|all)_(json|zip|txt)$/.exec(key)
     if (!match) return
     await options.exportAccounts(
       match[1] as AccountExportScope,

@@ -6,27 +6,43 @@
 //	GATEWAY_ADDR    optional, default "127.0.0.1:8081"
 //	DATABASE_URL    optional — PostgreSQL DSN; when set accounts are persisted
 //	                to PG and loaded into the in-memory index on startup
+//
+// Image-bed uploads (POST /v1/imagebed/upload) read assets from the same local
+// image directory Python writes.  Optional operator overrides:
+//
+//	IMAGEBED_LOCAL_ROOT             default {QINGMENG_DATA_DIR|DATA_DIR|data}/images
+//	IMAGEBED_UPLOAD_CONCURRENCY     default 16, range 1..64
+//	IMAGEBED_UPLOAD_MAX_ATTEMPTS    default 4 (1 initial + 3 retries)
+//	IMAGEBED_UPLOAD_RETRY_DELAYS_MS default "1000,3000,8000"
+//	IMAGEBED_MAX_BYTES              default 33554432 (32MiB)
+//	IMAGEBED_UPLOAD_TIMEOUT_SECS    default 300, range 1..600
 package main
 
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/3121871622/chatgpt2api/gateway/internal/imagebed"
 	"github.com/3121871622/chatgpt2api/gateway/internal/scheduler"
 	"github.com/3121871622/chatgpt2api/gateway/internal/store"
 	"github.com/3121871622/chatgpt2api/gateway/internal/upstream"
 )
 
 type server struct {
-	ix    *scheduler.Index
-	st    *store.Store // nil when DATABASE_URL is not set
-	token string
+	ix       *scheduler.Index
+	st       *store.Store // nil when DATABASE_URL is not set
+	token    string
+	imagebed *imagebed.Uploader // nil only in legacy unit-test servers
 }
 
 // --- helpers -----------------------------------------------------------------
@@ -53,6 +69,31 @@ func (s *server) auth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// upstreamAuth guards the upstream proxy routes with X-Gateway-Token.
+func (s *server) upstreamAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("X-Gateway-Token")
+		if s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// imagebedAuth guards the image-bed routes with the same X-Gateway-Token
+// header as upstream, but answers with JSON so Python can surface the error.
+func (s *server) imagebedAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("X-Gateway-Token")
+		if s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			writeImagebedError(w, http.StatusUnauthorized, "unauthorized", "", 0, 0)
+			return
+		}
+		next(w, r)
+	}
+}
+
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
@@ -65,6 +106,241 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 func reply(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// --- image bed (PHP uploader moved from Python) ------------------------------
+
+type imagebedUploadRequest struct {
+	Rel        string `json:"rel"`
+	BaseURL    string `json:"base_url"`
+	APIPath    string `json:"api_path"`
+	Token      string `json:"token"`
+	PublicBase string `json:"public_base"`
+	// TimeoutSecs is the per-attempt upload timeout in seconds. JSON numbers
+	// (ints or fractions) are accepted; the uploader clamps to 1..600.
+	TimeoutSecs float64 `json:"timeout_secs"`
+	// ContentB64 carries a delivery copy prepared by Python when compression
+	// changed the bytes.  When empty the gateway streams the local file at Rel.
+	ContentB64  string `json:"content_b64"`
+	Filename    string `json:"filename"`
+	ContentType string `json:"content_type"`
+}
+
+type imagebedUploadResponse struct {
+	OK        bool   `json:"ok"`
+	URL       string `json:"url,omitempty"`
+	Rel       string `json:"rel,omitempty"`
+	Attempts  int    `json:"attempts"`
+	ElapsedMs int64  `json:"elapsed_ms"`
+	ID        string `json:"id,omitempty"`
+	Path      string `json:"path,omitempty"`
+	ThumbURL  string `json:"thumb_url,omitempty"`
+	MIME      string `json:"mime,omitempty"`
+	Size      int64  `json:"size,omitempty"`
+	Width     int    `json:"width,omitempty"`
+	Height    int    `json:"height,omitempty"`
+}
+
+type imagebedErrorResponse struct {
+	OK        bool   `json:"ok"`
+	Error     string `json:"error"`
+	Rel       string `json:"rel,omitempty"`
+	Attempts  int    `json:"attempts"`
+	ElapsedMs int64  `json:"elapsed_ms"`
+}
+
+func writeImagebedError(w http.ResponseWriter, status int, message, rel string, attempts int, elapsedMs int64) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(imagebedErrorResponse{
+		OK:        false,
+		Error:     truncateError(message),
+		Rel:       truncateRel(rel),
+		Attempts:  attempts,
+		ElapsedMs: elapsedMs,
+	})
+}
+
+// imagebedErrorStatus maps uploader/client failures to HTTP statuses.  Request
+// and path errors are the caller's fault (4xx); remote image-bed failures are
+// 502 and timeouts are 504.  Python treats any non-2xx as "fall back".
+func imagebedErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, imagebed.ErrInvalidRel),
+		errors.Is(err, imagebed.ErrOutsideRoot),
+		errors.Is(err, imagebed.ErrInvalidRequest):
+		return http.StatusBadRequest
+	case errors.Is(err, imagebed.ErrNotFound):
+		return http.StatusNotFound
+	case errors.Is(err, imagebed.ErrTooLarge):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, context.DeadlineExceeded):
+		return http.StatusGatewayTimeout
+	case errors.Is(err, context.Canceled):
+		return http.StatusGatewayTimeout
+	}
+	var typed *imagebed.Error
+	if errors.As(err, &typed) {
+		switch typed.Kind {
+		case imagebed.KindInvalid:
+			return http.StatusBadRequest
+		case imagebed.KindTooLarge:
+			return http.StatusRequestEntityTooLarge
+		case imagebed.KindTimeout:
+			return http.StatusGatewayTimeout
+		case imagebed.KindLocalFile:
+			return http.StatusInternalServerError
+		default:
+			return http.StatusBadGateway
+		}
+	}
+	return http.StatusBadGateway
+}
+
+func truncateError(message string) string {
+	if len(message) > 1000 {
+		return message[:1000] + "…"
+	}
+	return message
+}
+
+func truncateRel(rel string) string {
+	if len(rel) > 256 {
+		return rel[:256]
+	}
+	return rel
+}
+
+// imagebedUpload handles POST /v1/imagebed/upload.
+//
+// Contract:
+//   - 200 + {"ok":true,"url":...,"rel":...,"attempts":n,"elapsed_ms":n,...}
+//     on success (normalized url/id/path/thumb_url/mime/size/width/height).
+//   - non-2xx + {"ok":false,"error":...,"attempts":n,"elapsed_ms":n} on any
+//     failure: 400 bad request/path, 401 unauthorized, 404 missing local image,
+//     413 too large, 502 image-bed failure, 504 timeout.
+//
+// timeout_secs is the per-attempt upload timeout (default 300, clamped 1..600).
+// The handler extends its write deadline to the uploader's full retry budget
+// so the server-wide 315s timeout that SSE needs does not cut slow uploads.
+func (s *server) imagebedUpload(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	elapsed := func() int64 { return time.Since(started).Milliseconds() }
+	if s.imagebed == nil {
+		writeImagebedError(w, http.StatusServiceUnavailable, "imagebed upload is not configured", "", 0, elapsed())
+		return
+	}
+	cfg := s.imagebed.Config()
+	r.Body = http.MaxBytesReader(w, r.Body, s.imagebed.MaxBodyBytes())
+	// A delivery copy can be several megabytes of base64; give the body read a
+	// clear deadline of its own (localhost transfers finish in milliseconds).
+	controller := http.NewResponseController(w)
+	_ = controller.SetReadDeadline(time.Now().Add(2 * time.Minute))
+	var in imagebedUploadRequest
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeImagebedError(w, http.StatusRequestEntityTooLarge, "request body too large", "", 0, elapsed())
+			return
+		}
+		writeImagebedError(w, http.StatusBadRequest, "bad request: "+err.Error(), "", 0, elapsed())
+		return
+	}
+	// Drain the remaining JSON body so net/http can start its background read
+	// and cancel r.Context() promptly when Python times out and disconnects.
+	// Without this a canceled caller could leave the gateway retrying in the
+	// background and uploading a duplicate after Python fell back.
+	_, _ = io.Copy(io.Discard, r.Body)
+	timeoutSeconds := in.TimeoutSecs
+	if timeoutSeconds < 0 || timeoutSeconds != timeoutSeconds {
+		timeoutSeconds = 0 // non-finite/negative -> uploader default
+	}
+	if timeoutSeconds > float64(imagebed.MaxAttemptTimeout/time.Second) {
+		timeoutSeconds = float64(imagebed.MaxAttemptTimeout / time.Second)
+	}
+	timeout := s.imagebed.ResolveTimeout(time.Duration(timeoutSeconds * float64(time.Second)))
+	_ = controller.SetWriteDeadline(time.Now().Add(s.imagebed.TotalBudget(timeout) + 15*time.Second))
+
+	req := imagebed.Request{
+		Rel:         in.Rel,
+		BaseURL:     in.BaseURL,
+		APIPath:     in.APIPath,
+		Token:       in.Token,
+		PublicBase:  in.PublicBase,
+		Timeout:     timeout,
+		Filename:    in.Filename,
+		ContentType: in.ContentType,
+	}
+	if in.ContentB64 != "" {
+		raw, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(in.ContentB64))
+		if decodeErr != nil {
+			writeImagebedError(w, http.StatusBadRequest, "invalid content_b64: "+decodeErr.Error(), in.Rel, 0, elapsed())
+			return
+		}
+		if int64(len(raw)) > cfg.MaxFileBytes {
+			writeImagebedError(
+				w,
+				http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("inline image is %d bytes (limit %d)", len(raw), cfg.MaxFileBytes),
+				in.Rel,
+				0,
+				elapsed(),
+			)
+			return
+		}
+		req.Data = raw
+	}
+
+	res, err := s.imagebed.Upload(r.Context(), req)
+	if err != nil {
+		if r.Context().Err() != nil {
+			// Python timed out or disconnected; the derived context already
+			// aborted the image-bed request and there is nobody left to answer.
+			return
+		}
+		writeImagebedError(w, imagebedErrorStatus(err), err.Error(), res.Rel, res.Attempts, elapsed())
+		return
+	}
+	reply(w, imagebedUploadResponse{
+		OK:        true,
+		URL:       res.URL,
+		Rel:       res.Rel,
+		Attempts:  res.Attempts,
+		ElapsedMs: elapsed(),
+		ID:        res.ID,
+		Path:      res.Path,
+		ThumbURL:  res.ThumbURL,
+		MIME:      res.MIME,
+		Size:      res.Size,
+		Width:     res.Width,
+		Height:    res.Height,
+	})
+}
+
+// imagebedHealth handles GET /v1/imagebed/health?base_url=...&api_path=....
+// It calls the PHP action=health endpoint (which needs no token) so operators
+// can observe connectivity from inside the gateway.
+func (s *server) imagebedHealth(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	elapsed := func() int64 { return time.Since(started).Milliseconds() }
+	if s.imagebed == nil {
+		writeImagebedError(w, http.StatusServiceUnavailable, "imagebed upload is not configured", "", 0, elapsed())
+		return
+	}
+	query := r.URL.Query()
+	health, err := s.imagebed.Health(r.Context(), query.Get("base_url"), query.Get("api_path"), "")
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		writeImagebedError(w, imagebedErrorStatus(err), err.Error(), "", 0, elapsed())
+		return
+	}
+	reply(w, map[string]any{
+		"ok":         true,
+		"health":     health,
+		"elapsed_ms": elapsed(),
+	})
 }
 
 // --- handlers ----------------------------------------------------------------
@@ -243,7 +519,37 @@ func main() {
 		log.Println("gateway: DATABASE_URL not set, running with in-memory index only")
 	}
 
-	s := &server{ix: ix, st: st, token: token}
+	uploader := imagebed.NewUploader(imagebed.ConfigFromEnv())
+	imagebedConfig := uploader.Config()
+	log.Printf(
+		"gateway: imagebed upload root=%s concurrency=%d max_attempts=%d retry_delays=%v timeout=%s",
+		imagebedConfig.Root,
+		imagebedConfig.Concurrency,
+		imagebedConfig.MaxAttempts,
+		imagebedConfig.RetryDelays,
+		imagebedConfig.DefaultTimeout,
+	)
+	s := &server{ix: ix, st: st, token: token, imagebed: uploader}
+	mux := newMux(s)
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		// SSE streams can run for 5+ minutes; write timeout must exceed that.
+		// The image-bed handler extends its own write deadline per request
+		// (http.ResponseController) so uploads may run up to the retry budget
+		// without changing this SSE-oriented default.
+		ReadTimeout:  315 * time.Second,
+		WriteTimeout: 315 * time.Second,
+		IdleTimeout:  120 * time.Second,
+	}
+	log.Printf("gateway listening on %s", addr)
+	log.Fatal(srv.ListenAndServe())
+}
+
+// newMux wires every gateway route.  Keeping it in one place lets tests use the
+// real routing table instead of a hand-built subset.
+func newMux(s *server) *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		reply(w, map[string]bool{"ok": true})
@@ -255,28 +561,11 @@ func main() {
 	mux.HandleFunc("POST /v1/lease/release", s.auth(s.release))
 	// Upstream proxy: Python delegates SSE streams and conversation polling here.
 	// Auth reuses the same GATEWAY_TOKEN via X-Gateway-Token header.
-	upstreamAuth := func(next http.HandlerFunc) http.HandlerFunc {
-		return func(w http.ResponseWriter, r *http.Request) {
-			got := r.Header.Get("X-Gateway-Token")
-			if s.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			next(w, r)
-		}
-	}
-	mux.HandleFunc("POST /v1/upstream/stream", upstreamAuth(upstream.StreamHandler))
-	mux.HandleFunc("POST /v1/upstream/poll", upstreamAuth(upstream.PollHandler))
-
-	srv := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
-		ReadHeaderTimeout: 10 * time.Second,
-		// SSE streams can run for 5+ minutes; write timeout must exceed that.
-		ReadTimeout:  315 * time.Second,
-		WriteTimeout: 315 * time.Second,
-		IdleTimeout:  120 * time.Second,
-	}
-	log.Printf("gateway listening on %s", addr)
-	log.Fatal(srv.ListenAndServe())
+	mux.HandleFunc("POST /v1/upstream/stream", s.upstreamAuth(upstream.StreamHandler))
+	mux.HandleFunc("POST /v1/upstream/poll", s.upstreamAuth(upstream.PollHandler))
+	// Image-bed upload: Python's async worker delegates slow uploads here and
+	// falls back to services/imagebed_client.py on any non-2xx/failure.
+	mux.HandleFunc("POST /v1/imagebed/upload", s.imagebedAuth(s.imagebedUpload))
+	mux.HandleFunc("GET /v1/imagebed/health", s.imagebedAuth(s.imagebedHealth))
+	return mux
 }

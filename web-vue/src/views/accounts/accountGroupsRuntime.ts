@@ -214,9 +214,9 @@ export function useAccountGroupsRuntime(options: AccountGroupsRuntimeOptions) {
       {
         apply: applyAccountGroupsPayload,
         onError: (_message, error) => {
-          if (!loadOptions?.silentErrorToast) options.setError('加载账号组失败', error)
+          options.setError('加载账号组失败', error)
         },
-        silentError: loadOptions?.silentErrorToast,
+        silentErrorToast: loadOptions?.silentErrorToast,
       },
     )
   }
@@ -334,6 +334,7 @@ export function useAccountGroupsRuntime(options: AccountGroupsRuntimeOptions) {
     accountGroups,
     proxyGroups,
     accountGroupsLoading,
+    accountGroupsError: accountGroupsQuery.error,
     showAccountGroupsModal,
     accountGroupSaving,
     editingAccountGroupId,

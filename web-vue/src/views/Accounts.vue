@@ -8,17 +8,37 @@
       class="accounts-panel flex flex-col gap-5"
       :class="{ 'min-h-0 flex-1': isWorkspaceLayout }"
     >
+      <AccountCredentialSummaryCards
+        :summary="summary"
+        :loading="summaryLoading"
+        :error="summaryError"
+        :active-key="summaryActiveFilter"
+        @select="applySummaryCardFilter"
+        @retry="loadSummary"
+      />
+
       <div class="accounts-toolbar">
         <div class="accounts-toolbar-row accounts-toolbar-row-main">
           <FilterToolbar class="accounts-toolbar-filters" :bordered="false">
             <Input
               :model-value="keyword"
               type="text"
-              placeholder="搜索账号 ID / 邮箱 / Token / 套餐 / 来源"
+              placeholder="搜索账号 ID / 邮箱 / 用户 ID / 套餐 / 来源"
               block
               root-class="min-w-[14rem] flex-1 md:max-w-sm"
-              @update:model-value="keyword = $event.trim()"
+              @update:model-value="keyword = $event"
             />
+            <span
+              class="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground"
+              title="关键词同时匹配 Access Token 内容；Token 较长，开启后搜索会变慢"
+            >
+              <Checkbox
+                :model-value="searchToken"
+                @update:model-value="searchToken = Boolean($event)"
+              >
+                包含 Token
+              </Checkbox>
+            </span>
             <GroupedSelectMenu
               v-model="statusFilter"
               :options="statusFilterOptions"
@@ -81,7 +101,7 @@
                 @select="handleAccountEntryAction"
               />
               <FloatingActionMenu
-                label="导出"
+                :label="exportBusy ? '正在准备导出…' : '导出'"
                 :items="exportMenuItems"
                 :disabled="exportBusy"
                 align="left"
@@ -96,6 +116,14 @@
                 :trigger-class="accountToolbarMenuClass"
                 @select="handleBatchAction"
               />
+              <span
+                v-if="exportStatusText"
+                class="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground"
+                role="status"
+              >
+                <Icon icon="lucide:loader-circle" class="h-3.5 w-3.5 animate-spin" />
+                {{ exportStatusText }}
+              </span>
             </FilterToolbar>
           </div>
 
@@ -105,7 +133,7 @@
               variant="outline"
               :root-class="accountToolbarSecondaryClass"
               :disabled="loading"
-              @click="loadData"
+              @click="loadData()"
             >
               刷新列表
             </Button>
@@ -113,122 +141,247 @@
         </div>
       </div>
 
-      <PageLoadingState
-        v-if="viewMode === 'cards' && loading && visibleAccounts.length === 0"
-        title="正在加载账号"
-        description="读取账号列表、分组和分页状态。"
-      />
-
-      <TableShell
-        v-else-if="viewMode === 'list'"
-        :scroll-mode="isWorkspaceLayout ? 'contained' : 'page'"
-        sticky-header
-        unframed
-        :loading="loading && visibleAccounts.length === 0"
-        loading-title="正在加载账号"
-        loading-description="读取账号列表、分组和分页状态。"
-        :show-empty="!loading && visibleAccounts.length === 0"
-        :empty-colspan="10"
-        :scroll-class="isWorkspaceLayout ? 'max-h-[min(36rem,60dvh)] lg:max-h-none' : ''"
-        table-class="min-w-[980px] w-full"
-        head-class="tracking-[0.16em]"
-      >
-        <template #head>
-          <tr>
-              <th class="w-12 py-2.5 pr-4">
-                <Checkbox
-                  :model-value="allVisibleSelected"
-                  :indeterminate="someVisibleSelected"
-                  @update:model-value="toggleSelectAllVisible"
-                >
-                  <span class="sr-only">全选当前页账号</span>
-                </Checkbox>
-              </th>
-              <th class="py-2.5 pr-5">AT / RT</th>
-              <th class="py-2.5 pr-5">来源 / 套餐</th>
-              <th class="py-2.5 pr-5">状态</th>
-              <th class="py-2.5 pr-5">账户信息</th>
-              <th class="py-2.5 pr-5">创建时间</th>
-              <th class="py-2.5 pr-5">图片额度</th>
-              <th class="py-2.5 pr-5">恢复时间</th>
-              <th class="py-2.5 pr-5">成功 / 失败</th>
-              <th class="py-2.5 pr-3 text-right">操作</th>
-          </tr>
-        </template>
-        <template #empty>
-                <EmptyState
-                  plain
-                  title="暂无账号数据"
-                  description="可以先用 OAuth 登录已有账号，也可以导入 Access Token、Session JSON 或账号 JSON 文件。"
-                />
-        </template>
-        <tr
-          v-if="topSpacerHeight > 0"
-          aria-hidden="true"
-          :style="{ height: `${topSpacerHeight}px` }"
-        >
-          <td :colspan="10"></td>
-        </tr>
-        <AccountTableRow
-              v-for="entry in visibleAccountRows"
-              :key="entry.item.id"
-              :item="entry.item"
-              :selection="selection"
-              :syncing="syncingAccountIds.has(entry.item.id)"
-              :refreshing-access-token="refreshingAccessTokenAccountIds.has(entry.item.id)"
-              :busy="batchBusy || accountOperationBusy"
-              :status-detail-card-class="accountStatusDetailCardClass"
-              :status-detail="accountStatusDetailText(entry.item)"
-              @toggle-select="toggleSelect"
-              @copy-credential="copyAccountCredential"
-              @edit="openEditModal"
-              @test="openAccountTest"
-              @toggle-enabled="toggleEnabled"
-              @sync-account="syncAccount"
-              @refresh-access-token="refreshAccessToken"
-              @remove="removeAccount"
-            />
-        <tr
-          v-if="bottomSpacerHeight > 0"
-          aria-hidden="true"
-          :style="{ height: `${bottomSpacerHeight}px` }"
-        >
-          <td :colspan="10"></td>
-        </tr>
-      </TableShell>
-
       <div
-        v-else
-        class="accounts-card-results scrollbar-slim grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
-        :class="isWorkspaceLayout ? 'accounts-card-results--contained min-h-0 flex-1 overflow-y-auto' : ''"
+        v-if="loadError || accountGroupsError || restoredOperationNotice"
+        class="accounts-observability space-y-2"
       >
-        <div v-if="!loading && visibleAccounts.length === 0" class="col-span-full">
-          <EmptyState
-            plain
-            title="暂无账号数据"
-            description="可以先用 OAuth 登录已有账号，也可以导入 Access Token、Session JSON 或账号 JSON 文件。"
-          />
+        <div v-if="loadError" class="accounts-error-bar" role="alert">
+          <div class="flex min-w-0 items-start gap-2">
+            <Icon icon="lucide:triangle-alert" class="mt-0.5 h-4 w-4 shrink-0" />
+            <div class="min-w-0">
+              <p class="text-sm font-medium">账号列表加载失败</p>
+              <p class="mt-0.5 break-words text-xs leading-5">{{ loadError }}</p>
+            </div>
+          </div>
+          <div class="flex shrink-0 flex-wrap items-center gap-2">
+            <span
+              v-if="!loading && visibleAccounts.length > 0"
+              class="text-[11px] opacity-80"
+            >
+              当前保留上次成功加载的 {{ visibleAccounts.length }} 个账号
+            </span>
+            <Button size="xs" variant="outline" :disabled="loading" @click="retryLoad">
+              {{ loading ? '重试中…' : '重试' }}
+            </Button>
+          </div>
         </div>
 
-        <AccountGridCard
-          v-for="item in visibleAccounts"
-          :key="`${item.id}-card`"
-          :item="item"
-          :selection="selection"
-          :syncing="syncingAccountIds.has(item.id)"
-          :refreshing-access-token="refreshingAccessTokenAccountIds.has(item.id)"
-          :busy="batchBusy || accountOperationBusy"
-          :status-detail-card-class="accountStatusDetailCardClass"
-          :status-detail="accountStatusDetailText(item)"
-          @toggle-select="toggleSelect"
-          @copy-credential="copyAccountCredential"
-          @edit="openEditModal"
-          @test="openAccountTest"
-          @toggle-enabled="toggleEnabled"
-          @sync-account="syncAccount"
-          @refresh-access-token="refreshAccessToken"
-          @remove="removeAccount"
+        <div v-if="accountGroupsError" class="accounts-warning-bar" role="status">
+          <span class="inline-flex min-w-0 items-start gap-2">
+            <Icon icon="lucide:triangle-alert" class="mt-0.5 h-4 w-4 shrink-0" />
+            <span class="min-w-0 break-words">
+              账号组加载失败（筛选与绑定分组可能不完整）：{{ accountGroupsError }}
+            </span>
+          </span>
+          <Button
+            size="xs"
+            variant="outline"
+            :disabled="accountGroupsLoading"
+            @click="loadAccountGroups()"
+          >
+            {{ accountGroupsLoading ? '重试中…' : '重试加载账号组' }}
+          </Button>
+        </div>
+
+        <div v-if="restoredOperationNotice" class="accounts-resume-bar" role="status">
+          <span class="inline-flex min-w-0 flex-wrap items-center gap-2">
+            <Icon icon="lucide:loader-circle" class="h-4 w-4 shrink-0 animate-spin" />
+            <span class="font-medium">{{ restoredOperationNotice }}</span>
+            <span class="min-w-0 break-words">{{ refreshProgressTitle }}</span>
+            <span v-if="refreshProgress" class="tabular-nums opacity-80">
+              {{ refreshProgress.processed || 0 }} / {{ refreshProgress.total || 0 }}
+            </span>
+          </span>
+          <Button size="xs" variant="outline" @click="openRefreshProgress">
+            查看进度
+          </Button>
+        </div>
+      </div>
+
+      <AccountSelectionBar
+        :selected-count="selectedCount"
+        :matching-total="accountListTotal"
+        :all-total="accountAllTotal"
+        :scoped-selection-active="scopedSelectionActive"
+        :selection-scope-mode="selectionScopeMode"
+        :all-matching-selected="allMatchingSelected"
+        :filter-summary="activeFilterSummary"
+        :batch-menu-items="batchMenuItems"
+        :disabled="batchBusy || accountOperationBusy"
+        @clear="clearSelection"
+        @select-matching="selectAllMatching"
+        @batch-action="handleBatchAction"
+      />
+
+      <div
+        class="accounts-results relative"
+        :class="[
+          isWorkspaceLayout ? 'flex min-h-0 flex-1 flex-col' : '',
+          { 'accounts-results--busy': loading && visibleAccounts.length > 0 },
+        ]"
+      >
+        <div
+          v-if="loading && visibleAccounts.length > 0"
+          class="accounts-results-busy"
+          role="status"
+          aria-live="polite"
+        >
+          <Icon icon="lucide:loader-circle" class="h-4 w-4 shrink-0 animate-spin" />
+          <span>正在更新账号列表…</span>
+          <span v-if="appliedKeyword || statusFilter !== 'all' || groupFilter !== 'all' || credentialFilter !== 'all' || searchToken" class="opacity-75">
+            已应用当前筛选条件
+          </span>
+        </div>
+
+        <PageLoadingState
+          v-if="viewMode === 'cards' && loading && visibleAccounts.length === 0"
+          title="正在加载账号"
+          description="读取账号列表、分组和分页状态。"
         />
+
+        <TableShell
+          v-else-if="viewMode === 'list'"
+          :scroll-mode="isWorkspaceLayout ? 'contained' : 'page'"
+          sticky-header
+          unframed
+          :loading="loading && visibleAccounts.length === 0"
+          loading-title="正在加载账号"
+          loading-description="读取账号列表、分组和分页状态。"
+          :show-empty="!loading && visibleAccounts.length === 0"
+          :empty-colspan="10"
+          :scroll-class="isWorkspaceLayout ? 'max-h-[min(36rem,60dvh)] lg:max-h-none' : ''"
+          table-class="min-w-[760px] w-full lg:min-w-[980px]"
+          head-class="tracking-[0.16em]"
+        >
+          <template #head>
+            <tr>
+                <th class="w-12 py-2.5 pr-4">
+                  <Checkbox
+                    :model-value="allVisibleSelected"
+                    :indeterminate="someVisibleSelected"
+                    @update:model-value="toggleSelectAllVisible"
+                  >
+                    <span class="sr-only">全选当前页账号</span>
+                  </Checkbox>
+                </th>
+                <th class="py-2.5 pr-5">AT / RT</th>
+                <th class="py-2.5 pr-5">来源 / 套餐</th>
+                <th class="py-2.5 pr-5">状态</th>
+                <th class="py-2.5 pr-5">账户信息</th>
+                <th class="hidden py-2.5 pr-5 md:table-cell">创建时间</th>
+                <th class="hidden py-2.5 pr-5 md:table-cell">图片额度</th>
+                <th class="hidden py-2.5 pr-5 md:table-cell">恢复时间</th>
+                <th class="hidden py-2.5 pr-5 md:table-cell">成功 / 失败</th>
+                <th class="py-2.5 pr-3 text-right">操作</th>
+            </tr>
+          </template>
+          <template #empty>
+            <EmptyState
+              v-if="loadError"
+              plain
+              tone="error"
+              title="账号列表加载失败"
+              :description="loadError"
+            >
+              <template #actions>
+                <Button size="sm" variant="outline" :disabled="loading" @click="retryLoad">
+                  重试加载账号
+                </Button>
+              </template>
+            </EmptyState>
+            <EmptyState
+              v-else
+              plain
+              :title="hasActiveFilters ? '没有符合条件的账号' : '暂无账号数据'"
+              :description="hasActiveFilters
+                ? '当前筛选条件下没有匹配账号，可调整或清空筛选后再试。'
+                : '可以先用 OAuth 登录已有账号，也可以导入 Access Token、Session JSON 或账号 JSON 文件。'"
+            />
+          </template>
+          <tr
+            v-if="topSpacerHeight > 0"
+            aria-hidden="true"
+            :style="{ height: `${topSpacerHeight}px` }"
+          >
+            <td :colspan="10"></td>
+          </tr>
+          <AccountTableRow
+                v-for="entry in visibleAccountRows"
+                :key="entry.item.id"
+                :item="entry.item"
+                :selection="selection"
+                :syncing="syncingAccountIds.has(entry.item.id)"
+                :refreshing-access-token="refreshingAccessTokenAccountIds.has(entry.item.id)"
+                :busy="batchBusy || accountOperationBusy"
+                :status-detail-card-class="accountStatusDetailCardClass"
+                :status-detail="accountStatusDetailText(entry.item)"
+                @toggle-select="toggleSelect"
+                @copy-credential="copyAccountCredential"
+                @edit="openEditModal"
+                @test="openAccountTest"
+                @toggle-enabled="toggleEnabled"
+                @sync-account="syncAccount"
+                @refresh-access-token="refreshAccessToken"
+                @remove="removeAccount"
+              />
+          <tr
+            v-if="bottomSpacerHeight > 0"
+            aria-hidden="true"
+            :style="{ height: `${bottomSpacerHeight}px` }"
+          >
+            <td :colspan="10"></td>
+          </tr>
+        </TableShell>
+
+        <div
+          v-else
+          class="accounts-card-results scrollbar-slim grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+          :class="isWorkspaceLayout ? 'accounts-card-results--contained min-h-0 flex-1 overflow-y-auto' : ''"
+        >
+          <div v-if="!loading && visibleAccounts.length === 0" class="col-span-full">
+            <EmptyState
+              v-if="loadError"
+              plain
+              tone="error"
+              title="账号列表加载失败"
+              :description="loadError"
+            >
+              <template #actions>
+                <Button size="sm" variant="outline" :disabled="loading" @click="retryLoad">
+                  重试加载账号
+                </Button>
+              </template>
+            </EmptyState>
+            <EmptyState
+              v-else
+              plain
+              :title="hasActiveFilters ? '没有符合条件的账号' : '暂无账号数据'"
+              :description="hasActiveFilters
+                ? '当前筛选条件下没有匹配账号，可调整或清空筛选后再试。'
+                : '可以先用 OAuth 登录已有账号，也可以导入 Access Token、Session JSON 或账号 JSON 文件。'"
+            />
+          </div>
+
+          <AccountGridCard
+            v-for="item in visibleAccounts"
+            :key="`${item.id}-card`"
+            :item="item"
+            :selection="selection"
+            :syncing="syncingAccountIds.has(item.id)"
+            :refreshing-access-token="refreshingAccessTokenAccountIds.has(item.id)"
+            :busy="batchBusy || accountOperationBusy"
+            :status-detail-card-class="accountStatusDetailCardClass"
+            :status-detail="accountStatusDetailText(item)"
+            @toggle-select="toggleSelect"
+            @copy-credential="copyAccountCredential"
+            @edit="openEditModal"
+            @test="openAccountTest"
+            @toggle-enabled="toggleEnabled"
+            @sync-account="syncAccount"
+            @refresh-access-token="refreshAccessToken"
+            @remove="removeAccount"
+          />
+        </div>
       </div>
 
       <ListPagination
@@ -239,6 +392,8 @@
         :page-size-options="pageSizeOptions"
         unit="个账号"
         :disabled="loading"
+        show-edge-buttons
+        show-page-jump
       >
         <template #summary="{ visibleCount, totalCount, unit }">
           <span class="inline-flex flex-wrap items-center gap-2">
@@ -801,6 +956,13 @@
       @close="closeRefreshProgress"
     />
 
+    <AccountDeleteConfirmModal
+      :open="deleteConfirmOpen"
+      :request="deleteConfirmRequest"
+      @confirm="confirmDeleteAction"
+      @cancel="cancelDeleteAction"
+    />
+
     <input ref="manualTokenFileInputRef" type="file" accept=".txt,text/plain" class="hidden" @change="handleManualTokenFileChange" />
     <input ref="accountFileInputRef" type="file" accept=".json,application/json" multiple class="hidden" @change="handleAccountFileChange" />
   </div>
@@ -808,6 +970,7 @@
 
 <script setup lang="ts">
 import { computed, defineAsyncComponent, ref, watch } from 'vue'
+import { Icon } from '@iconify/vue'
 import { Button, Checkbox, EmptyState, GroupedSelectMenu, Input, TableShell, ViewModeSwitch } from 'nanocat-ui'
 import FilterToolbar from '@/components/ai/FilterToolbar.vue'
 import FloatingActionMenu from '@/components/ai/FloatingActionMenu.vue'
@@ -825,9 +988,12 @@ import StateBadge from '@/components/ai/StateBadge.vue'
 import StateBlock from '@/components/ai/StateBlock.vue'
 import SurfaceBox from '@/components/ai/SurfaceBox.vue'
 import type { Account } from '@/api/accounts'
+import AccountCredentialSummaryCards from './accounts/AccountCredentialSummaryCards.vue'
+import AccountDeleteConfirmModal from './accounts/AccountDeleteConfirmModal.vue'
 import AccountGridCard from './accounts/AccountGridCard.vue'
 import AccountImportTargetGroupField from './accounts/AccountImportTargetGroupField.vue'
 import AccountOperationDrawer from './accounts/AccountOperationDrawer.vue'
+import AccountSelectionBar from './accounts/AccountSelectionBar.vue'
 import AccountTestModal from './accounts/AccountTestModal.vue'
 import AccountTableRow from './accounts/AccountTableRow.vue'
 import { useAccountsPage } from './accounts/useAccountsPage'
@@ -860,9 +1026,11 @@ const {
   accountTestModelOptions,
   accountTestModelCatalogLoading,
   keyword,
+  appliedKeyword,
   statusFilter,
   groupFilter,
   credentialFilter,
+  searchToken,
   statusFilterOptions,
   groupFilterOptions,
   credentialFilterOptions,
@@ -871,6 +1039,8 @@ const {
   accountListTotal,
   accountAllTotal,
   selectedCount,
+  scopedSelectionActive,
+  selectionScopeMode,
   allVisibleSelected,
   someVisibleSelected,
   allMatchingSelected,
@@ -886,6 +1056,7 @@ const {
   accountOperationBusy,
   importBusy,
   exportBusy,
+  exportStatusText,
   showImportModal,
   importMode,
   importModeOptions,
@@ -900,6 +1071,7 @@ const {
   accountGroups,
   proxyGroups,
   accountGroupsLoading,
+  accountGroupsError,
   showAccountGroupsModal,
   accountGroupSaving,
   editingAccountGroupId,
@@ -919,6 +1091,16 @@ const {
   accountGroupCustomProxyInput,
   accountProxyPreview,
   accountGroupProxyPreview,
+  summary,
+  summaryLoading,
+  summaryError,
+  summaryActiveFilter,
+  loadSummary,
+  applySummaryCardFilter,
+  activeFilterSummary,
+  hasActiveFilters,
+  loadError,
+  retryLoad,
   showRefreshProgress,
   refreshProgressTitle,
   refreshProgress,
@@ -928,6 +1110,7 @@ const {
   canCloseRefreshProgress,
   bulkStopRequested,
   accountOperationEvents,
+  restoredOperationNotice,
   form,
   visibleAccounts,
   loadData,
@@ -967,6 +1150,7 @@ const {
   startRemoteImportTracking,
   requestStopRefreshProgress,
   closeRefreshProgress,
+  openRefreshProgress,
   copyAccountCredential,
   openCreateModal,
   openEditModal,
@@ -983,6 +1167,10 @@ const {
   runBulkAction,
   bindSelectedAccountsToGroup,
   exportAccounts,
+  deleteConfirmOpen,
+  deleteConfirmRequest,
+  confirmDeleteAction,
+  cancelDeleteAction,
 } = useAccountsPage()
 
 const { listLayoutMode, isWorkspaceLayout } = useListLayoutPreference()
@@ -1103,6 +1291,81 @@ async function handleAccountFileChange(event: Event) {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.accounts-results {
+  min-width: 0;
+}
+
+.accounts-error-bar,
+.accounts-warning-bar,
+.accounts-resume-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+  border: 1px solid hsl(var(--border) / 0.82);
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.accounts-error-bar {
+  border-color: rgb(244 63 94 / 0.38);
+  background: rgb(244 63 94 / 0.08);
+  color: rgb(190 18 60);
+}
+
+.accounts-warning-bar {
+  border-color: rgb(245 158 11 / 0.42);
+  background: rgb(245 158 11 / 0.1);
+  color: rgb(180 83 9);
+}
+
+.accounts-resume-bar {
+  border-color: hsl(var(--primary) / 0.35);
+  background: hsl(var(--primary) / 0.07);
+  color: hsl(var(--foreground));
+}
+
+:global(.dark) .accounts-error-bar {
+  border-color: rgb(251 113 133 / 0.45);
+  background: rgb(136 19 55 / 0.22);
+  color: rgb(253 164 175);
+}
+
+:global(.dark) .accounts-warning-bar {
+  border-color: rgb(251 191 36 / 0.4);
+  background: rgb(120 53 15 / 0.25);
+  color: rgb(253 230 138);
+}
+
+.accounts-results-busy {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+  border: 1px solid hsl(var(--border) / 0.9);
+  border-radius: 10px;
+  background: hsl(var(--card) / 0.96);
+  padding: 6px 10px;
+  font-size: 12px;
+  color: hsl(var(--muted-foreground));
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(6px);
+}
+
+.accounts-results--busy :deep(.table-shell),
+.accounts-results--busy .accounts-card-results {
+  opacity: 0.5;
+  pointer-events: none;
+  transition: opacity 0.15s ease;
 }
 
 .accounts-card-results--contained {

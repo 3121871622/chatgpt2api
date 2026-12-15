@@ -22,7 +22,15 @@ type PageQueryRunOptions<T> = {
   onError?: (message: string, error: unknown) => void
   onSettled?: (latest: boolean) => void
   requireVisible?: boolean
+  /**
+   * 完全静默：既不记录页面错误状态，也不触发 onError 回调。
+   * 仅在调用方明确不希望页面感知失败时使用。
+   */
   silentError?: boolean
+  /**
+   * 只静默 toast（onError 回调）：页面错误状态仍会记录，供持久错误条/空态区分使用。
+   */
+  silentErrorToast?: boolean
   silentLoading?: boolean
 }
 
@@ -60,7 +68,7 @@ type PagedQueryOptions<T> = PageQueryOptions & {
   initialPage?: number
   total?: Ref<number>
   pageCount?: Ref<number>
-  fetch: (context: { page: number; pageSize: number }) => Promise<T>
+  fetch: (context: { page: number; pageSize: number; signal: AbortSignal }) => Promise<T>
   apply: (value: T) => void
   resolvePage?: (value: T) => number | null | undefined
   resolvePageCount?: (value: T) => number | null | undefined
@@ -71,6 +79,7 @@ type PagedQueryOptions<T> = PageQueryOptions & {
 
 type PagedQueryLoadOptions = {
   silentError?: boolean
+  silentErrorToast?: boolean
   silentLoading?: boolean
 }
 
@@ -121,7 +130,7 @@ export function usePageQuery(options: PageQueryOptions) {
       const message = resolveErrorMessage(caught, options.errorMessage)
       if (!runOptions.silentError) {
         error.value = message
-        runOptions.onError?.(message, caught)
+        if (!runOptions.silentErrorToast) runOptions.onError?.(message, caught)
       }
       return undefined
     } finally {
@@ -200,6 +209,13 @@ export function usePagedQuery<T>(options: PagedQueryOptions<T>) {
     total: total.value,
   }))
   let suppressNextPageLoad = false
+  let pendingAbortController: AbortController | null = null
+
+  function abortPendingLoad() {
+    if (!pendingAbortController) return
+    pendingAbortController.abort()
+    pendingAbortController = null
+  }
 
   function normalizePageCount(value: unknown) {
     const count = Math.max(1, Math.trunc(Number(value || 1)))
@@ -216,14 +232,19 @@ export function usePagedQuery<T>(options: PagedQueryOptions<T>) {
 
   async function load(loadOptions: PagedQueryLoadOptions = {}) {
     if (!options.runtime.isActive.value) return undefined
+    abortPendingLoad()
+    const controller = new AbortController()
+    pendingAbortController = controller
     let shouldReloadBoundedPage = false
     return query.run(
       () => options.fetch({
         page: currentPage.value,
         pageSize: options.pageSize.value,
+        signal: controller.signal,
       }),
       {
         silentError: loadOptions.silentError,
+        silentErrorToast: loadOptions.silentErrorToast,
         silentLoading: loadOptions.silentLoading,
         apply: (value) => {
           const nextTotal = options.resolveTotal?.(value)
@@ -254,10 +275,13 @@ export function usePagedQuery<T>(options: PagedQueryOptions<T>) {
       if (shouldReloadBoundedPage && options.runtime.canRun.value) {
         void load({
           silentError: loadOptions.silentError,
+          silentErrorToast: loadOptions.silentErrorToast,
           silentLoading: true,
         })
       }
       return value
+    }).finally(() => {
+      if (pendingAbortController === controller) pendingAbortController = null
     })
   }
 
@@ -282,6 +306,22 @@ export function usePagedQuery<T>(options: PagedQueryOptions<T>) {
     applyPageBounds()
   })
 
+  /**
+   * 静默切换页码：只更新页码，不触发 usePagedQuery 内部的翻页加载。
+   * 供筛选重置、URL 恢复等需要自行控制一次性加载时序的场景使用。
+   */
+  function setPageSilently(value: number) {
+    const nextPage = Math.max(1, Math.trunc(Number(value) || 1))
+    if (nextPage === currentPage.value) return
+    suppressNextPageLoad = true
+    currentPage.value = nextPage
+  }
+
+  function invalidate() {
+    abortPendingLoad()
+    query.invalidate()
+  }
+
   return {
     ...query,
     currentPage,
@@ -290,6 +330,8 @@ export function usePagedQuery<T>(options: PagedQueryOptions<T>) {
     paginationSummary,
     load,
     resetAndLoad,
+    invalidate,
+    setPageSilently,
   }
 }
 

@@ -57,6 +57,12 @@
 
 这套生命周期属于前端交互层，不改变后端的业务结果。
 
+## 账号列表、批量任务与导出
+
+`GET /api/accounts` 的 `keyword` 默认只匹配短字段（邮箱、`management_id`、`display_name`、`user_id`、`account_id`、套餐、来源、状态、账号组、代理）；`access_token` 仅在显式传 `search_token=true` 时参与匹配，避免对 8k 账号逐条执行 JWT 级字符串小写扫描。`credential=at_expiring` 与 `GET /api/accounts/credential-summary` 的 `access.expiring` 同义；summary 结果缓存 5 秒，并在账号库版本变化时立即失效。
+
+`POST /api/accounts/export`：`format=txt` 只输出 access token（不构造完整账号行）；`format=zip` 每个账号一个 `.json` 文件并带 `Content-Disposition` 文件名；`fields=full|compact` 可覆盖 JSON/ZIP 默认字段集（JSON 默认 `full`、ZIP 默认 `compact`，与旧行为兼容）。批量 refresh/sync/check 的并发上限分别由 `account_batch_concurrency`（默认 16）与 `account_check_batch_concurrency`（默认 32）控制，设为 0 表示不限制；操作审计记录操作人、范围/数量与 job_id/progress_id，不记录 token 或搜索关键词原文。
+
 ## 变更顺序
 
 改变业务含义时，先修改后端服务和 Pydantic 契约，再修改前端 API 适配和页面渲染。不能先在页面中临时拼接规则，再把该规则复制到其他页面。

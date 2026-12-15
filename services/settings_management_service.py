@@ -62,6 +62,8 @@ _MANAGED_TOP_LEVEL_FIELDS = (
     "account_processing_concurrency",
     "worker_threads",
     "account_check_workers",
+    "account_batch_concurrency",
+    "account_check_batch_concurrency",
     "image_task_workers",
     "adaptive",
     "image_account_retry_enabled",
@@ -264,6 +266,8 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "account_processing_concurrency": _numeric_field_metadata("account_processing_concurrency"),
     "worker_threads": _numeric_field_metadata("worker_threads"),
     "account_check_workers": _numeric_field_metadata("account_check_workers"),
+    "account_batch_concurrency": _numeric_field_metadata("account_batch_concurrency"),
+    "account_check_batch_concurrency": _numeric_field_metadata("account_check_batch_concurrency"),
     "image_task_workers": _numeric_field_metadata("image_task_workers"),
     "adaptive.enabled": _field_metadata(True),
     "adaptive.mode": _field_metadata("auto", options=("auto", "manual")),
@@ -610,6 +614,14 @@ class SettingsManagementService:
             account_check_workers=normalize_integer_setting(
                 "account_check_workers",
                 effective.get("account_check_workers"),
+            ),
+            account_batch_concurrency=normalize_integer_setting(
+                "account_batch_concurrency",
+                effective.get("account_batch_concurrency"),
+            ),
+            account_check_batch_concurrency=normalize_integer_setting(
+                "account_check_batch_concurrency",
+                effective.get("account_check_batch_concurrency"),
             ),
             image_task_workers=normalize_integer_setting(
                 "image_task_workers",

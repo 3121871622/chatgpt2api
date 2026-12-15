@@ -83,6 +83,9 @@ class AccountSelectionScope(BaseModel):
     account_ids: list[str] = Field(default_factory=list)
     excluded_account_ids: list[str] = Field(default_factory=list)
     keyword: str = ""
+    # 默认不扫描 access_token（JWT 级长字符串逐账号 .lower() 会把 8k 池的
+    # 关键词/状态筛选拖到秒级）；需要按 Token 搜索时显式传 true。
+    search_token: bool = False
     status: str = "all"
     group_id: str = "all"
     credential: str = "all"
@@ -150,6 +153,8 @@ class AccountExportRequest(BaseModel):
     account_ids: list[str] = Field(default_factory=list)
     access_tokens: list[str] = Field(default_factory=list)
     format: Literal["json", "zip", "txt"] = "json"
+    # 显式字段集；None 保持旧行为（json=full，zip=compact，txt 仅 Token）。
+    fields: Literal["full", "compact"] | None = None
     selection: AccountSelectionScope | None = None
 
 
@@ -312,13 +317,44 @@ def _invalidate_account_group_cache() -> None:
     _ACCOUNT_GROUP_CACHE["at"] = 0.0
 
 
-def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
-    """Credential health matrix over the whole pool.
+_CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS = 5.0
+# (service, (store_version, account_count, store_identity), cached_at, scan payload)
+# The whole-pool scan is O(pool) (~0.7s for 8k accounts) and the account page
+# polls it next to the list request.  A short TTL collapses bursts; store_version
+# makes account mutations invalidate immediately instead of serving stale counts.
+_CREDENTIAL_SUMMARY_CACHE: tuple[Any, tuple[int, int, int], float, dict[str, Any]] | None = None
 
-    ``usable``      AT 未失效（还能请求；RT 失效只影响续期）
-    ``recoverable`` AT 已失效但 RT 可用（下轮刷新即可恢复）
-    ``unavailable`` AT 已失效且 RT 失效/缺失（彻底不可用）
+
+def _invalidate_credential_summary_cache() -> None:
+    global _CREDENTIAL_SUMMARY_CACHE
+    _CREDENTIAL_SUMMARY_CACHE = None
+
+
+def _credential_summary_store_key() -> tuple[int, int, int] | None:
+    """Cache key derived from the account store; None when unsupported.
+
+    Test doubles that only implement ``iter_account_records`` bypass the cache
+    entirely, so they always observe their current records.
     """
+    version_getter = getattr(account_service, "store_version", None)
+    if not callable(version_getter):
+        return None
+    try:
+        version = int(version_getter())
+    except Exception:
+        return None
+    count_getter = getattr(account_service, "account_count", None)
+    try:
+        count = int(count_getter()) if callable(count_getter) else -1
+    except Exception:
+        count = -1
+    store = getattr(account_service, "_accounts", None)
+    store_identity = id(store) if store is not None else -1
+    return version, count, store_identity
+
+
+def _scan_credential_summary() -> dict[str, Any]:
+    """Credential health matrix over the whole pool (raw scan, no cache)."""
     availability = {"usable": 0, "recoverable": 0, "unavailable": 0}
     access_counts = {"valid": 0, "expiring": 0, "invalid": 0}
     refresh_counts = {"valid": 0, "missing": 0, "invalid": 0}
@@ -344,17 +380,63 @@ def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
             token = str(account.get("access_token") or "").strip()
             if token:
                 cleanup_tokens.append(token)
-    payload: dict[str, Any] = {
+    return {
         "total": total,
         "availability": availability,
         "access": access_counts,
         "refresh": refresh_counts,
         "matrix": matrix,
         "cleanup_candidates": len(cleanup_tokens),
+        "cleanup_tokens": cleanup_tokens,
+    }
+
+
+def _credential_summary_payload(
+    scan: dict[str, Any],
+    *,
+    include_tokens: bool,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "total": scan["total"],
+        "availability": dict(scan["availability"]),
+        "access": dict(scan["access"]),
+        "refresh": dict(scan["refresh"]),
+        "matrix": dict(scan["matrix"]),
+        "cleanup_candidates": scan["cleanup_candidates"],
     }
     if include_tokens:
-        payload["cleanup_tokens"] = cleanup_tokens
+        payload["cleanup_tokens"] = list(scan.get("cleanup_tokens") or [])
     return payload
+
+
+def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
+    """Credential health matrix over the whole pool.
+
+    ``usable``      AT 未失效（还能请求；RT 失效只影响续期）
+    ``recoverable`` AT 已失效但 RT 可用（下轮刷新即可恢复）
+    ``unavailable`` AT 已失效且 RT 失效/缺失（彻底不可用）
+
+    Results are cached for 5s and invalidated as soon as the account store
+    version changes (import/delete/update/refresh/snapshot reload).  Callers get
+    a fresh copy so mutating the response cannot corrupt the cached scan.
+    """
+    global _CREDENTIAL_SUMMARY_CACHE
+    cache_key = _credential_summary_store_key()
+    now = time.monotonic()
+    cached = _CREDENTIAL_SUMMARY_CACHE
+    if (
+        cache_key is not None
+        and cached is not None
+        and cached[0] is account_service
+        and cached[1] == cache_key
+        and now - cached[2] < _CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS
+    ):
+        scan = cached[3]
+    else:
+        scan = _scan_credential_summary()
+        if cache_key is not None:
+            _CREDENTIAL_SUMMARY_CACHE = (account_service, cache_key, now, scan)
+    return _credential_summary_payload(scan, include_tokens=include_tokens)
 
 
 CREDENTIAL_CLEANUP_ID_LIMIT = 5_000
@@ -609,6 +691,30 @@ def _get_account_by_token_identity(access_token: str) -> dict[str, Any] | None:
     return account_service.get_account(access_token)
 
 
+def _accounts_for_tokens(tokens: list[str]) -> dict[str, dict[str, Any] | None]:
+    """Resolve many tokens without one global account-lock acquisition per token."""
+    reader = getattr(account_service, "accounts_for_tokens", None)
+    if callable(reader):
+        return reader(tokens)
+    return {
+        token: account_service.get_account(token)
+        for token in _unique_tokens(tokens)
+    }
+
+
+def _accounts_for_token_identities(
+    tokens: list[str],
+) -> dict[str, dict[str, Any] | None]:
+    """Batch version of ``_get_account_by_token_identity`` for import/export."""
+    reader = getattr(account_service, "accounts_for_token_identities", None)
+    if callable(reader):
+        return reader(tokens)
+    return {
+        token: _get_account_by_token_identity(token)
+        for token in _unique_tokens(tokens)
+    }
+
+
 def _accounts_by_id() -> dict[str, dict[str, Any]]:
     return {
         account_id: account
@@ -653,8 +759,10 @@ def _resolve_account_targets(
             else:
                 missing_ids.append(account_id)
 
-    for token in _unique_tokens(legacy_tokens or []):
-        account = account_service.get_account(token)
+    legacy_token_list = _unique_tokens(legacy_tokens or [])
+    legacy_accounts = _accounts_for_tokens(legacy_token_list) if legacy_token_list else {}
+    for token in legacy_token_list:
+        account = legacy_accounts.get(token)
         if account is None:
             continue
         tokens.append(_clean_text(account.get("access_token")) or token)
@@ -678,10 +786,11 @@ def _account_targets(
         legacy_tokens: list[str] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     tokens, _resolved_ids, missing_ids = _resolve_account_targets(account_ids, legacy_tokens)
+    accounts = _accounts_for_tokens(tokens)
     targets: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
     for token in tokens:
-        account = account_service.get_account(token)
+        account = accounts.get(token)
         account_id = _clean_text((account or {}).get("management_id"))
         current_token = _clean_text((account or {}).get("access_token")) or token
         if not account_id or account_id in seen_ids:
@@ -732,8 +841,11 @@ def _selected_refresh_context(
     id_by_token_hint = _refresh_error_id_map(targets)
     sensitive_values = list(access_tokens)
     proxy_values: list[str] = []
+    # One snapshot instead of get_account() per target: the account page may
+    # select the whole 8k pool, and each get_account() acquires the global lock.
+    accounts = _accounts_for_tokens(access_tokens)
     for token, _account_id in targets:
-        account = account_service.get_account(token) or {}
+        account = accounts.get(token) or {}
         for key in ("refresh_token", "id_token"):
             value = _clean_text(account.get(key))
             if value:
@@ -847,11 +959,13 @@ def _account_operation_labels(
     labels: dict[str, str] = {}
     # Large batches only publish a bounded number of events, so resolving a
     # label for every account is wasted work (and a lock per account).
-    for token, account_id in targets[:MUTATION_EVENT_LIMIT]:
+    limited_targets = targets[:MUTATION_EVENT_LIMIT]
+    accounts = _accounts_for_tokens([token for token, _account_id in limited_targets])
+    for token, account_id in limited_targets:
         normalized_id = _clean_text(account_id)
         if not normalized_id:
             continue
-        account = account_service.get_account(token) or {}
+        account = accounts.get(token) or {}
         labels[normalized_id] = _clean_text(account.get("email")) or normalized_id
     return labels
 
@@ -1097,10 +1211,11 @@ def _publish_account_mutation_progress(
         for event in events
         if isinstance(event, dict) and _clean_text(event.get("account_id"))
     }
+    account_snapshots = _accounts_for_tokens([token for token, _account_id in targets])
     for token, account_id in targets:
         event = events_by_id.get(account_id, {})
         event_status = _clean_text(event.get("status")) or "info"
-        account = account_service.get_account(token) or {
+        account = account_snapshots.get(token) or {
             "management_id": account_id,
             "email": labels.get(account_id, account_id),
             "status": "异常" if event_status == "failed" else "正常",
@@ -1214,20 +1329,37 @@ def _status_matches_filter(account: dict[str, Any], status_filter: str) -> bool:
     return status == expected if expected else status.lower() == status_filter
 
 
-def _account_matches_keyword(account: dict[str, Any], keyword: str) -> bool:
+def _account_matches_keyword(
+    account: dict[str, Any],
+    keyword: str,
+    *,
+    search_token: bool = False,
+) -> bool:
+    """Keyword match for the account list / selection filter.
+
+    Short identity and metadata fields come first.  ``access_token`` is only
+    scanned when the caller explicitly asks for ``search_token=true``: JWT-sized
+    tokens need a full ``.lower()`` per account, which made keyword/status
+    listing tail latency seconds on an 8k pool.
+    """
     needle = keyword.strip().lower()
     if not needle:
         return True
-    fields = (
-        account.get("access_token"),
+    fields: tuple[Any, ...] = (
         account.get("email"),
+        account.get("management_id"),
+        account.get("display_name"),
         account.get("user_id"),
+        account.get("account_id"),
         account.get("type"),
+        account.get("plan_type"),
         account.get("source_type"),
         account.get("status"),
         account.get("proxy"),
         account.get("group_id"),
     )
+    if search_token:
+        fields = (*fields, account.get("access_token"))
     return any(needle in _clean_text(value).lower() for value in fields)
 
 
@@ -1243,7 +1375,12 @@ def _account_matches_group(account: dict[str, Any], group_id: str) -> bool:
 
 def _account_credential_bucket(account: dict[str, Any]) -> tuple[str, str]:
     """(availability, refresh_status) for filtering by credential health."""
-    projection = project_upstream_credential_availability(
+    projection = _account_credential_projection(account)
+    return projection.status, projection.refresh_status
+
+
+def _account_credential_projection(account: dict[str, Any]) -> Any:
+    return project_upstream_credential_availability(
         str(account.get("access_token") or ""),
         str(account.get("refresh_token") or ""),
         access_confirmed_invalid=(
@@ -1251,16 +1388,20 @@ def _account_credential_bucket(account: dict[str, Any]) -> tuple[str, str]:
         ),
         refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
     )
-    return projection.status, projection.refresh_status
 
 
 def _credential_matches_filter(account: dict[str, Any], credential: str) -> bool:
     normalized = str(credential or "").strip().lower()
     if normalized in {"", "all"}:
         return True
-    availability, refresh_status = _account_credential_bucket(account)
+    projection = _account_credential_projection(account)
+    availability = projection.status
+    refresh_status = projection.refresh_status
     if normalized in {"usable", "recoverable", "unavailable"}:
         return availability == normalized
+    if normalized == "at_expiring":
+        # Same definition as credential-summary's access.expiring bucket.
+        return projection.access.status == "expiring"
     if normalized == "rt_missing":
         return refresh_status == "missing"
     if normalized == "rt_invalid":
@@ -1279,9 +1420,10 @@ def _account_matches_filters(
         status: str,
         group_id: str,
         credential: str = "all",
+        search_token: bool = False,
 ) -> bool:
     return (
-        _account_matches_keyword(account, keyword)
+        _account_matches_keyword(account, keyword, search_token=search_token)
         and _status_matches_filter(account, status)
         and _account_matches_group(account, group_id)
         and _credential_matches_filter(account, credential)
@@ -1295,6 +1437,7 @@ def _filtered_accounts(
         status: str,
         group_id: str,
         credential: str = "all",
+        search_token: bool = False,
 ) -> list[dict[str, Any]]:
     return [
         account
@@ -1305,6 +1448,7 @@ def _filtered_accounts(
             status=status,
             group_id=group_id,
             credential=credential,
+            search_token=search_token,
         )
     ]
 
@@ -1322,6 +1466,7 @@ def _account_selection_members(
             status=selection.status,
             group_id=selection.group_id,
             credential=selection.credential,
+            search_token=selection.search_token,
         )
 
     members: list[tuple[str, str]] = []
@@ -1363,6 +1508,62 @@ def _account_selection_targets(
         if account_id not in excluded_ids
     ]
     return targets, []
+
+
+def _audit_actor(identity: dict[str, Any] | None) -> str:
+    """Human-readable operator label for audit entries (never a token/key)."""
+    item = identity or {}
+    account_id = _clean_text(item.get("id"))
+    name = _clean_text(item.get("name"))
+    # Keep the historical audit label for the bootstrap admin key ("admin"),
+    # which is also what every existing account.* entry records.
+    if account_id == "admin":
+        return "admin"
+    if name and account_id and name != account_id:
+        return f"{name} ({account_id})"[:80]
+    return (name or account_id or "admin")[:80]
+
+
+def _selection_audit_detail(
+    selection: AccountSelectionScope | None,
+    *,
+    account_ids: list[str] | None = None,
+    access_tokens: list[str] | None = None,
+    targets_count: int = 0,
+    missing_count: int = 0,
+    default_all: bool = False,
+) -> dict[str, Any]:
+    """Auditable selection summary: scope + counts, never keyword/token text.
+
+    Operators can paste a token into the keyword box, so the audit log records
+    only whether a keyword was present, not its value.
+    """
+    legacy_ids = list(account_ids or [])
+    legacy_tokens = list(access_tokens or [])
+    if selection is None:
+        mode = "all" if default_all and not legacy_ids and not legacy_tokens else "explicit"
+    else:
+        mode = selection.mode
+    detail: dict[str, Any] = {
+        "mode": mode,
+        "targets": max(0, int(targets_count)),
+        "missing": max(0, int(missing_count)),
+    }
+    if mode == "explicit":
+        selected_ids = list(selection.account_ids) if selection is not None else []
+        detail["requested"] = len(selected_ids) + len(legacy_ids) + len(legacy_tokens)
+    else:
+        detail["requested"] = detail["targets"] + detail["missing"]
+        excluded = list(selection.excluded_account_ids) if selection is not None else []
+        if excluded:
+            detail["excluded"] = len(excluded)
+    if selection is not None and mode == "filter":
+        detail["filter_status"] = selection.status
+        detail["filter_group_id"] = selection.group_id
+        detail["filter_credential"] = selection.credential
+        detail["filter_search_token"] = bool(selection.search_token)
+        detail["keyword_present"] = bool(_clean_text(selection.keyword))
+    return detail
 
 
 def _account_selection_preview(selection: AccountSelectionScope) -> dict[str, Any]:
@@ -1410,6 +1611,7 @@ def _accounts_page(
         status: str,
         group_id: str,
         credential: str = "all",
+        search_token: bool = False,
 ) -> dict[str, Any]:
     """Project one page without copying the whole account pool.
 
@@ -1449,6 +1651,7 @@ def _accounts_page(
             status=status,
             group_id=group_id,
             credential=credential,
+            search_token=search_token,
         ):
             continue
         if start <= total < end:
@@ -1612,11 +1815,21 @@ def create_router() -> APIRouter:
             page: int = Query(default=1, ge=1),
             page_size: int = Query(default=500, ge=1, le=10000),
             keyword: str = "",
+            search_token: bool = Query(default=False),
             status: str = "all",
             group_id: str = "all",
             credential: str = "all",
             authorization: str | None = Header(default=None),
     ):
+        """List accounts with filters.
+
+        ``keyword`` matches short fields (email / management_id / display_name /
+        user_id / account_id / plan / source / status / group / proxy) by
+        default.  Pass ``search_token=true`` to also scan ``access_token``; it is
+        opt-in because a JWT-sized token needs a full lowercase scan per account.
+        ``credential`` accepts the summary buckets plus ``at_expiring`` (same
+        semantics as ``credential-summary.access.expiring``).
+        """
         require_admin(authorization)
         # Projection does pool-scale work: keep it off the event loop so page
         # reads never block concurrent API traffic.
@@ -1625,6 +1838,7 @@ def create_router() -> APIRouter:
             page=page,
             page_size=page_size,
             keyword=keyword,
+            search_token=search_token,
             status=status,
             group_id=group_id,
             credential=credential,
@@ -1858,7 +2072,8 @@ def create_router() -> APIRouter:
 
     @router.post("/api/accounts")
     async def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):
-        require_admin(authorization)
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
         target_group_id = _target_account_group_id(body.target_group_id)
         account_payloads = [
             {**item, **({"group_id": target_group_id} if target_group_id is not None else {})}
@@ -1916,8 +2131,12 @@ def create_router() -> APIRouter:
         targets: list[tuple[str, str]] = []
         sensitive_values = list(tokens)
         proxy_values: list[str] = []
+        # One identity snapshot for the whole import.  Calling
+        # get_account_by_token_identity() per token took the global account lock
+        # once per account even when sync_after_import=false.
+        identity_accounts = _accounts_for_token_identities(tokens)
         for token in tokens:
-            account = _get_account_by_token_identity(token)
+            account = identity_accounts.get(token)
             account_id = _clean_text((account or {}).get("management_id"))
             active_token = _clean_text((account or {}).get("access_token")) or token
             if account_id:
@@ -1940,9 +2159,11 @@ def create_router() -> APIRouter:
         if not sync_after_import:
             updated_ids = [account_id for _token, account_id in targets]
             labels = _account_operation_labels(targets)
+            added = max(0, int(result.get("added") or 0))
+            skipped = max(0, int(result.get("skipped") or 0))
             payload = _account_mutation_response(
-                added=max(0, int(result.get("added") or 0)),
-                skipped=max(0, int(result.get("skipped") or 0)),
+                added=added,
+                skipped=skipped,
                 synced=0,
                 updated_ids=updated_ids,
                 events=_account_mutation_events(
@@ -1955,6 +2176,22 @@ def create_router() -> APIRouter:
             )
             if body.sync_after_import is None and body.refresh is not None:
                 payload["refreshed"] = payload["synced"]
+            audit_service.record(
+                "account.import",
+                actor=actor,
+                target=f"{added} 个账号",
+                detail={
+                    "requested": len(tokens),
+                    "added": added,
+                    "skipped": skipped,
+                    "synced": 0,
+                    "updated": len(updated_ids),
+                    "removed": 0,
+                    "sync_after_import": False,
+                    "target_group_id": target_group_id or "",
+                    "restore": bool(body.restore),
+                },
+            )
             return payload
 
         refresh_result = await run_in_threadpool(
@@ -1971,10 +2208,13 @@ def create_router() -> APIRouter:
             proxy_values=proxy_values,
         )
         labels = _account_operation_labels(targets)
+        added = max(0, int(result.get("added") or 0))
+        skipped = max(0, int(result.get("skipped") or 0))
+        synced = max(0, int(refresh_result.get("synced") or 0))
         payload = _account_mutation_response(
-            added=max(0, int(result.get("added") or 0)),
-            skipped=max(0, int(result.get("skipped") or 0)),
-            synced=max(0, int(refresh_result.get("synced") or 0)),
+            added=added,
+            skipped=skipped,
+            synced=synced,
             updated_ids=updated_ids,
             removed_ids=removed_ids,
             errors=sanitized_errors,
@@ -1991,6 +2231,22 @@ def create_router() -> APIRouter:
         )
         if body.sync_after_import is None and body.refresh is not None:
             payload["refreshed"] = payload["synced"]
+        audit_service.record(
+            "account.import",
+            actor=actor,
+            target=f"{added} 个账号",
+            detail={
+                "requested": len(tokens),
+                "added": added,
+                "skipped": skipped,
+                "synced": synced,
+                "updated": len(updated_ids),
+                "removed": len(removed_ids),
+                "sync_after_import": True,
+                "target_group_id": target_group_id or "",
+                "restore": bool(body.restore),
+            },
+        )
         return payload
 
     @router.delete("/api/accounts")
@@ -2096,10 +2352,11 @@ def create_router() -> APIRouter:
         if not requested_ids and not legacy_tokens:
             raise HTTPException(status_code=400, detail={"error": "account_ids is required"})
         targets, missing_ids = _account_targets(requested_ids, legacy_tokens)
+        target_accounts = _accounts_for_tokens([token for token, _account_id in targets])
         abnormal_targets = [
             (token, account_id)
             for token, account_id in targets
-            if _status_matches_filter(account_service.get_account(token) or {}, "abnormal")
+            if _status_matches_filter(target_accounts.get(token) or {}, "abnormal")
         ]
         labels = _account_operation_labels(abnormal_targets)
         removed_ids: list[str] = []
@@ -2142,8 +2399,13 @@ def create_router() -> APIRouter:
         body: AccountOperationRequest,
         authorization: str | None = Header(default=None),
     ):
-        """Force RT-to-AT exchange only; no account metadata or quota request."""
-        require_admin(authorization)
+        """Force RT-to-AT exchange only; no account metadata or quota request.
+
+        The job is capped at ``account_batch_concurrency`` active tokens so a
+        whole-pool refresh cannot occupy every queue worker on the global lock.
+        """
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
         targets, missing_ids = _account_selection_targets(
             body.selection,
             body.account_ids,
@@ -2249,16 +2511,35 @@ def create_router() -> APIRouter:
             account_service.finish_refresh_progress(progress_id, result)
 
         try:
+            max_active = config.account_batch_concurrency
             job = job_queue().submit(
                 kind=KIND_REFRESH,
                 tokens=access_tokens,
                 worker=run_refresh,
                 label="批量刷新 AT",
                 on_finish=finish_refresh,
+                max_active=max_active,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=429, detail={"error": str(exc)}) from exc
         account_service.attach_refresh_progress_job(progress_id, job["job_id"])
+        audit_service.record(
+            "account.refresh_access_token",
+            actor=actor,
+            target=f"{len(target_ids)} 个账号",
+            detail={
+                **_selection_audit_detail(
+                    body.selection,
+                    account_ids=body.account_ids,
+                    access_tokens=body.access_tokens,
+                    targets_count=len(target_ids),
+                    missing_count=len(missing_ids),
+                ),
+                "job_id": job["job_id"],
+                "progress_id": progress_id,
+                "max_active": max_active,
+            },
+        )
         return {
             "progress_id": progress_id,
             "job_id": job["job_id"],
@@ -2275,8 +2556,10 @@ def create_router() -> APIRouter:
         """Synchronize remote account metadata and image quota.
 
         The /refresh path remains as a compatibility alias for existing clients.
+        The job is capped at ``account_batch_concurrency`` active tokens.
         """
-        require_admin(authorization)
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
         targets, missing_ids = _account_selection_targets(
             body.selection,
             body.account_ids,
@@ -2381,16 +2664,36 @@ def create_router() -> APIRouter:
             account_service.finish_refresh_progress(progress_id, result)
 
         try:
+            max_active = config.account_batch_concurrency
             job = job_queue().submit(
                 kind=KIND_SYNC,
                 tokens=access_tokens,
                 worker=run_sync,
                 label="批量同步账号与额度",
                 on_finish=finish_sync,
+                max_active=max_active,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=429, detail={"error": str(exc)}) from exc
         account_service.attach_refresh_progress_job(progress_id, job["job_id"])
+        audit_service.record(
+            "account.sync",
+            actor=actor,
+            target=f"{len(target_ids)} 个账号",
+            detail={
+                **_selection_audit_detail(
+                    body.selection,
+                    account_ids=body.account_ids,
+                    access_tokens=body.access_tokens,
+                    targets_count=len(target_ids),
+                    missing_count=len(missing_ids),
+                    default_all=True,
+                ),
+                "job_id": job["job_id"],
+                "progress_id": progress_id,
+                "max_active": max_active,
+            },
+        )
 
         return {
             "progress_id": progress_id,
@@ -2457,8 +2760,13 @@ def create_router() -> APIRouter:
         Detection used to allocate one future per selected account inside a
         throw-away thread pool.  A million-account sweep now enqueues tokens in
         one lane and is executed by the governor-sized worker pool.
+
+        Active tokens are capped at ``account_check_batch_concurrency`` so a
+        detection sweep cannot occupy every worker and starve foreground reads
+        on the global account lock.
         """
-        require_admin(authorization)
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
         if body.selection is None and not body.account_ids and not body.access_tokens:
             # An empty request used to mean "all accounts", so a malformed
             # client call could enqueue an 8,000-account remote sweep.
@@ -2572,16 +2880,36 @@ def create_router() -> APIRouter:
             account_service.finish_refresh_progress(progress_id, result)
 
         try:
+            max_active = config.account_check_batch_concurrency
             job = job_queue().submit(
                 kind=KIND_CHECK,
                 tokens=access_tokens,
                 worker=run_check,
                 label="批量账号检测",
                 on_finish=finish_check,
+                max_active=max_active,
             )
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=429, detail={"error": str(exc)}) from exc
         account_service.attach_refresh_progress_job(progress_id, job["job_id"])
+        audit_service.record(
+            "account.check",
+            actor=actor,
+            target=f"{len(target_ids)} 个账号",
+            detail={
+                **_selection_audit_detail(
+                    body.selection,
+                    account_ids=body.account_ids,
+                    access_tokens=body.access_tokens,
+                    targets_count=len(target_ids),
+                    missing_count=len(missing_ids),
+                    default_all=True,
+                ),
+                "job_id": job["job_id"],
+                "progress_id": progress_id,
+                "max_active": max_active,
+            },
+        )
 
         return {
             "progress_id": progress_id,
@@ -2637,18 +2965,36 @@ def create_router() -> APIRouter:
 
     @router.post("/api/accounts/export")
     async def export_accounts(body: AccountExportRequest, authorization: str | None = Header(default=None)):
-        require_admin(authorization)
-        targets, missing_ids = _account_selection_targets(
+        """Export selected accounts as JSON / ZIP / TXT.
+
+        TXT takes the lightweight token-only path (``build_export_tokens``) and
+        never materialises full account rows.  JSON defaults to ``fields=full``
+        and ZIP to ``fields=compact`` (the pre-1.9.54 behaviour); callers may
+        override either with ``fields=full|compact``.  ZIP returns one
+        ``<account>.json`` per exported account and an attachment filename.
+        Pool-scale construction, zipping and JSON serialisation run off the
+        event loop.
+        """
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
+        targets, missing_ids = await run_in_threadpool(
+            _account_selection_targets,
             body.selection,
             body.account_ids,
             body.access_tokens,
             default_all=True,
         )
-        missing_legacy_tokens = [
-            token
-            for token in _unique_tokens(body.access_tokens)
-            if _get_account_by_token_identity(token) is None
-        ]
+        legacy_tokens = _unique_tokens(body.access_tokens)
+        if legacy_tokens:
+            legacy_accounts = await run_in_threadpool(
+                _accounts_for_token_identities,
+                legacy_tokens,
+            )
+            missing_legacy_tokens = [
+                token for token in legacy_tokens if legacy_accounts.get(token) is None
+            ]
+        else:
+            missing_legacy_tokens = []
         if missing_ids or missing_legacy_tokens:
             raise HTTPException(
                 status_code=400,
@@ -2670,18 +3016,62 @@ def create_router() -> APIRouter:
         if not targets:
             raise HTTPException(status_code=400, detail={"error": "no valid accounts selected"})
         access_tokens = [token for token, _account_id in targets]
-        items = account_service.build_export_items(
+        resolved_fields = body.fields or ("compact" if body.format == "zip" else "full")
+        selection_detail = _selection_audit_detail(
+            body.selection,
+            account_ids=body.account_ids,
+            access_tokens=body.access_tokens,
+            targets_count=len(targets),
+            missing_count=len(missing_ids),
+            default_all=True,
+        )
+
+        def _audit_export(*, exported: int, fields_used: str) -> None:
+            audit_service.record(
+                "account.export",
+                actor=actor,
+                target=f"{exported} 个账号",
+                detail={
+                    **selection_detail,
+                    "format": body.format,
+                    "fields": fields_used,
+                    "exported": exported,
+                },
+            )
+
+        timestamp = _download_timestamp()
+        if body.format == "txt":
+            exported_tokens = await run_in_threadpool(
+                account_service.build_export_tokens,
+                access_tokens,
+            )
+            if not exported_tokens:
+                raise HTTPException(status_code=400, detail={"error": "没有可导出的账号"})
+            summary = _account_export_summary(len(targets), len(exported_tokens))
+            content = "\n".join(exported_tokens) + "\n"
+            _audit_export(exported=len(exported_tokens), fields_used="token")
+            return Response(
+                content,
+                media_type="text/plain; charset=utf-8",
+                headers={
+                    **_account_export_headers(summary),
+                    "Content-Disposition": f'attachment; filename="codex-access-tokens-{timestamp}.txt"',
+                },
+            )
+
+        items = await run_in_threadpool(
+            account_service.build_export_items,
             access_tokens,
-            full=body.format != "zip",
+            full=resolved_fields == "full",
         )
         if not items:
             raise HTTPException(status_code=400, detail={"error": "没有可导出的账号"})
         summary = _account_export_summary(len(targets), len(items))
         export_headers = _account_export_headers(summary)
 
-        timestamp = _download_timestamp()
         if body.format == "zip":
-            content = _account_zip_bytes(items)
+            content = await run_in_threadpool(_account_zip_bytes, items)
+            _audit_export(exported=len(items), fields_used=resolved_fields)
             return Response(
                 content,
                 media_type="application/zip",
@@ -2691,20 +3081,13 @@ def create_router() -> APIRouter:
                 },
             )
 
-        if body.format == "txt":
-            content = "\n".join(str(item.get("access_token") or "") for item in items) + "\n"
-            return Response(
-                content,
-                media_type="text/plain; charset=utf-8",
-                headers={
-                    **export_headers,
-                    "Content-Disposition": f'attachment; filename="codex-access-tokens-{timestamp}.txt"',
-                },
-            )
-
         payload: dict[str, Any] | list[dict[str, Any]] = items[0] if len(items) == 1 else items
+        serialized = await run_in_threadpool(
+            lambda: json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        )
+        _audit_export(exported=len(items), fields_used=resolved_fields)
         return Response(
-            json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+            serialized,
             media_type="application/json",
             headers={
                 **export_headers,
@@ -2893,7 +3276,8 @@ def create_router() -> APIRouter:
         }
     @router.post("/api/accounts/group")
     async def bind_accounts_group(body: AccountGroupBindRequest, authorization: str | None = Header(default=None)):
-        require_admin(authorization)
+        identity = require_admin(authorization)
+        actor = _audit_actor(identity)
         if not body.selection and not body.account_ids and not body.access_tokens:
             raise HTTPException(status_code=400, detail={"error": "account_ids is required"})
         group_id = "" if body.group_id.strip() == "__ungrouped__" else _account_group_id(body.group_id)
@@ -2925,6 +3309,23 @@ def create_router() -> APIRouter:
             *missing_ids,
             *removed_ids,
         ])
+        audit_service.record(
+            "account.group_bind",
+            actor=actor,
+            target=f"{len(updated_ids)} 个账号",
+            detail={
+                **_selection_audit_detail(
+                    body.selection,
+                    account_ids=body.account_ids,
+                    access_tokens=body.access_tokens,
+                    targets_count=len(targets),
+                    missing_count=len(missing_ids),
+                ),
+                "group_id": group_id,
+                "updated": len(updated_ids),
+                "removed": len(removed_ids),
+            },
+        )
         return {
             "group_id": group_id,
             **_account_group_payload(),

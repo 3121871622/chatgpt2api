@@ -3,6 +3,7 @@ import type { Ref } from 'vue'
 import {
   accountsApi,
   cancelAccountJob,
+  isAccountOperationAbortError,
   updateMemoryWithProgress,
   type AccountGroup,
   type AccountOperationProgress,
@@ -13,6 +14,8 @@ import type { ProxyGroup } from '@/api/proxy'
 import { useConfirmDialog } from '@/composables/useConfirmDialog'
 import { useToast } from '@/composables/useToast'
 import type { useAccountBulkProgressRuntime } from './accountBulkProgressRuntime'
+import type { AccountDeleteConfirmRequest } from './accountDeleteConfirmRuntime'
+import type { AccountSelectionDescription } from './accountSelectionPresentation'
 
 export type AccountBulkAction =
   | 'sync'
@@ -51,6 +54,14 @@ type AccountBulkActionsRuntimeOptions = {
   loadData: (options?: { silentErrorToast?: boolean }) => Promise<void>
   reconcileSelection: () => Promise<boolean>
   applyAccountGroupsPayload: (response: { groups?: AccountGroup[]; proxy_groups?: ProxyGroup[] }) => void
+  describeSelection: (context: {
+    useSelectionScope: boolean
+    scopeMode: AccountSelectionScope['mode']
+    targetCount: number
+    targetIds: readonly string[]
+    labels?: Readonly<Record<string, string>>
+  }) => AccountSelectionDescription
+  requestDeleteConfirmation: (request: AccountDeleteConfirmRequest) => Promise<boolean>
 }
 
 function uniqueIds(ids: readonly string[]) {
@@ -94,10 +105,13 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     useSelectionScope: boolean,
   ) {
     const meta = credentialActionMeta(action)
+    const scopeLabel = useSelectionScope && 'mode' in target
+      ? (target.mode === 'all' ? '全部账号' : '当前筛选下全部账号')
+      : ''
     const confirmed = await confirmDialog.ask({
       title: meta.title,
-      message: useSelectionScope
-        ? `即将${meta.verb}当前筛选条件下选中的 ${targetCount} 个账号，是否继续？`
+      message: scopeLabel
+        ? `即将${meta.verb}${scopeLabel} ${targetCount} 个账号，是否继续？`
         : `即将${meta.verb} ${targetCount} 个账号，后端会按账号批量任务并发执行。是否继续？`,
       confirmText: `开始${meta.verb}`,
       cancelText: '取消',
@@ -105,6 +119,7 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     if (!confirmed) return
 
     await options.bulkProgress.start(meta.title, targetCount, meta.kind, { stoppable: true })
+    const pollController = options.bulkProgress.beginPolling()
 
     try {
       const request = action === 'sync'
@@ -120,7 +135,10 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
           processed: Math.min(reportedTotal, Number(progress.processed || 0)),
           done: false,
         })
-      }, targetCount)
+      }, targetCount, {
+        signal: pollController.signal,
+        onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+      })
 
       const progress = result.progress
       const operationResult = progress?.result
@@ -132,19 +150,23 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
         total: Number(progress?.total || targetCount),
         processed: Number(progress?.processed || progress?.total || targetCount),
       })
+      options.bulkProgress.clearOperation()
       const completedIds = uniqueIds([...updatedIds, ...removedIds])
       if (useSelectionScope) options.accountSelection.clearSelection()
       else options.accountSelection.removeSelectedIds(completedIds)
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       options.bulkProgress.fail(
         targetCount,
         Number(options.bulkProgress.refreshProgress.value?.processed || 0),
         options.normalizeErrorMessage(error),
       )
+      options.bulkProgress.clearOperation()
       options.setError(`${meta.title}失败`, error, false)
       await options.loadData({ silentErrorToast: true })
     } finally {
+      options.bulkProgress.endPolling(pollController)
       options.bulkProgress.end()
     }
   }
@@ -156,10 +178,13 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     useSelectionScope: boolean,
   ) {
     const meta = memoryActionMeta(action)
+    const scopeLabel = useSelectionScope && 'mode' in target
+      ? (target.mode === 'all' ? '全部账号' : '当前筛选下全部账号')
+      : ''
     const confirmed = await confirmDialog.ask({
       title: meta.title,
-      message: useSelectionScope
-        ? `即将对当前筛选条件下选中的 ${targetCount} 个账号${meta.verb}，是否继续？`
+      message: scopeLabel
+        ? `即将对${scopeLabel} ${targetCount} 个账号${meta.verb}，是否继续？`
         : `即将对 ${targetCount} 个账号${meta.verb}，是否继续？`,
       confirmText: `开始${meta.verb}`,
       cancelText: '取消',
@@ -167,6 +192,7 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     if (!confirmed) return
 
     await options.bulkProgress.start(meta.title, targetCount, 'mutation', { stoppable: false })
+    const pollController = options.bulkProgress.beginPolling()
     try {
       const result = await updateMemoryWithProgress(
         target,
@@ -181,6 +207,10 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
           })
         },
         targetCount,
+        {
+          signal: pollController.signal,
+          onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+        },
       )
       const progress = result.progress
       if (!progress) throw new Error('账号操作响应缺少进度投影')
@@ -189,16 +219,20 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
         total: Number(progress.total || targetCount),
         processed: Number(progress.processed || progress.total || targetCount),
       })
+      options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       options.bulkProgress.fail(
         targetCount,
         Number(options.bulkProgress.refreshProgress.value?.processed || 0),
         options.normalizeErrorMessage(error),
       )
+      options.bulkProgress.clearOperation()
       options.setError(`${meta.title}失败`, error, false)
       await options.loadData({ silentErrorToast: true })
     } finally {
+      options.bulkProgress.endPolling(pollController)
       options.bulkProgress.end()
     }
   }
@@ -215,6 +249,9 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     const target: AccountSelectionTarget = useSelectionScope
       ? options.accountSelection.selectionScope.value
       : targetIds
+    const scopeMode: AccountSelectionScope['mode'] = useSelectionScope && 'mode' in target
+      ? target.mode
+      : 'explicit'
     if (!targetCount) {
       toast.warning('请先选择账号')
       return
@@ -230,18 +267,55 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     }
 
     const actionMeta = bulkActionMeta(action)
-    const isSingleDelete = action === 'delete' && !useSelectionScope && targetCount === 1
-    const confirmed = await confirmDialog.ask({
-      title: isSingleDelete ? '删除账号' : actionMeta.title,
-      message: isSingleDelete
-        ? `确认删除账号 ${accountLabel(targetIds[0], labels)} 吗？此操作不可恢复。`
-        : `确认对选中的 ${targetCount} 个账号执行该操作吗？`,
-      confirmText: actionMeta.confirmText,
-      cancelText: '取消',
-    })
+    const isSingleRowDelete = action === 'delete'
+      && !useSelectionScope
+      && Boolean(ids)
+      && targetCount === 1
+    let confirmed = false
+    if (isSingleRowDelete) {
+      confirmed = await confirmDialog.ask({
+        title: '删除账号',
+        message: `确认删除账号 ${accountLabel(targetIds[0], labels)} 吗？此操作不可恢复。`,
+        confirmText: actionMeta.confirmText,
+        cancelText: '取消',
+      })
+    } else if (action === 'delete') {
+      const description = options.describeSelection({
+        useSelectionScope,
+        scopeMode,
+        targetCount,
+        targetIds,
+        labels,
+      })
+      confirmed = await options.requestDeleteConfirmation({
+        title: targetCount === 1 ? '删除账号' : actionMeta.title,
+        targetCount,
+        scopeLabel: description.scopeLabel,
+        countText: description.countText,
+        filterSummary: description.filterSummary,
+        matchingText: description.matchingText,
+        pageText: description.pageText,
+        sampleLabels: description.sampleLabels,
+        strongConfirm: description.strongConfirm,
+        confirmText: actionMeta.confirmText,
+      })
+    } else {
+      const scopeLabel = useSelectionScope && 'mode' in target
+        ? (target.mode === 'all' ? '全部账号' : '当前筛选下全部账号')
+        : ''
+      confirmed = await confirmDialog.ask({
+        title: actionMeta.title,
+        message: scopeLabel
+          ? `确认对${scopeLabel} ${targetCount} 个账号执行该操作吗？`
+          : `确认对选中的 ${targetCount} 个账号执行该操作吗？`,
+        confirmText: actionMeta.confirmText,
+        cancelText: '取消',
+      })
+    }
     if (!confirmed) return
 
-    await options.bulkProgress.start(isSingleDelete ? '删除账号' : actionMeta.title, targetCount, 'mutation')
+    await options.bulkProgress.start(isSingleRowDelete ? '删除账号' : actionMeta.title, targetCount, 'mutation')
+    const pollController = options.bulkProgress.beginPolling()
     try {
       const request = action === 'disable'
         ? accountsApi.bulkDisable
@@ -252,6 +326,10 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
         target,
         (progress) => options.bulkProgress.update(progress),
         targetCount,
+        {
+          signal: pollController.signal,
+          onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+        },
       )
       const progress = response.progress
       const operationResult = progress?.result
@@ -260,18 +338,22 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
       const completedIds = uniqueIds([...updatedIds, ...removedIds])
       if (!progress) throw new Error('账号操作响应缺少进度投影')
       options.bulkProgress.finish(progress)
+      options.bulkProgress.clearOperation()
       if (useSelectionScope) options.accountSelection.clearSelection()
       else options.accountSelection.removeSelectedIds(completedIds)
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       options.bulkProgress.fail(
         targetCount,
         Number(options.bulkProgress.refreshProgress.value?.processed || 0),
         options.normalizeErrorMessage(error),
       )
+      options.bulkProgress.clearOperation()
       options.setError(`${actionMeta.title}失败`, error, false)
       await options.loadData({ silentErrorToast: true })
     } finally {
+      options.bulkProgress.endPolling(pollController)
       options.bulkProgress.end()
     }
   }
@@ -296,9 +378,14 @@ export function useAccountBulkActionsRuntime(options: AccountBulkActionsRuntimeO
     const groupName = nextGroupId
       ? options.accountGroups.value.find((group) => group.id === nextGroupId)?.name || nextGroupId
       : '未分组'
+    const scopeLabel = useSelectionScope && 'mode' in target
+      ? (target.mode === 'all' ? '全部账号' : '当前筛选下全部账号')
+      : ''
     const confirmed = await confirmDialog.ask({
       title: '批量绑定账号组',
-      message: `确认把选中的 ${targetCount} 个账号绑定到 ${groupName} 吗？`,
+      message: scopeLabel
+        ? `确认把${scopeLabel} ${targetCount} 个账号绑定到 ${groupName} 吗？`
+        : `确认把选中的 ${targetCount} 个账号绑定到 ${groupName} 吗？`,
       confirmText: '确认绑定',
       cancelText: '取消',
     })

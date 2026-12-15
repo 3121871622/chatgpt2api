@@ -377,14 +377,34 @@ class AccountMemoryService:
     def schedule_tokens(self, tokens: Iterable[str]) -> int:
         """Auto-disable memory for newly imported accounts (background, 10 workers)."""
         eligible: list[str] = []
+        candidates = [
+            normalized
+            for normalized in (str(token or "") for token in tokens)
+            if normalized and normalized.count(".") == 2
+        ]
+        if not candidates:
+            return 0
         with _SCHEDULED_LOCK:
-            for token in tokens:
-                normalized = str(token or "")
-                if not normalized or normalized.count(".") != 2:
-                    continue
-                if normalized in _SCHEDULED:
-                    continue
-                account = account_service.get_account(normalized) or {}
+            pending = [
+                normalized
+                for normalized in dict.fromkeys(candidates)
+                if normalized not in _SCHEDULED
+            ]
+            if not pending:
+                return 0
+            # Bulk imports add thousands of JWT-shaped tokens; resolving each
+            # one via get_account() took the global account lock once per token
+            # even though this is only a background memory-scheduling probe.
+            reader = getattr(account_service, "accounts_for_tokens", None)
+            if callable(reader):
+                snapshots = reader(pending)
+            else:
+                snapshots = {
+                    normalized: account_service.get_account(normalized)
+                    for normalized in pending
+                }
+            for normalized in pending:
+                account = snapshots.get(normalized) or {}
                 if str(account.get("memory_state") or "") == "disabled":
                     continue
                 _SCHEDULED.add(normalized)

@@ -12,9 +12,20 @@ is reloaded):
 
 A missing or empty GATEWAY_TOKEN means the client is disabled; every call
 returns None / False immediately without touching the network.
+
+Image-bed uploads (1.9.54) are delegated to the Go gateway by default once
+GATEWAY_TOKEN is configured, so the slow retryable HTTP push runs in Go:
+
+    QINGMENG_IMAGEBED_VIA_GATEWAY        "0" disables the delegation (default "1")
+    QINGMENG_IMAGEBED_GATEWAY_TIMEOUT_SECS  HTTP client timeout; default
+                                         upload timeout + 20s (320s for 300s)
+
+Any failure raises ``GatewayImagebedError``; the caller falls back to the
+existing Python image-bed client exactly once per upload attempt.
 """
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import threading
@@ -41,8 +52,11 @@ class _Config:
         self._refresh()
 
     def _refresh(self) -> None:
-        self._url = _env("GATEWAY_URL", "http://127.0.0.1:8081").rstrip("/")
-        self._token = _env("GATEWAY_TOKEN")
+        url = _env("GATEWAY_URL", "http://127.0.0.1:8081").rstrip("/")
+        token = _env("GATEWAY_TOKEN")
+        with self._lock:
+            self._url = url
+            self._token = token
 
     @property
     def url(self) -> str:
@@ -223,6 +237,190 @@ def release(token: str, *, limit: int = 1) -> bool:
 def stats() -> dict | None:
     """Return the gateway diagnostic snapshot, or None if unavailable."""
     return _get("/v1/stats")
+
+
+# ---------------------------------------------------------------------------
+# Image-bed upload delegation (1.9.54)
+# ---------------------------------------------------------------------------
+
+IMAGEBED_UPLOAD_PATH = "/v1/imagebed/upload"
+IMAGEBED_SWITCH_ENV = "QINGMENG_IMAGEBED_VIA_GATEWAY"
+IMAGEBED_GATEWAY_TIMEOUT_ENV = "QINGMENG_IMAGEBED_GATEWAY_TIMEOUT_SECS"
+IMAGEBED_DEFAULT_UPLOAD_TIMEOUT_SECS = 300.0
+IMAGEBED_GATEWAY_TIMEOUT_GRACE_SECS = 20.0
+IMAGEBED_GATEWAY_TIMEOUT_MIN_SECS = 0.1
+IMAGEBED_GATEWAY_TIMEOUT_MAX_SECS = 3600.0
+IMAGEBED_MAX_TIMEOUT_SECS = 600
+
+
+class GatewayImagebedError(RuntimeError):
+    """Raised when the Go gateway cannot complete an image-bed upload."""
+
+
+def _clean(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _as_int(value: object, default: int = 0) -> int:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        return default
+
+
+def _redact_secret(value: str, secret: str) -> str:
+    """Never let the image-bed token surface in a log line or error message."""
+    token = secret.strip()
+    if not token:
+        return value
+    return value.replace(token, "***")
+
+
+def imagebed_upload_enabled() -> bool:
+    """True when image-bed uploads should go through the Go gateway.
+
+    Defaults to ON once GATEWAY_TOKEN is configured (docker-entrypoint.sh only
+    starts the gateway in that case).  ``QINGMENG_IMAGEBED_VIA_GATEWAY=0``
+    restores the pure-Python upload path.  The environment is re-read on every
+    call so tests and runtime switches never stick to the import-time snapshot.
+    """
+    _cfg._refresh()
+    switch = _env(IMAGEBED_SWITCH_ENV, "1").lower()
+    if switch in {"0", "false", "no", "off"}:
+        return False
+    return _cfg.enabled and bool(_cfg.url)
+
+
+def _imagebed_gateway_timeout(timeout_secs: object) -> float:
+    override = _env(IMAGEBED_GATEWAY_TIMEOUT_ENV)
+    if override:
+        try:
+            value = float(override)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return max(
+                IMAGEBED_GATEWAY_TIMEOUT_MIN_SECS,
+                min(IMAGEBED_GATEWAY_TIMEOUT_MAX_SECS, value),
+            )
+    try:
+        base = float(timeout_secs)  # type: ignore[arg-type]
+    except (OverflowError, TypeError, ValueError):
+        base = IMAGEBED_DEFAULT_UPLOAD_TIMEOUT_SECS
+    return max(
+        30.0,
+        min(
+            IMAGEBED_GATEWAY_TIMEOUT_MAX_SECS,
+            base + IMAGEBED_GATEWAY_TIMEOUT_GRACE_SECS,
+        ),
+    )
+
+
+def _normalize_imagebed_meta(payload: dict[str, Any]) -> dict[str, Any]:
+    url = _clean(payload.get("url"))
+    if not url:
+        raise GatewayImagebedError("图床网关返回数据缺少公开访问地址")
+    meta: dict[str, Any] = {
+        "id": _clean(payload.get("id")),
+        "url": url,
+        "path": _clean(payload.get("path")),
+        "mime": _clean(payload.get("mime")) or "image/png",
+        "size": _as_int(payload.get("size")),
+        "width": _as_int(payload.get("width")),
+        "height": _as_int(payload.get("height")),
+        # Carried for observability only; image_storage_service logs and drops
+        # these two keys before writing the catalog entry.
+        "gateway_attempts": _as_int(payload.get("attempts")),
+        "gateway_elapsed_ms": _as_int(payload.get("elapsed_ms")),
+    }
+    thumb = _clean(payload.get("thumb_url"))
+    if thumb:
+        meta["thumb_url"] = thumb
+    return meta
+
+
+def upload_imagebed(
+    *,
+    rel: str,
+    base_url: str,
+    api_path: str = "/GPT/api.php",
+    token: str = "",
+    public_base: str = "",
+    timeout_secs: float = IMAGEBED_DEFAULT_UPLOAD_TIMEOUT_SECS,
+    filename: str = "",
+    content_type: str = "",
+    data: bytes | None = None,
+) -> dict[str, Any]:
+    """Upload one local image through the Go gateway.
+
+    ``rel`` is the asset path relative to the gateway's local image root.  When
+    ``data`` is provided (a compressed delivery copy that differs from the
+    local original) it is sent as ``content_b64`` together with ``filename`` /
+    ``content_type``; otherwise the gateway streams the local file itself.
+
+    Raises ``GatewayImagebedError`` on any failure so the caller can fall back
+    to the Python client.  The image-bed token is sent in the JSON body (the
+    gateway forwards it as X-Api-Token) and is redacted from raised errors.
+    """
+    if not imagebed_upload_enabled():
+        raise GatewayImagebedError("图床网关上传未启用")
+    rel_value = _clean(rel)
+    if not rel_value:
+        raise GatewayImagebedError("图床网关上传缺少本地图片路径")
+    imagebed_token = _clean(token)
+    gateway_timeout = _imagebed_gateway_timeout(timeout_secs)
+
+    payload: dict[str, Any] = {
+        "rel": rel_value,
+        "base_url": _clean(base_url),
+        "api_path": _clean(api_path) or "/GPT/api.php",
+        "token": imagebed_token,
+        "public_base": _clean(public_base),
+        "timeout_secs": max(
+            1,
+            min(IMAGEBED_MAX_TIMEOUT_SECS, _as_int(timeout_secs, 300)),
+        ),
+    }
+    if data is not None:
+        delivery = bytes(data)
+        if not delivery:
+            raise GatewayImagebedError("图床网关上传的投递副本为空")
+        payload["content_b64"] = base64.b64encode(delivery).decode("ascii")
+        if filename:
+            payload["filename"] = _clean(filename)
+        if content_type:
+            payload["content_type"] = _clean(content_type)
+
+    try:
+        resp = _get_session().post(
+            f"{_cfg.url}{IMAGEBED_UPLOAD_PATH}",
+            json=payload,
+            headers={"X-Gateway-Token": _cfg.token},
+            timeout=gateway_timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - every transport failure falls back
+        detail = _redact_secret(str(exc) or exc.__class__.__name__, imagebed_token)
+        raise GatewayImagebedError(f"图床网关请求失败：{detail}") from exc
+
+    body: object = None
+    try:
+        body = resp.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        snippet = ""
+        try:
+            snippet = _redact_secret(str(resp.text or "")[:200].strip(), imagebed_token)
+        except Exception:  # noqa: BLE001 - error detail is best-effort only
+            snippet = ""
+        suffix = f"（{snippet}）" if snippet else ""
+        raise GatewayImagebedError(f"图床网关返回无效响应：HTTP {resp.status_code}{suffix}")
+    if resp.status_code >= 400 or not bool(body.get("ok")):
+        detail = _clean(body.get("error")) or _clean(body.get("message"))
+        detail = _redact_secret(detail, imagebed_token)[:300]
+        suffix = f"（{detail}）" if detail else ""
+        raise GatewayImagebedError(f"图床网关上传失败：HTTP {resp.status_code}{suffix}")
+    return _normalize_imagebed_meta(body)
 
 
 # ---------------------------------------------------------------------------

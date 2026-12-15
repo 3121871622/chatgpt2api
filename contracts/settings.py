@@ -391,6 +391,8 @@ class _SettingsEditableFields(_StrictModel):
     account_processing_concurrency: int = _numeric_field("account_processing_concurrency")
     worker_threads: int = _numeric_field("worker_threads")
     account_check_workers: int = _numeric_field("account_check_workers")
+    account_batch_concurrency: int = _numeric_field("account_batch_concurrency")
+    account_check_batch_concurrency: int = _numeric_field("account_check_batch_concurrency")
     image_task_workers: int = _numeric_field("image_task_workers")
     adaptive: AdaptiveSchedulerPatch = Field(default_factory=AdaptiveSchedulerPatch)
     image_account_retry_enabled: bool = True

@@ -17,9 +17,10 @@ type AccountSelectionRuntimeOptions = {
   status: Ref<'all' | AccountStatusCategory>
   groupId: Ref<string>
   credential: Ref<AccountCredentialFilter>
+  searchToken: Ref<boolean>
 }
 
-type FilterSnapshot = Pick<AccountSelectionScope, 'keyword' | 'status' | 'group_id' | 'credential'>
+type FilterSnapshot = Pick<AccountSelectionScope, 'keyword' | 'status' | 'group_id' | 'credential' | 'search_token'>
 
 /** 行组件只需要按 id 判定选中，不参与父组件渲染期的逐行求值。 */
 export type AccountSelectionHandle = {
@@ -39,6 +40,7 @@ export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptio
     status: 'all',
     group_id: 'all',
     credential: 'all',
+    search_token: 0,
   })
   const selectionRevision = ref(0)
   const authoritativeSelectedCount = ref<number | null>(null)
@@ -86,6 +88,7 @@ export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptio
       && filterSnapshot.value.status === options.status.value
       && filterSnapshot.value.group_id === options.groupId.value
       && (filterSnapshot.value.credential || 'all') === options.credential.value
+      && (filterSnapshot.value.search_token || 0) === (options.searchToken.value ? 1 : 0)
   })
 
   function isSelected(accountId: string) {
@@ -201,6 +204,7 @@ export function useAccountSelectionRuntime(options: AccountSelectionRuntimeOptio
       status: options.status.value,
       group_id: options.groupId.value,
       credential: options.credential.value,
+      search_token: options.searchToken.value ? 1 : 0,
     }
     resetScopedBuckets(options.total.value)
   }

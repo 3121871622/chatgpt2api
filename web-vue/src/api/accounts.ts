@@ -268,6 +268,7 @@ export type AccountCredentialFilter =
   | 'unavailable'
   | 'rt_missing'
   | 'rt_invalid'
+  | 'at_expiring'
 
 export type AccountListParams = {
   page?: number
@@ -276,6 +277,8 @@ export type AccountListParams = {
   status?: 'all' | AccountStatusCategory
   group_id?: string
   credential?: AccountCredentialFilter
+  /** 1 = 关键词同时匹配 access token；后端默认不搜索 Token，避免慢查询。 */
+  search_token?: 0 | 1
 }
 
 export type AccountSelectionScope = {
@@ -286,6 +289,7 @@ export type AccountSelectionScope = {
   status?: 'all' | AccountStatusCategory
   group_id?: string
   credential?: AccountCredentialFilter
+  search_token?: 0 | 1
 }
 
 export type AccountSelectionTarget = readonly string[] | AccountSelectionScope
@@ -442,15 +446,52 @@ export function cancelAccountJob(jobId: string) {
   )
 }
 
+export type AccountOperationPollOptions = {
+  signal?: AbortSignal
+  /** 页面不可见时暂停轮询，恢复可见后继续（默认开启）。 */
+  pauseWhenHidden?: boolean
+  onStarted?: (progressId: string) => void
+}
+
+export type AccountOperationResumeOptions = {
+  targetCount?: number
+  signal?: AbortSignal
+  pauseWhenHidden?: boolean
+}
+
+export type AccountOperationPollResult = {
+  status: 'ok'
+  progress: AccountOperationProgress | null
+}
+
+function accountOperationAbortError() {
+  if (typeof DOMException === 'function') {
+    return new DOMException('账号操作进度轮询已取消', 'AbortError')
+  }
+  const error = new Error('账号操作进度轮询已取消')
+  error.name = 'AbortError'
+  return error
+}
+
+export function isAccountOperationAbortError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const candidate = error as { name?: unknown; code?: unknown }
+  return candidate.name === 'AbortError'
+    || candidate.name === 'CanceledError'
+    || candidate.code === 'ERR_CANCELED'
+}
+
 export function updateMemoryWithProgress(
   target: AccountSelectionTarget,
   action: 'enable' | 'disable' | 'clear',
   onProgress?: (progress: AccountOperationProgress) => void,
   targetCount?: number,
+  pollOptions?: AccountOperationPollOptions,
 ) {
   return pollAccountOperation('/api/accounts/memory/update', target, onProgress, {
     targetCount,
     extraPayload: { action },
+    ...pollOptions,
   })
 }
 
@@ -460,6 +501,134 @@ export function accountOperationPollDelayMs(elapsedMs: number) {
   if (elapsed < 60_000) return 500
   if (elapsed < 5 * 60_000) return 1_000
   return 2_000
+}
+
+function waitForDocumentVisible(signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(accountOperationAbortError())
+      return
+    }
+    if (typeof document === 'undefined' || !document.hidden) {
+      resolve()
+      return
+    }
+    const cleanup = () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(accountOperationAbortError())
+    }
+    const onVisibilityChange = () => {
+      if (document.hidden) return
+      cleanup()
+      resolve()
+    }
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(accountOperationAbortError())
+      return
+    }
+    let timer = 0
+    const cleanup = () => {
+      window.clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(accountOperationAbortError())
+    }
+    timer = window.setTimeout(() => {
+      cleanup()
+      resolve()
+    }, Math.max(0, ms))
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function waitForAccountOperationPoll(
+  delayMs: number,
+  options: { signal?: AbortSignal; pauseWhenHidden?: boolean },
+) {
+  if (options.pauseWhenHidden !== false && typeof document !== 'undefined' && document.hidden) {
+    await waitForDocumentVisible(options.signal)
+  }
+  await abortableDelay(delayMs, options.signal)
+}
+
+async function pollAccountOperationProgress(
+  progressId: string,
+  targetCount: number,
+  onProgress?: (progress: AccountOperationProgress) => void,
+  options: { signal?: AbortSignal; pauseWhenHidden?: boolean } = {},
+): Promise<AccountOperationPollResult> {
+  const startedAt = Date.now()
+  const deadline = startedAt + (
+    targetCount > 100 ? 12 * 60 * 60 * 1000 : Math.max(90_000, targetCount * 15_000)
+  )
+  let afterSequence = 0
+  let pausedMs = 0
+  while (Date.now() - startedAt - pausedMs < deadline) {
+    if (options.signal?.aborted) throw accountOperationAbortError()
+    if (options.pauseWhenHidden !== false && typeof document !== 'undefined' && document.hidden) {
+      const hiddenAt = Date.now()
+      await waitForDocumentVisible(options.signal)
+      pausedMs += Date.now() - hiddenAt
+      if (options.signal?.aborted) throw accountOperationAbortError()
+    }
+    const query = afterSequence > 0 ? `?after_sequence=${afterSequence}` : ''
+    const rawProgress = await apiClient.get<never, AccountOperationProgress>(
+      `/api/accounts/operations/${encodeURIComponent(progressId)}${query}`,
+      { signal: options.signal },
+    )
+    const events = Array.isArray(rawProgress.events) ? rawProgress.events : []
+    for (const event of events) {
+      afterSequence = Math.max(afterSequence, Number(event.sequence || 0))
+    }
+    const progress = {
+      ...rawProgress,
+      ...accountOperationPresentation(rawProgress),
+    }
+    onProgress?.(progress)
+    if (progress.done || progress.error) {
+      if (progress.error) throw new Error(progress.error)
+      return { status: 'ok', progress }
+    }
+    await waitForAccountOperationPoll(
+      accountOperationPollDelayMs(Date.now() - startedAt - pausedMs),
+      options,
+    )
+  }
+
+  throw new Error('账号操作超时，请稍后重新打开列表查看结果')
+}
+
+export function resumeAccountOperation(
+  progressId: string,
+  onProgress?: (progress: AccountOperationProgress) => void,
+  options: AccountOperationResumeOptions = {},
+): Promise<AccountOperationPollResult> {
+  const cleanId = cleanString(progressId)
+  if (!cleanId) return Promise.reject(new Error('缺少后台任务进度 ID'))
+  return pollAccountOperationProgress(
+    cleanId,
+    Math.max(0, Number(options.targetCount || 0)),
+    onProgress,
+    { signal: options.signal, pauseWhenHidden: options.pauseWhenHidden },
+  ).catch((error) => {
+    // API 拦截器会把 axios 的 CanceledError 包装成普通 Error，这里按 signal
+    // 兜底还原为 AbortError，让调用方保留 progress_id 以便下次恢复。
+    if (options.signal?.aborted) throw accountOperationAbortError()
+    throw error
+  })
 }
 
 async function pollAccountOperation(
@@ -476,54 +645,40 @@ async function pollAccountOperation(
     targetCount?: number
     method?: 'POST' | 'DELETE'
     extraPayload?: Record<string, unknown>
+    signal?: AbortSignal
+    pauseWhenHidden?: boolean
+    onStarted?: (progressId: string) => void
   },
 ) {
   const selection = selectionPayload(target)
   const explicitCount = 'account_ids' in selection ? selection.account_ids.length : 0
   const targetCount = Math.max(0, Number(options?.targetCount || explicitCount))
   if (!targetCount && Array.isArray(target)) throw new Error('没有可操作的账号')
+  if (options?.signal?.aborted) throw accountOperationAbortError()
 
   const payload = { ...selection, ...(options?.extraPayload || {}) }
-  const start = options?.method === 'DELETE'
-    ? await apiClient.request<unknown, AccountMutationResponse>({
-        method: 'DELETE',
-        url: endpoint,
-        data: payload,
-      })
-    : await apiClient.post<typeof payload, AccountMutationResponse>(endpoint, payload)
-  const progressId = cleanString(start.progress_id)
-  if (!progressId) return { status: 'ok', progress: null as AccountOperationProgress | null }
-
-  const startedAt = Date.now()
-  const deadline = startedAt + (
-    targetCount > 100 ? 12 * 60 * 60 * 1000 : Math.max(90_000, targetCount * 15_000)
-  )
-  let afterSequence = 0
-  while (Date.now() < deadline) {
-    const query = afterSequence > 0 ? `?after_sequence=${afterSequence}` : ''
-    const rawProgress = await apiClient.get<never, AccountOperationProgress>(
-      `/api/accounts/operations/${encodeURIComponent(progressId)}${query}`,
-    )
-    const events = Array.isArray(rawProgress.events) ? rawProgress.events : []
-    for (const event of events) {
-      afterSequence = Math.max(afterSequence, Number(event.sequence || 0))
-    }
-    const progress = {
-      ...rawProgress,
-      ...accountOperationPresentation(rawProgress),
-    }
-    onProgress?.(progress)
-    if (progress.done || progress.error) {
-      if (progress.error) throw new Error(progress.error)
-      return { status: 'ok', progress }
-    }
-    await new Promise((resolve) => window.setTimeout(
-      resolve,
-      accountOperationPollDelayMs(Date.now() - startedAt),
-    ))
+  try {
+    const start = options?.method === 'DELETE'
+      ? await apiClient.request<unknown, AccountMutationResponse>({
+          method: 'DELETE',
+          url: endpoint,
+          data: payload,
+          signal: options?.signal,
+        })
+      : await apiClient.post<typeof payload, AccountMutationResponse>(endpoint, payload, {
+          signal: options?.signal,
+        })
+    const progressId = cleanString(start.progress_id)
+    if (!progressId) return { status: 'ok', progress: null as AccountOperationProgress | null }
+    options?.onStarted?.(progressId)
+    return await pollAccountOperationProgress(progressId, targetCount, onProgress, {
+      signal: options?.signal,
+      pauseWhenHidden: options?.pauseWhenHidden,
+    })
+  } catch (error) {
+    if (options?.signal?.aborted) throw accountOperationAbortError()
+    throw error
   }
-
-  throw new Error('账号操作超时，请稍后重新打开列表查看结果')
 }
 
 async function updateStatusBatch(
@@ -532,6 +687,7 @@ async function updateStatusBatch(
   operation: AccountStatusOperation,
   onProgress?: (progress: AccountOperationProgress) => void,
   targetCount?: number,
+  pollOptions?: AccountOperationPollOptions,
 ) {
   const payload = selectionPayload(target)
   if ('account_ids' in payload && !payload.account_ids.length) {
@@ -556,6 +712,7 @@ async function updateStatusBatch(
   return pollAccountOperation('/api/accounts/batch-update', target, onProgress, {
     targetCount,
     extraPayload: { status, operation },
+    ...pollOptions,
   })
 }
 
@@ -563,6 +720,7 @@ async function deleteAccounts(
   target: AccountSelectionTarget,
   onProgress?: (progress: AccountOperationProgress) => void,
   targetCount?: number,
+  pollOptions?: AccountOperationPollOptions,
 ) {
   const payload = selectionPayload(target)
   if ('account_ids' in payload && !payload.account_ids.length) {
@@ -585,6 +743,7 @@ async function deleteAccounts(
   return pollAccountOperation('/api/accounts', target, onProgress, {
     targetCount,
     method: 'DELETE',
+    ...pollOptions,
   })
 }
 
@@ -595,9 +754,10 @@ export const accountsApi = {
       {},
     ),
 
-  list: async (params?: AccountListParams) => {
+  list: async (params?: AccountListParams, options?: { signal?: AbortSignal }) => {
     const response = await apiClient.get<never, BackendAccountsResponse>('/api/accounts', {
       params: params || undefined,
+      signal: options?.signal,
     })
     return mapAccountsResponse(response)
   },
@@ -829,19 +989,22 @@ export const accountsApi = {
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => pollAccountOperation('/api/accounts/sync', target, onProgress, { targetCount }),
+    pollOptions?: AccountOperationPollOptions,
+  ) => pollAccountOperation('/api/accounts/sync', target, onProgress, { targetCount, ...pollOptions }),
 
   refreshAccessTokensWithProgress: (
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => pollAccountOperation('/api/accounts/refresh-access-token', target, onProgress, { targetCount }),
+    pollOptions?: AccountOperationPollOptions,
+  ) => pollAccountOperation('/api/accounts/refresh-access-token', target, onProgress, { targetCount, ...pollOptions }),
 
   checkAccounts: (
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => pollAccountOperation('/api/accounts/check', target, onProgress, { targetCount }),
+    pollOptions?: AccountOperationPollOptions,
+  ) => pollAccountOperation('/api/accounts/check', target, onProgress, { targetCount, ...pollOptions }),
 
   previewSelection: (selection: AccountSelectionScope) =>
     apiClient.post<
@@ -893,17 +1056,20 @@ export const accountsApi = {
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => updateStatusBatch(target, STATUS_NORMAL, 'enable', onProgress, targetCount),
+    pollOptions?: AccountOperationPollOptions,
+  ) => updateStatusBatch(target, STATUS_NORMAL, 'enable', onProgress, targetCount, pollOptions),
   bulkDisable: (
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => updateStatusBatch(target, STATUS_DISABLED, 'disable', onProgress, targetCount),
+    pollOptions?: AccountOperationPollOptions,
+  ) => updateStatusBatch(target, STATUS_DISABLED, 'disable', onProgress, targetCount, pollOptions),
   bulkDelete: (
     target: AccountSelectionTarget,
     onProgress?: (progress: AccountOperationProgress) => void,
     targetCount?: number,
-  ) => deleteAccounts(target, onProgress, targetCount),
+    pollOptions?: AccountOperationPollOptions,
+  ) => deleteAccounts(target, onProgress, targetCount, pollOptions),
 
   resolveCookie: async (_cookie: string) => ({
     status: 'unsupported',

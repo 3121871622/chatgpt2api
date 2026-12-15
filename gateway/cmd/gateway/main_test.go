@@ -14,13 +14,7 @@ const testToken = "test-token-0123456789"
 
 func newTestMux() http.Handler {
 	s := &server{ix: scheduler.NewIndex(32), token: testToken}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/stats", s.auth(func(w http.ResponseWriter, _ *http.Request) { reply(w, s.ix.Stats()) }))
-	mux.HandleFunc("POST /v1/accounts/upsert", s.auth(s.upsert))
-	mux.HandleFunc("POST /v1/accounts/remove", s.auth(s.remove))
-	mux.HandleFunc("POST /v1/lease/acquire", s.auth(s.acquire))
-	mux.HandleFunc("POST /v1/lease/release", s.auth(s.release))
-	return mux
+	return newMux(s)
 }
 
 func call(h http.Handler, method, path, token, body string) *httptest.ResponseRecorder {

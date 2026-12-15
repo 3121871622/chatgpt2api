@@ -2,6 +2,7 @@ import { computed, reactive, ref } from 'vue'
 
 import {
   accountsApi,
+  isAccountOperationAbortError,
   type Account,
   type AccountOperationProgress,
   type AccountProxyProjection,
@@ -208,6 +209,7 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
     const action = item.enabled_action
     const actionLabel = item.enabled_action_label
     let taskStarted = false
+    let pollController: AbortController | null = null
     try {
       const confirmed = await confirmDialog.ask({
         title: `确认${actionLabel}`,
@@ -219,15 +221,26 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
 
       await options.bulkProgress.start(actionLabel, 1, 'mutation')
       taskStarted = true
+      pollController = options.bulkProgress.beginPolling()
       const result = action === 'enable'
-        ? await accountsApi.bulkEnable([item.id], undefined, 1)
-        : await accountsApi.bulkDisable([item.id], undefined, 1)
+        ? await accountsApi.bulkEnable([item.id], undefined, 1, {
+            signal: pollController.signal,
+            onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+          })
+        : await accountsApi.bulkDisable([item.id], undefined, 1, {
+            signal: pollController.signal,
+            onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+          })
       finishMutationTask(result.progress)
+      options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       if (taskStarted) failAccountTask(label, actionLabel, error)
+      if (taskStarted) options.bulkProgress.clearOperation()
       options.setError(`${actionLabel}失败`, error, !taskStarted)
     } finally {
+      if (pollController) options.bulkProgress.endPolling(pollController)
       if (taskStarted) options.bulkProgress.end()
       endAccountOperation(item.id)
     }
@@ -238,6 +251,7 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
     const label = accountLabel(item)
     if (!beginAccountOperation(accountId)) return
     let taskStarted = false
+    let pollController: AbortController | null = null
     try {
       const confirmed = await confirmDialog.ask({
         title: '同步账号与额度',
@@ -249,6 +263,7 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
 
       await options.bulkProgress.start('同步账号与额度', 1, 'sync')
       taskStarted = true
+      pollController = options.bulkProgress.beginPolling()
       setAccountPending(syncingAccountIds, accountId, true)
       const result = await accountsApi.syncAccountsWithProgress([accountId], (progress) => {
         options.bulkProgress.update({
@@ -257,14 +272,21 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
           processed: Math.min(1, Number(progress.processed || 0)),
           done: false,
         })
-      }, 1)
+      }, 1, {
+        signal: pollController.signal,
+        onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+      })
       if (!result.progress) throw new Error('账号操作响应缺少进度投影')
       options.bulkProgress.finish(result.progress)
+      options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       if (taskStarted) failAccountTask(label, '同步', error)
+      if (taskStarted) options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } finally {
+      if (pollController) options.bulkProgress.endPolling(pollController)
       setAccountPending(syncingAccountIds, accountId, false)
       if (taskStarted) options.bulkProgress.end()
       endAccountOperation(accountId)
@@ -276,6 +298,7 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
     const label = accountLabel(item)
     if (!beginAccountOperation(accountId)) return
     let taskStarted = false
+    let pollController: AbortController | null = null
     try {
       const confirmed = await confirmDialog.ask({
         title: '刷新 AT',
@@ -287,6 +310,7 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
 
       await options.bulkProgress.start('刷新 AT', 1, 'credentials')
       taskStarted = true
+      pollController = options.bulkProgress.beginPolling()
       setAccountPending(refreshingAccessTokenAccountIds, accountId, true)
       const result = await accountsApi.refreshAccessTokensWithProgress([accountId], (progress) => {
         options.bulkProgress.update({
@@ -295,14 +319,21 @@ export function useAccountCrudRuntime(options: AccountCrudRuntimeOptions) {
           processed: Math.min(1, Number(progress.processed || 0)),
           done: false,
         })
-      }, 1)
+      }, 1, {
+        signal: pollController.signal,
+        onStarted: (progressId) => options.bulkProgress.rememberOperation(progressId),
+      })
       if (!result.progress) throw new Error('账号操作响应缺少进度投影')
       options.bulkProgress.finish(result.progress)
+      options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } catch (error) {
+      if (isAccountOperationAbortError(error)) return
       if (taskStarted) failAccountTask(label, '刷新 AT', error)
+      if (taskStarted) options.bulkProgress.clearOperation()
       await options.loadData({ silentErrorToast: true })
     } finally {
+      if (pollController) options.bulkProgress.endPolling(pollController)
       setAccountPending(refreshingAccessTokenAccountIds, accountId, false)
       if (taskStarted) options.bulkProgress.end()
       endAccountOperation(accountId)

@@ -39,16 +39,16 @@
       <p class="max-w-[16rem] truncate text-sm font-medium text-foreground">{{ accountPrimaryText(item) }}</p>
       <p class="mt-1 max-w-[16rem] truncate font-mono text-xs text-muted-foreground">{{ accountSecondaryText(item) }}</p>
     </td>
-    <td class="py-3 pr-5 align-middle text-xs text-muted-foreground">
+    <td class="hidden py-3 pr-5 align-middle text-xs text-muted-foreground md:table-cell">
       {{ accountCreatedText(item) }}
     </td>
-    <td class="py-3 pr-5 align-middle">
+    <td class="hidden py-3 pr-5 align-middle md:table-cell">
       <QuotaBadge :account="item" />
     </td>
-    <td class="py-3 pr-5 align-middle text-xs text-muted-foreground">
+    <td class="hidden py-3 pr-5 align-middle text-xs text-muted-foreground md:table-cell">
       {{ accountRestoreText(item) }}
     </td>
-    <td class="py-3 pr-5 align-middle">
+    <td class="hidden py-3 pr-5 align-middle md:table-cell">
       <div class="font-mono text-sm tabular-nums">
         <span class="text-emerald-600">{{ item.success_count || 0 }}</span>
         <span class="mx-1 text-muted-foreground/60">/</span>

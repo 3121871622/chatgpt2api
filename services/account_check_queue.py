@@ -15,6 +15,11 @@ This module replaces that shape with a single process-wide queue:
   AT refresh is never blocked behind a huge detection sweep;
 * progress, per-account messages, cancellation and error capping are handled
   here instead of in each endpoint.
+
+* a job may cap how many of its tokens run at once (``max_active``).  Account
+  page batches share the same global account lock, so letting an 8k-account
+  refresh run on every worker starved foreground reads even when the worker
+  pool itself was bounded.
 """
 
 from __future__ import annotations
@@ -64,6 +69,9 @@ class AccountJob:
     errors: deque[dict[str, object]] = field(default_factory=lambda: deque(maxlen=_ERROR_LIMIT))
     skipped: int = 0
     label: str = ""
+    # 0 = no per-job cap.  A positive value keeps at most that many tokens of
+    # this job active at once without occupying the remaining workers.
+    max_active: int = 0
 
     @property
     def remaining(self) -> int:
@@ -93,6 +101,7 @@ class AccountJob:
             "eta_seconds": eta,
             "errors": list(self.errors),
             "cancelled": self.state == STATE_CANCELLED,
+            "max_active": self.max_active,
         }
 
 
@@ -115,7 +124,10 @@ class AccountJobQueue:
         self._workers: list[threading.Thread] = []
         self._worker_seq = 0
         self._lane_cursor = 0
-        self._wake = threading.Event()
+        # Workers sleep on this condition instead of spinning when all jobs in
+        # a lane are at their max_active cap.  notify(1) on completion refills a
+        # freed slot with one waiter; submit/cancel/reconcile notify all.
+        self._work_condition = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._retire: dict[int, threading.Event] = {}
         self._manager: threading.Thread | None = None
@@ -129,7 +141,7 @@ class AccountJobQueue:
             if self._manager is not None and self._manager.is_alive():
                 return
             self._stop = threading.Event()
-            self._wake = threading.Event()
+            self._work_condition = threading.Condition(self._lock)
             manager = threading.Thread(
                 target=self._manage,
                 name=f"{self._name}-manager",
@@ -141,10 +153,10 @@ class AccountJobQueue:
 
     def stop(self) -> None:
         self._stop.set()
-        self._wake.set()
         with self._lock:
             for job in self._jobs.values():
                 job.cancel.set()
+            self._work_condition.notify_all()
             workers = list(self._workers)
         for worker in workers:
             worker.join(timeout=2)
@@ -187,7 +199,7 @@ class AccountJobQueue:
                     if retirement is not None:
                         retirement.set()
                     self._workers.remove(worker)
-        self._wake.set()
+            self._work_condition.notify_all()
 
     def _prune_finished(self) -> None:
         cutoff = time.time() - _FINISHED_TTL_SECONDS
@@ -211,6 +223,7 @@ class AccountJobQueue:
         label: str = "",
         on_finish: FinishHook | None = None,
         lane: str | None = None,
+        max_active: int = 0,
     ) -> dict[str, object]:
         normalized_tokens = [str(token).strip() for token in tokens if str(token or "").strip()]
         if not normalized_tokens:
@@ -219,6 +232,10 @@ class AccountJobQueue:
         resolved_lane = str(lane or resolved_kind).strip().lower()
         if resolved_lane not in self._pending:
             resolved_lane = KIND_CHECK
+        try:
+            resolved_max_active = max(0, int(max_active or 0))
+        except (TypeError, ValueError):
+            resolved_max_active = 0
         with self._lock:
             active = sum(1 for job in self._jobs.values() if job.finished_at is None)
             if active >= self._max_jobs:
@@ -232,11 +249,18 @@ class AccountJobQueue:
                 on_finish=on_finish,
                 tokens=deque(normalized_tokens),
                 label=label or resolved_kind,
+                max_active=resolved_max_active,
             )
             self._jobs[job.job_id] = job
             self._pending[resolved_lane].append(job)
-        self._wake.set()
-        return {"job_id": job.job_id, "kind": job.kind, "lane": job.lane, "total": job.total}
+            self._work_condition.notify_all()
+        return {
+            "job_id": job.job_id,
+            "kind": job.kind,
+            "lane": job.lane,
+            "total": job.total,
+            "max_active": job.max_active,
+        }
 
     def cancel(self, job_id: str) -> bool:
         with self._lock:
@@ -245,7 +269,7 @@ class AccountJobQueue:
                 return False
             job.cancel.set()
             job.state = STATE_CANCELLED
-        self._wake.set()
+            self._work_condition.notify_all()
         return True
 
     def job(self, job_id: str) -> dict[str, object] | None:
@@ -296,6 +320,10 @@ class AccountJobQueue:
                         if job.active <= 0:
                             self._finalize_locked(job)
                         continue
+                    if job.max_active > 0 and job.active >= job.max_active:
+                        # Skip rather than block: other lanes/jobs can still use
+                        # this worker while this job waits for a slot.
+                        continue
                     if job.state == STATE_QUEUED:
                         job.state = STATE_RUNNING
                     token = job.tokens.popleft()
@@ -317,8 +345,7 @@ class AccountJobQueue:
         while not self._stop.is_set() and not retirement.is_set():
             item = self._next_token(retirement)
             if item is None:
-                self._wake.wait(_IDLE_WAIT_SECONDS)
-                self._wake.clear()
+                self._wait_for_work(retirement)
                 continue
             job, token = item
             try:
@@ -339,6 +366,15 @@ class AccountJobQueue:
                     job.processed += 1
                     job.active = max(0, job.active - 1)
                     self._maybe_finalize_locked(job)
+                    if (
+                        job.max_active > 0
+                        and job.finished_at is None
+                        and job.tokens
+                        and job.active < job.max_active
+                    ):
+                        # One slot just freed for a capped job: wake one idle
+                        # worker instead of broadcasting to the whole pool.
+                        self._work_condition.notify(1)
         with self._lock:
             current = threading.current_thread()
             self._retire.pop(id(current), None)
@@ -346,6 +382,12 @@ class AccountJobQueue:
                 self._workers.remove(current)
             except ValueError:
                 pass
+
+    def _wait_for_work(self, retirement: threading.Event) -> None:
+        with self._lock:
+            if self._stop.is_set() or retirement.is_set():
+                return
+            self._work_condition.wait(_IDLE_WAIT_SECONDS)
 
     def _maybe_finalize_locked(self, job: AccountJob) -> None:
         if job.finished_at is not None:

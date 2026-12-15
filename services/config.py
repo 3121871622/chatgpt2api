@@ -813,6 +813,24 @@ class ConfigStore:
         )
 
     @property
+    def account_batch_concurrency(self) -> int:
+        """Max concurrently active tokens per refresh/sync batch job (0=unlimited)."""
+        self.reload_if_changed()
+        return normalize_integer_setting(
+            "account_batch_concurrency",
+            self.data.get("account_batch_concurrency"),
+        )
+
+    @property
+    def account_check_batch_concurrency(self) -> int:
+        """Max concurrently active tokens per detection batch job (0=unlimited)."""
+        self.reload_if_changed()
+        return normalize_integer_setting(
+            "account_check_batch_concurrency",
+            self.data.get("account_check_batch_concurrency"),
+        )
+
+    @property
     def image_task_workers(self) -> int:
         self.reload_if_changed()
         return normalize_integer_setting(
@@ -953,6 +971,8 @@ class ConfigStore:
             data["account_processing_concurrency"] = self.account_processing_concurrency
             data["worker_threads"] = self.worker_threads
             data["account_check_workers"] = self.account_check_workers
+            data["account_batch_concurrency"] = self.account_batch_concurrency
+            data["account_check_batch_concurrency"] = self.account_check_batch_concurrency
             data["image_task_workers"] = self.image_task_workers
             data["adaptive"] = self.adaptive_settings
             data["image_account_retry_enabled"] = self.image_account_retry_enabled

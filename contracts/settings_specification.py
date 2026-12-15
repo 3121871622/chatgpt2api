@@ -44,6 +44,11 @@ NUMERIC_SETTING_SPECS = MappingProxyType({
     "account_processing_concurrency": NumericSettingSpec(256, 1),
     "worker_threads": NumericSettingSpec(128, 8, 8192),
     "account_check_workers": NumericSettingSpec(64, 1, 8192),
+    # Account-page batch jobs (refresh/sync) and detection jobs touch the
+    # global account lock per account.  Cap how many tokens of one job may run
+    # at once; 0 disables the per-job cap.
+    "account_batch_concurrency": NumericSettingSpec(16, 0, 8192),
+    "account_check_batch_concurrency": NumericSettingSpec(32, 0, 8192),
     "image_task_workers": NumericSettingSpec(16, 1, 1024),
     "adaptive.cpu_high": NumericSettingSpec(85, 10, 100, unit="percent"),
     "adaptive.mem_high": NumericSettingSpec(90, 10, 100, unit="percent"),

@@ -70,6 +70,7 @@ def _submit_legacy_sync_checks(tokens: list[str]) -> None:
         tokens=tokens,
         worker=_legacy_sync_check_worker,
         label="旧库同步测活",
+        max_active=config.account_check_batch_concurrency,
     )
 
 

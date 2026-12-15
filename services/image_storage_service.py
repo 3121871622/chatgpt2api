@@ -17,6 +17,7 @@ from curl_cffi import requests
 from fastapi import HTTPException
 from PIL import Image, ImageOps
 
+from services import gateway_client
 from services.config import DATA_DIR, DEFAULT_IMAGE_STORAGE, config
 from services.image_failure import ImageFailureError, image_failure
 from services.imagebed_client import (
@@ -530,6 +531,76 @@ class ImageStorageService:
         if timeout is None:
             return ImagebedClient(settings)
         return ImagebedClient(settings, timeout=timeout)
+
+    @staticmethod
+    def _imagebed_gateway_configured(settings: dict[str, object]) -> bool:
+        """True when the Go gateway should own the image-bed upload.
+
+        Requires the switch + GATEWAY_TOKEN (checked by gateway_client) plus a
+        configured image bed; a missing image-bed config keeps the existing
+        Python error path so the settings page still reports the real problem.
+        """
+        if not gateway_client.imagebed_upload_enabled():
+            return False
+        return bool(_clean(settings.get("imagebed_base_url"))) and bool(
+            _clean(settings.get("imagebed_token"))
+        )
+
+    def _upload_imagebed_via_gateway(
+        self,
+        settings: dict[str, object],
+        rel: str,
+        *,
+        timeout_secs: float,
+        filename: str,
+        content_type: str,
+        inline_data: bytes | None,
+    ) -> dict[str, object] | None:
+        """Try the Go gateway once; on any failure log and return None.
+
+        The caller then runs the existing Python upload exactly once.  There is
+        no inner retry loop here: transient retries stay on the worker's
+        30/120/300s schedule, so a gateway outage cannot become a retry storm.
+        """
+        token = _clean(settings.get("imagebed_token"))
+        try:
+            meta = gateway_client.upload_imagebed(
+                rel=rel,
+                base_url=_clean(settings.get("imagebed_base_url")),
+                api_path=_clean(settings.get("imagebed_api_path")) or "/GPT/api.php",
+                token=token,
+                public_base=_clean(settings.get("imagebed_public_base")),
+                timeout_secs=timeout_secs,
+                filename=filename,
+                content_type=content_type,
+                data=inline_data,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure falls back to Python
+            error = str(exc) or exc.__class__.__name__
+            if token:
+                error = error.replace(token, "***")
+            logger.warning({
+                "event": "imagebed_gateway_fallback",
+                "rel": rel,
+                "error": error[:500],
+            })
+            return None
+        attempts = _to_int(meta.pop("gateway_attempts", 0))
+        elapsed_ms = _to_int(meta.pop("gateway_elapsed_ms", 0))
+        if not _clean(meta.get("url")):
+            logger.warning({
+                "event": "imagebed_gateway_fallback",
+                "rel": rel,
+                "error": "图床网关返回数据缺少公开访问地址",
+            })
+            return None
+        logger.info({
+            "event": "imagebed_gateway_upload_done",
+            "rel": rel,
+            "attempts": attempts,
+            "elapsed_ms": elapsed_ms,
+        })
+        return meta
 
     def _write_local_fallback(
         self,
@@ -2637,20 +2708,41 @@ class ImageStorageService:
         configured_timeout = float(
             _setting_int(settings, "imagebed_timeout_seconds", 60, 5, 300)
         )
-        client = self._imagebed_client(
-            settings,
-            timeout=max(configured_timeout, IMAGEBED_UPLOAD_TIMEOUT_FLOOR),
-        )
-        try:
-            meta = client.upload_bytes(delivery_payload, filename, content_type)
-            if not _clean(meta.get("url")):
-                raise ImagebedError("图床返回数据缺少公开访问地址")
-        except Exception as exc:  # noqa: BLE001 - scheduled retry below
-            return self._record_imagebed_upload_failure(
+        upload_timeout = max(configured_timeout, IMAGEBED_UPLOAD_TIMEOUT_FLOOR)
+        meta: dict[str, object] | None = None
+        if self._imagebed_gateway_configured(settings):
+            # An untouched original is streamed by the gateway from the local
+            # image root (rel only, no bytes over localhost).  A compressed
+            # delivery copy has different bytes/extension and is sent inline.
+            inline_data = delivery_payload if delivery_extension else None
+            meta = self._upload_imagebed_via_gateway(
+                settings,
                 rel,
-                str(exc) or exc.__class__.__name__,
-                attempts_before,
+                timeout_secs=upload_timeout,
+                filename=filename,
+                content_type=content_type,
+                inline_data=inline_data,
             )
+        if meta is None:
+            # Existing Python path; also the single fallback for a failed,
+            # unavailable or disabled gateway.  Worker retry scheduling is
+            # intentionally unchanged (30/120/300s, max 3 retries).
+            client = self._imagebed_client(settings, timeout=upload_timeout)
+            try:
+                fallback_meta = client.upload_bytes(
+                    delivery_payload,
+                    filename,
+                    content_type,
+                )
+                if not _clean(fallback_meta.get("url")):
+                    raise ImagebedError("图床返回数据缺少公开访问地址")
+            except Exception as exc:  # noqa: BLE001 - scheduled retry below
+                return self._record_imagebed_upload_failure(
+                    rel,
+                    str(exc) or exc.__class__.__name__,
+                    attempts_before,
+                )
+            meta = fallback_meta
         self._apply_imagebed_upload_success(rel, generation, meta)
         return None
 
