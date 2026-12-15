@@ -149,39 +149,60 @@ def gallery_page(
     tag: str = "",
     search: str = "",
 ) -> dict[str, Any]:
-    rows = [
+    # Filter raw items first and only project the requested page window into
+    # gallery rows.  Building every row (datetime expiry parse, tag cleanup,
+    # genbox state, thumbnails) for 10k+ assets on each page request dominated
+    # /api/images latency (~0.4s) while the response only contains <=500 rows.
+    selected_tag = tag.strip()
+    keyword = search.strip().lower()
+    filtered: list[tuple[Mapping[str, object], list[str]]] = []
+    total_size_bytes = 0
+    for item in raw_items:
+        path = _text(item.get("path") or item.get("rel") or item.get("name"))
+        tags = _unique_texts(tags_by_path.get(path, []))
+        if selected_tag and selected_tag != "all" and selected_tag not in tags:
+            continue
+        if keyword:
+            filename = _text(item.get("name") or item.get("filename")) or Path(path).name
+            storage, _local, _webdav, _imagebed = _storage(item)
+            search_values = (
+                filename,
+                path,
+                _text(item.get("created_at")),
+                storage,
+                *tags,
+            )
+            if not any(keyword in _text(value).lower() for value in search_values):
+                continue
+        filtered.append((item, tags))
+        total_size_bytes += _non_negative_int(item.get("size") or item.get("size_bytes"))
+    filtered_count = len(filtered)
+    media_facets = {
+        "all": filtered_count,
+        # gallery_row always reports media_type="image" for image assets; keep
+        # the facet shape and semantics identical to the row-based version.
+        "image": filtered_count,
+    }
+    selected = filtered if media_type in {"all", "image"} else []
+    total = len(selected)
+    page, page_size, page_count, safe_offset = _page_meta(total, limit, offset)
+    window = selected if page_size <= 0 else selected[safe_offset:safe_offset + page_size]
+    page_items = [
         gallery_row(
             item,
             base_url=base_url,
-            tags=tags_by_path.get(_text(item.get("path") or item.get("rel")), []),
+            tags=tags,
             retention_hours=retention_hours,
         )
-        for item in raw_items
+        for item, tags in window
     ]
-    selected_tag = tag.strip()
-    filtered = [
-        item
-        for item in rows
-        if (not selected_tag or selected_tag == "all" or selected_tag in item["tags"])
-        and _matches_search(item, search)
-    ]
-    media_facets = {
-        "all": len(filtered),
-        "image": sum(1 for item in filtered if item["media_type"] == "image"),
-    }
-    selected = filtered if media_type == "all" else [
-        item for item in filtered if item["media_type"] == media_type
-    ]
-    total = len(selected)
-    page, page_size, page_count, safe_offset = _page_meta(total, limit, offset)
-    page_items = selected if page_size <= 0 else selected[safe_offset:safe_offset + page_size]
     all_tags = sorted({tag for values in tags_by_path.values() for tag in _unique_texts(values)})
     return {
         "schema_version": 1,
         "generated_at": beijing_now().isoformat(timespec="seconds"),
         "items": page_items,
         "total": total,
-        "total_size_bytes": sum(int(item["size_bytes"]) for item in selected),
+        "total_size_bytes": total_size_bytes if media_type in {"all", "image"} else 0,
         "retention_hours": retention_hours,
         "capabilities": {
             "genbox_push": bool(genbox_push_enabled),

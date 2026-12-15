@@ -40,6 +40,7 @@ from utils.timezone import beijing_datetime_from_timestamp, beijing_now, beijing
 IMAGE_INDEX_FILE = DATA_DIR / "image_index.json"
 IMAGE_INDEX_LOCK = Lock()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+_IMAGE_EXTENSION_SUFFIXES = tuple(sorted(IMAGE_EXTENSIONS))
 IMAGE_SYNC_MERGE_BATCH_SIZE = 64
 IMAGE_MUTATION_BATCH_SIZE = 16
 
@@ -325,6 +326,26 @@ def imagebed_delivery_filename(filename: str, delivery_extension: str) -> str:
 
 
 def _is_image_rel(path: str) -> bool:
+    # Hot path: the index cleaner and gallery listing validate ~10k asset keys
+    # per call, and the full validator below allocates Path objects, checks
+    # every character and builds PurePosixPath.  Normalized relative asset
+    # paths (ASCII, no absolute/drive/traversal/control/empty segments) can be
+    # validated with a suffix check; anything unusual falls through to the
+    # exact original validation so security semantics stay identical.
+    raw = str(path or "").strip()
+    if (
+        raw
+        and not raw.startswith("/")
+        and "\\" not in raw
+        and ":" not in raw
+        and "//" not in raw
+        and not raw.startswith("./")
+        and not raw.startswith("../")
+        and "/." not in raw
+        and raw.isascii()
+        and raw.isprintable()
+    ):
+        return raw.lower().endswith(_IMAGE_EXTENSION_SUFFIXES)
     try:
         safe_rel = normalize_image_relative_path(path)
     except HTTPException:
@@ -851,13 +872,13 @@ class ImageStorageService:
             if not _is_image_rel(rel):
                 continue
             storage = _clean(item.get("storage"))
-            item = dict(item)
+            updates: dict[str, object] = {}
             if "local" not in item and storage in {"local", "both"}:
-                item["local"] = True
+                updates["local"] = True
             if "webdav" not in item and storage in {"webdav", "both"}:
-                item["webdav"] = True
+                updates["webdav"] = True
             if "r2" not in item and _clean(item.get("r2_storage_id")):
-                item["r2"] = True
+                updates["r2"] = True
             if (
                 "imagebed" not in item
                 and (
@@ -865,10 +886,10 @@ class ImageStorageService:
                     or _clean(item.get("imagebed_id"))
                 )
             ):
-                item["imagebed"] = True
+                updates["imagebed"] = True
             if "local" not in item and item.get("imagebed_pending"):
-                item["local"] = True
-            clean[rel] = item
+                updates["local"] = True
+            clean[rel] = {**item, **updates} if updates else item
         return clean
 
     def _save_index(self, items: dict[str, dict[str, object]]) -> None:
@@ -977,9 +998,14 @@ class ImageStorageService:
             **({"width": dimensions[0], "height": dimensions[1]} if dimensions else {}),
         }
 
-    def _public_url(self, rel: str, base_url: str | None = None) -> str:
-        settings = self.settings()
-        public_base_url = _clean(settings.get("public_base_url"))
+    def _public_url(
+        self,
+        rel: str,
+        base_url: str | None = None,
+        public_base_url: str | None = None,
+    ) -> str:
+        if public_base_url is None:
+            public_base_url = _clean(self.settings().get("public_base_url"))
         if public_base_url:
             return f"{public_base_url.rstrip('/')}/{normalize_image_relative_path(rel)}"
         return (
@@ -1646,6 +1672,7 @@ class ImageStorageService:
                     changed = True
 
             items: list[dict[str, object]] = []
+            public_base_url = _clean(self.settings().get("public_base_url"))
             for rel, item in list(indexed.items()):
                 if not _is_image_rel(rel):
                     indexed.pop(rel, None)
@@ -1724,7 +1751,7 @@ class ImageStorageService:
                     "url": (
                         self._r2_url_for_item(item)
                         or self._imagebed_url_for_item(item)
-                        or self._public_url(rel, base_url)
+                        or self._public_url(rel, base_url, public_base_url)
                     ),
                 })
             if changed:

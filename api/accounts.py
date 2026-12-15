@@ -42,7 +42,11 @@ from services.account_operation_events import (
 from services.account_check_queue import KIND_CHECK, KIND_REFRESH, KIND_SYNC, job_queue
 from services.account_memory_service import account_memory_service
 from services.account_import_job import RemoteImportJobConflictError
-from services.account_credentials import project_upstream_credential_availability
+from services.account_credentials import (
+    current_credential_minute_bucket,
+    project_upstream_credential_availability,
+    project_upstream_credential_availability_cached,
+)
 from services.account_test_service import account_test_service
 from services.account_service import account_service
 from services.account_view import account_detail, account_row, account_status_category
@@ -362,15 +366,17 @@ def _scan_credential_summary() -> dict[str, Any]:
     matrix: dict[str, int] = {}
     cleanup_tokens: list[str] = []
     total = 0
+    minute_bucket = current_credential_minute_bucket()
     for account in account_service.iter_account_records():
         total += 1
-        projection = project_upstream_credential_availability(
+        projection = project_upstream_credential_availability_cached(
             str(account.get("access_token") or ""),
             str(account.get("refresh_token") or ""),
             access_confirmed_invalid=(
                 str(account.get("last_remote_check_result") or "").strip().lower() == "invalid"
             ),
             refresh_confirmed_invalid=bool(account.get("refresh_token_invalid_at")),
+            minute_bucket=minute_bucket,
         )
         availability[projection.status] += 1
         access_counts[projection.access.status] += 1

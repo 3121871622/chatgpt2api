@@ -7,6 +7,32 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.63] 2026-12-16 07:30
+
+图库列表与图床索引性能：只投影当前页 + 扩展名快路径 + 凭据汇总复用缓存。
+
+### 背景（实测，07:05）
+- `/api/images?page=1&page_size=50` 1.2~1.4s（仅 36KB 响应）：`gallery_page` 先为全部 ~10,955 个索引项构建完整 gallery 行（到期时间解析、tag 清洗、genbox 状态、缩略图 URL）再分页；`_is_image_rel` 每次都用完整路径校验（Path/PurePosixPath/逐字符控制字符检查），一次列表调用约 2.2 万次。
+- `/api/accounts/credential-summary` 在 store_version 变化后重算约 0.30s：`_scan_credential_summary` 对 8.4k 账号逐个做未缓存凭据投影。
+- 图库索引 11MB / 10,955 项；列表请求还逐项读取 storage settings。
+
+### 改动
+- **图库分页先过滤后投影**（`services/gallery_view.py`）：`gallery_page` 先按 tag/search 过滤原始项并累计 total / total_size_bytes / facets，再仅对当前页窗口（≤500）调用 `gallery_row`；分页、标签、搜索、媒体类型、过期字段语义不变（新增 27 个语义与投影数量测试）。
+- **`_is_image_rel` 快路径**（`services/image_storage_service.py`）：规范化相对路径（ASCII、非绝对、无盘符/回溯/控制字符/空段）直接后缀校验；异常形态仍走完整 `normalize_image_relative_path`，安全语义一致（与完整校验器参数化对比测试）。
+- **`_load_clean_index` 免拷贝**：仅当需要补 `local/webdav/r2/imagebed` 标志时才复制 item；`list_items` 每次调用缓存 `public_base_url`，避免逐项读取 settings。
+- **凭据汇总复用共享投影缓存**（`api/accounts.py`）：`_scan_credential_summary` 改用 `project_upstream_credential_availability_cached`（分钟桶），与账号筛选/行投影共享缓存。
+- 测试：新增 27 个 gallery / 扩展名用例（含「仅投影请求页」断言）。
+
+### 验证
+- 全量 pytest：**1015 passed / 1 skipped**（1.9.54~1.9.63 累计 +123）。
+- 本地微基准（10,955 项合成索引）：`gallery_page` page 50 145ms→14.6ms；tag 过滤 140.7→9.8ms；search 165.7→36.7ms；`_is_image_rel` ×10,955 223→5.9ms。
+- 上线后测量 `/api/images` 与 `/api/accounts/credential-summary` 延迟（预期图库 1.2s→~0.4s；凭据汇总 miss 0.30s→~0.1s）。
+
+### 边界
+- `gallery_page` 输出字段与语义不变；`media_type` 仅 image 资产（未知值返回空集，与旧实现一致）。
+- `_is_image_rel` 快路径仅用于常见规范路径，异常输入回退完整校验；无安全语义变化。
+- 索引 JSON 仍每次从磁盘读取（11MB≈0.13s）；如需进一步降低可在后续版本加 mtime 校验的内存缓存。
+
 ## [1.9.62] 2026-12-16 07:10
 
 自建 PHP 图床源码一键下载 + Go 上传指标 + 账号行投影缓存。
