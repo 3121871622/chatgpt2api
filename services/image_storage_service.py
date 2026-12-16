@@ -74,6 +74,13 @@ IMAGEBED_URL_WAIT_SECS = 120.0
 # window (never below the base window).
 IMAGEBED_URL_WAIT_LARGE_SECS = 240.0
 IMAGEBED_URL_WAIT_LARGE_MIN_BYTES = 6 * 1024 * 1024
+# PHP image bed default IMAGE_BED_MAX_BYTES (32 MiB, see imagebed/config.example.php).
+# A delivery payload above this limit is rejected by the image bed with HTTP
+# 413 and can never upload; checking it upfront avoids a 120/240s URL wait for
+# an answer that cannot arrive and four retry rounds (30/120/300s) on a
+# permanent rejection.  Measured 2026-12-16 12:48~12:58: 33.5MiB/33.6MB 4K
+# originals waited 240s then fell back locally and retried twice more.
+IMAGEBED_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 # Only log successful waits that actually held the request for a while.
 IMAGEBED_URL_WAIT_SLOW_LOG_SECS = 30.0
 # Delivery copies above this edge get a slightly lower WebP quality: at 4K the
@@ -1233,6 +1240,10 @@ class ImageStorageService:
         timeout = self._imagebed_url_wait_seconds(0)
         if timeout <= 0:
             return None
+        try:
+            delivery_max_edge, _delivery_quality = imagebed_delivery_settings(self.settings())
+        except Exception:
+            delivery_max_edge = 0
         size_bytes = 0
         while True:
             with self._index_guard():
@@ -1245,6 +1256,22 @@ class ImageStorageService:
                     # large-image budget.
                     size_bytes = item_size
                     timeout = self._imagebed_url_wait_seconds(size_bytes)
+                if (
+                    not _clean(item.get("remote_url"))
+                    and delivery_max_edge <= 0
+                    and size_bytes > IMAGEBED_MAX_UPLOAD_BYTES
+                ):
+                    # The delivery copy is the untouched original and exceeds the
+                    # PHP upload limit, so it can never get a remote URL; answer
+                    # the local fallback immediately instead of blocking the
+                    # request for the full large-image window.
+                    logger.info({
+                        "event": "imagebed_url_wait_skipped_oversized",
+                        "rel": rel,
+                        "size_bytes": size_bytes,
+                        "limit_bytes": IMAGEBED_MAX_UPLOAD_BYTES,
+                    })
+                    return item
                 remote_url = _clean(item.get("remote_url"))
                 if remote_url:
                     waited_ms = int((time.monotonic() - started) * 1000)
@@ -3029,6 +3056,16 @@ class ImageStorageService:
             max_edge=max_edge,
             quality=quality,
         )
+        if len(delivery_payload) > IMAGEBED_MAX_UPLOAD_BYTES:
+            return self._record_imagebed_upload_failure(
+                rel,
+                (
+                    f"交付图 {len(delivery_payload)} 字节超过图床单文件上限 "
+                    f"{IMAGEBED_MAX_UPLOAD_BYTES} 字节，保留本地原图"
+                ),
+                attempts_before,
+                give_up=True,
+            )
         filename = imagebed_delivery_filename(Path(rel).name, delivery_extension)
         content_type = image_mime_type(delivery_payload)
         # The international link is slow: a 60s timeout turned every large PNG
@@ -3079,6 +3116,8 @@ class ImageStorageService:
         rel: str,
         error: str,
         attempts_before: int,
+        *,
+        give_up: bool = False,
     ) -> float | None:
         """Record a failed attempt, retry with backoff, or give up on the bed.
 
@@ -3091,7 +3130,7 @@ class ImageStorageService:
         retry_index = attempts - 1
         retry_delay: float | None = None
         retry_budget = min(IMAGEBED_UPLOAD_MAX_RETRIES, len(IMAGEBED_UPLOAD_RETRY_DELAYS))
-        if retry_index < retry_budget:
+        if not give_up and retry_index < retry_budget:
             retry_delay = IMAGEBED_UPLOAD_RETRY_DELAYS[retry_index]
         with self._item_guard(rel):
             with self._index_guard():

@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.71] 2026-12-16 13:35
+
+超大原图（> 图床 32MiB 上限）快速本地回退，不再白等 240s 并空转 4 轮重试。
+
+### 背景（高峰实测 12:48~12:58）
+- 4K 原图（`imagebed_delivery_max_edge=0` 原图直传）达 29~33.6MiB：33.5MiB / 33.6MB 两张超过 PHP 图床单文件上限 33,554,432 字节，网关与 PHP 回退均返回 HTTP 413；另一张 30.6MB 上传超时（网关 320s）→ URL 等待 240s 后回退本地并后台重试。
+- 结果：请求被迫等待 120/240s 才拿到本地 URL；超大图（>32MiB）被永久 413 拒绝却仍按 30/120/300s 重试 4 轮，`pending` 滞留且占用上传 worker；本地原图始终保留，无数据丢失。
+
+### 改动
+- `services/image_storage_service.py`：
+  - 新增 `IMAGEBED_MAX_UPLOAD_BYTES = 32 * 1024 * 1024`（对齐 PHP `IMAGE_BED_MAX_BYTES` 默认值；图床 health 也返回 33554432）。
+  - `_wait_for_imagebed_remote`：当交付副本即原图（`imagebed_delivery_max_edge <= 0`）且条目大小超过上限、无 `remote_url` 时立即返回（记 `imagebed_url_wait_skipped_oversized` INFO），不再等待 120/240s；开启压缩时（`max_edge > 0`）仍正常等待（压缩后可能低于上限）。
+  - `_process_imagebed_upload`：交付副本超过上限时直接判定永久失败（`give_up=True`，不请求网关/PHP、不排重试），索引置 `imagebed_failed=true / storage=local / local=true`，保留本地原图；`_record_imagebed_upload_failure` 新增 `give_up` 参数。
+  - 重试预算 / URL 等待策略 / 压缩设置均不变；仅跳过确定不可能成功的上传。
+- 测试：新增 3 个用例（异步上传超限立即放弃且不请求网关/PHP；原图直传超限时 URL 等待立即返回；开启压缩时仍等待）。
+
+### 验证
+- 全量 pytest：**1036 passed / 1 skipped**（1.9.54~1.9.71 累计 +144）；Go 与前端未改。
+- 上线后：下一张 >32MiB 原图应立刻返回本地 URL（无 240s 等待、无 gateway/fallback 请求、无重试），索引无 pending 残留；正常尺寸上传不受影响；观察 `imagebed_url_wait_skipped_oversized` 与 pending 归零。
+
+### 边界
+- 上限常量按 PHP 默认 32MiB；若未来调整 PHP `IMAGE_BED_MAX_BYTES`，需同步该常量（或从 health `max_bytes` 读取）。
+- 仅替换本地 URL 回退时机与永久失败判定，不改变压缩/保留/清理规则。
+
 ## [1.9.70] 2026-12-16 11:20
 
 修复图床 Go 客户端 HTTP/2 单连接拥塞：并发大图上传与健康探测不再互相拖死。
