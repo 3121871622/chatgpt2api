@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.72] 2026-12-16 16:35
+
+上传队列积压时跳过 URL 等待，优先返回本地原图（外网链路拥塞保护）。
+
+### 背景（16:00 高峰实测）
+- 外网链路（运营机 → 武汉 HTTPS 上传）严重拥塞：1.3MB 上传 60s 超时（约 13KB/s）；同时段 SFTP 1.3MB 仅 1.6s、健康探测 0.49s、武汉本地上传 5.2MB 0.26s、下载 >500KB/s → 非服务/代码问题；临时测试 8080/8443 端口同样慢（非端口 QoS），已还原 nginx/UFW。
+- 结果：网关上传 avg=119s、last=231s、failed=54、retries=56；Python fallback 22 次/15m（gateway 320s 读超时）；`imagebed_url_wait_timeout` 10 次/15m；pending=37；new-api 15m avg=214.5s、≥120s=21/28、max=536s。
+
+### 改动
+- `services/image_storage_service.py`：
+  - 新增 `IMAGEBED_URL_WAIT_BACKLOG_MAX = 8`、`IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS = 90`。
+  - `_wait_for_imagebed_remote` 开头检查上传队列：若 pending 数 > 8 或最老 pending 已等待 > 90s，则**立即返回当前条目（本地 URL 回退）**并记录 `imagebed_url_wait_skipped_backlog`（pending / oldest_pending_secs / limits），不再等 120/240s；后台上传继续，成功后索引仍会更新为图床 URL；积压恢复（pending ≤ 8 且最老 < 90s）后自动恢复正常等待；超大图（1.9.71）与压缩判断保持优先。
+  - 上传重试 / 回退 / 超时策略不变。
+- 测试：新增 3 个用例（pending 超限跳过、最老 pending 超时跳过、积压恢复后正常等待/超时）；既有 URL 等待与超大图测试保持通过。
+
+### 验证
+- 全量 pytest：**1039 passed / 1 skipped**（1.9.54~1.9.72 累计 +147）；Go 与前端未改。
+- 上线后：积压期间新请求应立即返回本地 URL（无 120/240s 等待），`imagebed_url_wait_skipped_backlog` 出现、`imagebed_url_wait_timeout` 归零、new-api 15m avg / ≥120s 显著回落；pending 仍由后台 worker 继续上传/重试，链路恢复后恢复图床 URL。
+
+### 边界
+- 仅在积压/超龄时跳过等待；正常负载（pending ≤ 8 且新鲜）仍按 120/240s 等待图床 URL。
+- 跳过仅影响本次响应的 URL 选择；上传、重试、索引更新、清理策略均不变，原图本地完整保留。
+
 ## [1.9.71] 2026-12-16 13:35
 
 超大原图（> 图床 32MiB 上限）快速本地回退，不再白等 240s 并空转 4 轮重试。

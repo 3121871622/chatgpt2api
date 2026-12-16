@@ -81,6 +81,14 @@ IMAGEBED_URL_WAIT_LARGE_MIN_BYTES = 6 * 1024 * 1024
 # permanent rejection.  Measured 2026-12-16 12:48~12:58: 33.5MiB/33.6MB 4K
 # originals waited 240s then fell back locally and retried twice more.
 IMAGEBED_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
+# When the upload queue backs up because the network is slow (measured
+# 2026-12-16 16:00: pending 37, gateway upload avg 119s, 22 Python fallbacks in
+# 15m, new-api avg 214s), waiting the normal 120/240s URL window almost always
+# ends in a timeout and multiplies request latency.  If the queue already shows
+# a backlog, return the local URL immediately and let the background worker keep
+# uploading; a successful upload still updates the catalog to the image-bed URL.
+IMAGEBED_URL_WAIT_BACKLOG_MAX = 8
+IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS = 90.0
 # Only log successful waits that actually held the request for a while.
 IMAGEBED_URL_WAIT_SLOW_LOG_SECS = 30.0
 # Delivery copies above this edge get a slightly lower WebP quality: at 4K the
@@ -1244,6 +1252,37 @@ class ImageStorageService:
             delivery_max_edge, _delivery_quality = imagebed_delivery_settings(self.settings())
         except Exception:
             delivery_max_edge = 0
+        with self._index_guard():
+            snapshot = self._load_clean_index()
+        initial_item = snapshot.get(rel)
+        if isinstance(initial_item, dict) and not _clean(initial_item.get("remote_url")):
+            pending_count = 0
+            oldest_pending_secs = 0.0
+            now_naive = beijing_now().replace(tzinfo=None)
+            for value in snapshot.values():
+                if not isinstance(value, dict) or not value.get("imagebed_pending"):
+                    continue
+                pending_count += 1
+                created = parse_to_beijing_naive(value.get("created_at"))
+                if created is not None:
+                    oldest_pending_secs = max(
+                        oldest_pending_secs,
+                        (now_naive - created).total_seconds(),
+                    )
+            if (
+                pending_count > IMAGEBED_URL_WAIT_BACKLOG_MAX
+                or oldest_pending_secs > IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS
+            ):
+                logger.warning({
+                    "event": "imagebed_url_wait_skipped_backlog",
+                    "rel": rel,
+                    "size_bytes": max(0, _to_int(initial_item.get("size"))),
+                    "pending": pending_count,
+                    "oldest_pending_secs": round(oldest_pending_secs, 1),
+                    "limit_pending": IMAGEBED_URL_WAIT_BACKLOG_MAX,
+                    "limit_age_secs": IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS,
+                })
+                return initial_item
         size_bytes = 0
         while True:
             with self._index_guard():
