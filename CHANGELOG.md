@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.73] 2026-12-16 17:05
+
+细化 URL 等待的积压判定：按 worker 容量放行，重试中的旧项不再长期禁用图床等待。
+
+### 背景（16:45 恢复期观察）
+- 16:45 上传链路已恢复：15 分钟 `upload_done=126`、`pending 108→9`、最新 5 张重新全为 imagebed；但 pending 中仍有 1 个 15:33 的旧项（`imagebed_attempts=3`）→ `oldest_pending_secs` 持续 >90s，导致 `imagebed_url_wait_skipped_backlog` 仍每请求触发（15m 19 次），新请求继续被强制回退本地 URL，即使上传已恢复。
+- 根因：1.9.72 用「pending > 8 或最老 pending > 90s」判定积压；少量已进入重试（attempts ≥ 1）的历史遗留项会长期满足年龄条件；且固定 8 未考虑 16 worker 的并发容量。
+
+### 改动
+- `services/image_storage_service.py` `_wait_for_imagebed_remote`：
+  - 积压上限改为 `max(IMAGEBED_URL_WAIT_BACKLOG_MAX, imagebed_upload_concurrency)`（线上 16 worker → 16；默认 4 → 8）：队列不超过 worker 容量时仍正常等待 URL；
+  - 年龄判定只统计**尚未尝试**（`imagebed_attempts` 为空/0）的 pending 项；已进入重试的旧项不再触发跳过，避免链路恢复后仍长期强制本地 URL；
+  - `imagebed_url_wait_skipped_backlog` 事件的 `pending` / `oldest_pending_secs` / `limit_pending` 语义同步更新。
+- 测试：新增 2 个用例（worker 容量 16 时 9 项排队仍等待；旧的重试中项不触发跳过）；既有 1.9.72 用例保持通过。
+
+### 验证
+- 全量 pytest：**1041 passed / 1 skipped**（1.9.54~1.9.73 累计 +149）；Go 与前端未改。
+- 上线后：pending 9 且 worker=16 时应恢复 URL 等待（`imagebed_url_wait_skipped_backlog` 停止、`imagebed_url_wait_done` 出现、最新图重新为 imagebed）；仅当队列超过 worker 容量或出现长期未尝试积压时才跳过。
+
+### 边界
+- 仅调整跳过条件；上传、重试、回退、索引与清理策略不变。
+- 重试中的旧项仍会继续按 30/120/300s 重试直至成功或放弃（4 次上限），不会因为不再触发跳过而被丢弃。
+
 ## [1.9.72] 2026-12-16 16:35
 
 上传队列积压时跳过 URL 等待，优先返回本地原图（外网链路拥塞保护）。

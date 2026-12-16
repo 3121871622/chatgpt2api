@@ -1252,6 +1252,16 @@ class ImageStorageService:
             delivery_max_edge, _delivery_quality = imagebed_delivery_settings(self.settings())
         except Exception:
             delivery_max_edge = 0
+        try:
+            upload_concurrency = self._imagebed_upload_concurrency()
+        except Exception:
+            upload_concurrency = 1
+        # A queue no longer than the worker pool is still drained immediately, so
+        # waiting for a URL is worthwhile; only a real queue (or workers stuck on
+        # never-attempted items) indicates degraded uploads.  Stragglers that are
+        # already on a retry (attempts >= 1) must not keep every new request in
+        # local-fallback mode after the upload path recovers.
+        backlog_limit = max(IMAGEBED_URL_WAIT_BACKLOG_MAX, upload_concurrency)
         with self._index_guard():
             snapshot = self._load_clean_index()
         initial_item = snapshot.get(rel)
@@ -1263,6 +1273,9 @@ class ImageStorageService:
                 if not isinstance(value, dict) or not value.get("imagebed_pending"):
                     continue
                 pending_count += 1
+                if value.get("imagebed_attempts"):
+                    # Already being retried: it no longer blocks new uploads.
+                    continue
                 created = parse_to_beijing_naive(value.get("created_at"))
                 if created is not None:
                     oldest_pending_secs = max(
@@ -1270,7 +1283,7 @@ class ImageStorageService:
                         (now_naive - created).total_seconds(),
                     )
             if (
-                pending_count > IMAGEBED_URL_WAIT_BACKLOG_MAX
+                pending_count > backlog_limit
                 or oldest_pending_secs > IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS
             ):
                 logger.warning({
@@ -1279,7 +1292,7 @@ class ImageStorageService:
                     "size_bytes": max(0, _to_int(initial_item.get("size"))),
                     "pending": pending_count,
                     "oldest_pending_secs": round(oldest_pending_secs, 1),
-                    "limit_pending": IMAGEBED_URL_WAIT_BACKLOG_MAX,
+                    "limit_pending": backlog_limit,
                     "limit_age_secs": IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS,
                 })
                 return initial_item
