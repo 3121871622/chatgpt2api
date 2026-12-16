@@ -1260,7 +1260,15 @@ class ImageStorageService:
         # waiting for a URL is worthwhile; only a real queue (or workers stuck on
         # never-attempted items) indicates degraded uploads.  Stragglers that are
         # already on a retry (attempts >= 1) must not keep every new request in
-        # local-fallback mode after the upload path recovers.
+        # local-fallback mode after the upload path recovers.  Assets currently
+        # being uploaded are also excluded from the age check: a slow large
+        # upload still has attempts == None until it fails, so counting it made
+        # healthy-but-slow transfers look like stuck queue items.
+        try:
+            with self._imagebed_upload_condition:
+                inflight_rels = set(self._imagebed_upload_inflight)
+        except Exception:
+            inflight_rels = set()
         backlog_limit = max(IMAGEBED_URL_WAIT_BACKLOG_MAX, upload_concurrency)
         with self._index_guard():
             snapshot = self._load_clean_index()
@@ -1269,12 +1277,13 @@ class ImageStorageService:
             pending_count = 0
             oldest_pending_secs = 0.0
             now_naive = beijing_now().replace(tzinfo=None)
-            for value in snapshot.values():
+            for pending_rel, value in snapshot.items():
                 if not isinstance(value, dict) or not value.get("imagebed_pending"):
                     continue
                 pending_count += 1
-                if value.get("imagebed_attempts"):
-                    # Already being retried: it no longer blocks new uploads.
+                if value.get("imagebed_attempts") or pending_rel in inflight_rels:
+                    # Already being retried / currently uploading: it is not a
+                    # stuck queue entry and must not trigger the age shortcut.
                     continue
                 created = parse_to_beijing_naive(value.get("created_at"))
                 if created is not None:
