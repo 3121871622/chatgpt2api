@@ -40,6 +40,10 @@ from services.proxy_service import proxy_settings
 from services.realtime_monitor_service import realtime_monitor_service
 from services.retention_cleanup_service import retention_cleanup_coordinator, start_retention_cleanup_scheduler
 from services.runtime_configuration import DEFAULT_THREAD_TOKENS
+from utils.glibc_memory import (
+    configure_allocator,
+    start_memory_trim_scheduler,
+)
 from utils.log import logger
 
 
@@ -176,6 +180,17 @@ def _seed_hardware_defaults() -> None:
 
 def create_app() -> FastAPI:
     app_version = config.app_version
+    # Pin glibc malloc thresholds before background threads/arenas multiply:
+    # multi-megabyte image buffers then go through mmap/munmap instead of
+    # fragmenting per-thread arenas (see utils/glibc_memory.py for measurements).
+    try:
+        allocator = configure_allocator()
+        if allocator.get("available"):
+            logger.info({"event": "memory_allocator_configured", **allocator})
+        else:
+            logger.debug({"event": "memory_allocator_configured", **allocator})
+    except Exception as exc:  # noqa: BLE001 - tuning is best-effort
+        logger.debug({"event": "memory_allocator_configure_failed", "error": str(exc)[:200]})
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -226,6 +241,7 @@ def create_app() -> FastAPI:
         cleanup_thread = start_retention_cleanup_scheduler(stop_event)
         account_cleanup_thread = start_account_cleanup_scheduler(stop_event)
         imagebed_cleanup_thread = start_imagebed_cleanup_scheduler(stop_event)
+        memory_trim_thread = start_memory_trim_scheduler(stop_event)
         dashboard_metrics_thread = dashboard_metrics_service.start_refresh_scheduler(
             log_service,
             stop_event,
@@ -238,6 +254,8 @@ def create_app() -> FastAPI:
             thread.join(timeout=1)
             account_cleanup_thread.join(timeout=1)
             imagebed_cleanup_thread.join(timeout=1)
+            if memory_trim_thread is not None:
+                memory_trim_thread.join(timeout=1)
             dashboard_metrics_thread.join(timeout=1)
             prober.stop()
             governor().stop()

@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.76] 2026-12-17 00:35
+
+glibc 内存分配器调优 + 定时 malloc_trim：抑制图像大缓冲导致的 RSS 虚高。
+
+### 背景（00:00 巡检发现）
+- 1.9.75 降线程后（136 线程）uvicorn RSS 仍从 449MB（21:58 重启）→ 1.24GB（23:00）→ 2.06GB（00:01），容器 2.04GB；同期 158 次图床上传（2~30MB 缓冲）、12/16 共 2,559 笔；线程数稳定。
+- 内存映射分析（host `/proc/<pid>/smaps`）：2.0GB 匿名私有脏页、1,128 个映射，含多个 50~120MB 匿名块 + 211MB heap；判断为 glibc 动态 `M_MMAP_THRESHOLD` 放大后大图缓冲落入线程 arena 堆、释放后不回 OS 的碎片滞留（非单一对象泄漏）。
+- 容器内对照实验（8 线程 × 25 次 8MB 分配/释放）：默认 RSS 76MB；`mallopt(M_MMAP_THRESHOLD=128KB, M_TRIM_THRESHOLD=128KB, M_ARENA_MAX=4)` 后仅 11MB。
+
+### 改动
+- 新增 `utils/glibc_memory.py`：
+  - `configure_allocator()`：Linux/glibc 下设置 `M_MMAP_THRESHOLD=128KB`、`M_TRIM_THRESHOLD=128KB`、`M_ARENA_MAX=4`（非 glibc / 非 Linux 安全 no-op，不抛异常）。
+  - `trim_malloc()` 调用 `malloc_trim(0)` 归还空闲 arena 页；`start_memory_trim_scheduler(stop_event, interval_seconds=60)` 起守护线程（环境变量 `QINGMENG_MALLOC_TRIM_INTERVAL_SECS` 可调，`<=0` 关闭）。
+- `api/app.py`：`create_app()` 启动即调用 `configure_allocator()` 并记录 `memory_allocator_configured`；lifespan 启动 `malloc-trimmer` 线程、关闭时 join。
+- 测试：新增 3 个用例（跨平台安全 / diagnostics、trim 调度启停、禁用方式）；全量 pytest **1055 passed / 1 skipped**（1.9.54~1.9.76 累计 +163）。
+
+### 验证
+- 上线后：启动日志应出现 `memory_allocator_configured`（mmap_threshold / trim_threshold / arena_max 均为 true）；重启 RSS 约 450MB，持续上传后增长应显著低于此前（2h 内 450MB→2.06GB）；后续巡检对比 RSS 与线程；业务链路不受影响。
+
+### 边界
+- 仅 Linux glibc 生效；其他平台自动 no-op。
+- 参数可通过环境/常量调整；如 glibc 版本不支持某 mallopt 参数，对应项为 false 但不影响其他项。
+- 不改变业务缓存/对象生命周期；如未来确认仍有真实对象泄漏，再做针对性修复。
+
 ## [1.9.75] 2026-12-16 22:20
 
 后台接口 gzip 压缩 + 监控列表紧凑投影；线程/内存参数优化（512→64 / 64→32）。
