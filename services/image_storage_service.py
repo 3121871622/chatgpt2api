@@ -1745,7 +1745,17 @@ class ImageStorageService:
                     changed = True
 
             items: list[dict[str, object]] = []
-            public_base_url = _clean(self.settings().get("public_base_url"))
+            storage_settings = self.settings()
+            public_base_url = _clean(storage_settings.get("public_base_url"))
+            imagebed_retention_hours = _setting_int(
+                storage_settings, "imagebed_retention_hours", 0, 0, 87_600
+            )
+            imagebed_fallback_cutoff = (
+                beijing_now().replace(tzinfo=None)
+                - timedelta(hours=float(imagebed_retention_hours), minutes=30.0)
+                if imagebed_retention_hours > 0
+                else None
+            )
             for rel, item in list(indexed.items()):
                 if not _is_image_rel(rel):
                     indexed.pop(rel, None)
@@ -1817,15 +1827,27 @@ class ImageStorageService:
                     continue
                 if end_date and day > end_date:
                     continue
+                r2_url = self._r2_url_for_item(item)
+                remote_url = r2_url or self._imagebed_url_for_item(item)
+                if (
+                    remote_url
+                    and not r2_url
+                    and imagebed_fallback_cutoff is not None
+                    and bool(item.get("local"))
+                    and not bool(item.get("imagebed_pending"))
+                ):
+                    # The PHP image bed deletes files after its retention window
+                    # while the local fallback copy may still exist (longer
+                    # local retention).  Serve the local URL once the remote copy
+                    # has certainly expired so gallery links keep working.
+                    created = parse_to_beijing_naive(item.get("created_at"))
+                    if created is not None and created < imagebed_fallback_cutoff:
+                        remote_url = ""
                 items.append({
                     **item,
                     "rel": rel,
                     "path": rel,
-                    "url": (
-                        self._r2_url_for_item(item)
-                        or self._imagebed_url_for_item(item)
-                        or self._public_url(rel, base_url, public_base_url)
-                    ),
+                    "url": remote_url or self._public_url(rel, base_url, public_base_url),
                 })
             if changed:
                 self._save_index(indexed)

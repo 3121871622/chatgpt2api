@@ -7,6 +7,25 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.68] 2026-12-16 08:50
+
+图库旧图链接回退：图床已过保留期但本地副本仍在时改用本地 URL。
+
+### 背景
+- 1.9.67 清理后索引 2,194 项：`imagebed+local` 1,767（本地 24h 回退副本）+ `local-only` 427；其中约 1,415 项创建于 10h 前（PHP 图床已按 10h 保留删除远端文件），但 `list_items` 仍优先返回 imagebed 远程 URL → 图库旧图链接 404（本地副本尚存）。
+- 本地图片保留 24h，因此 10~24h 窗口内应回退本地 `/images/...`。
+
+### 改动
+- `list_items`：读取 `imagebed_retention_hours`；对「imagebed 远程 URL 且 `local=true` 且非 pending 且 `created_at < now - retention - 30min`」的条目返回本地 `_public_url`；R2 条目、local-only、pending、保留期内的图床条目保持原逻辑；`retention=0` 时禁用回退。
+- 测试：新增 2 个用例（过期回退 / 新鲜保留 / R2 / 本地 / 待上传不受影响；retention=0 禁用回退）。
+
+### 验证
+- 全量 pytest：**1032 passed / 1 skipped**（1.9.54~1.9.68 累计 +140）；Go 与前端未改。
+- 上线后验证 `/api/images` 中 >10h 的 imagebed+local 条目 URL 变为 `/images/...`，近期条目仍为 `image.317ak.com`；旧图链接可正常打开。
+
+### 边界
+- 回退判定基于 `created_at` + retention + 30min 宽限；若容量清理（`max_mb`）提前删除远端，仍可能短暂保留远程 URL 至创建时间超过保留期；本地 24h 清理后条目按既有本地清理逻辑处理。
+
 ## [1.9.67] 2026-12-16 08:35
 
 图库索引陈旧条目清理：图床清理后同步裁剪死链。
