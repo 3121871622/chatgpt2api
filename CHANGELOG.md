@@ -7,6 +7,28 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.70] 2026-12-16 11:20
+
+修复图床 Go 客户端 HTTP/2 单连接拥塞：并发大图上传与健康探测不再互相拖死。
+
+### 背景（高峰实测，10:35~11:05）
+- 流量升至约 148 笔/h 后，网关图床上传变为 150~320s/张（avg 117s、inflight 14、failed 14、retries 15）；15 分钟内 `imagebed_url_wait_timeout` 43 次，请求回退本地 URL；看门狗 `imagebed_health_degraded` 连续失败 13~15 次（15s 超时）。
+- 同时段从同容器用 curl 新建连接上传同一 2.1MB 图片仅 **4.2s**、health 0.54s；武汉机负载 0.05、内存 1.3G/16G、PHP-FPM 34/150、磁盘 9%、网卡 rx 峰值 >1MB/s。说明不是图床或带宽故障，而是 Go 客户端把并发上传与健康探测都复用到**一条 HTTP/2 连接**，在并发大 POST 下被 nginx HTTP/2 流控拖慢/饿死（同连接上的 health 也被拖到 15s 超时）。
+- Python 侧回退 PHP 上传（HTTP/1.1）正常，因此用户请求通过本地 URL 回退仍成功（monitor sr=100%），但耗时被拉长。
+
+### 改动
+- `gateway/internal/imagebed/client.go`：`NewClient()` 关闭 HTTP/2（`ForceAttemptHTTP2=false` + 空 `TLSNextProto`），改走 HTTP/1.1 连接池（每主机最多 32 空闲、总 64 空闲）；并发上传各用独立 TCP 连接，健康探测不再与上传共享单连接；保留 10s dial / 15s TLS 超时等配置，并注释记录本次实测数据。
+- `client_test.go` 新增 `TestNewClientDisablesHTTP2ForUploadIsolation`（断言 h2 关闭与连接池容量）。
+- Python 与前端无改动。
+
+### 验证
+- 全量 pytest：**1033 passed / 1 skipped**；Go `internal/imagebed` 测试通过、`go vet` 通过。
+- 上线后验证：`imagebed_gateway_upload_done` 耗时回落（预期 ~5~20s）、`uploads.inflight` 清零、`imagebed_url_wait_timeout` 归零、watchdog `last_probe_ok=true`；再用压测确认上传/租约正常；观察高峰 `≥120s` 与 `avg` 回落。
+
+### 边界
+- 关闭 h2 后单主机最多 32 个空闲 HTTP/1.1 连接（活跃连接不受限）；上传并发很高时会多占少量本机 TCP 连接，量级可控。
+- 不改变上传超时/重试/URL 等待策略；图床真实不可用时仍按原超时与 PHP 回退逻辑处理。
+
 ## [1.9.69] 2026-12-16 09:05
 
 本地保留清理后联动裁剪图床索引，消除保留期边界死链。

@@ -17,6 +17,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -237,6 +238,15 @@ type Client struct {
 
 // NewClient builds an image-bed HTTP client with connection pooling and
 // sane dial/TLS timeouts.  Per-request deadlines come from the caller context.
+//
+// HTTP/2 is deliberately disabled: Go multiplexes every request to a host onto
+// one HTTP/2 connection, and nginx's HTTP/2 receive-window handling starves
+// concurrent large uploads sharing that connection.  Measured 2026-12-16
+// 10:35-11:05 during the traffic ramp: 14 concurrent 2-3MB uploads crawled at
+// 150-320s each and 15s health probes sharing the connection timed out, while a
+// fresh curl upload of the same 2.1MB image over a new connection took 4.2s and
+// health took 0.54s.  HTTP/1.1 gives each concurrent upload its own TCP
+// connection from the pool, so one slow connection cannot stall the rest.
 func NewClient() *Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -244,7 +254,10 @@ func NewClient() *Client {
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
 		}).DialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2: false,
+		// Empty non-nil map is the documented way to keep net/http from
+		// negotiating h2 even when the server advertises it via ALPN.
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		MaxIdleConns:          64,
 		MaxIdleConnsPerHost:   32,
 		IdleConnTimeout:       90 * time.Second,

@@ -418,3 +418,25 @@ func TestHealthKeepsOptionalTokenHeader(t *testing.T) {
 		t.Fatalf("optional token header: got %q", got.header.Get("X-Api-Token"))
 	}
 }
+
+// TestNewClientDisablesHTTP2 guards the 2026-12-16 traffic-ramp incident:
+// concurrent large uploads multiplexed on Go's single HTTP/2 connection to
+// nginx crawled at 150-320s and starved the watchdog health probe, while fresh
+// HTTP/1.1 connections completed the same upload in ~4s.  The transport must
+// keep HTTP/2 off so uploads get independent pooled connections.
+func TestNewClientDisablesHTTP2ForUploadIsolation(t *testing.T) {
+	client := NewClient()
+	tr, ok := client.HTTPClient.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport = %T, want *http.Transport", client.HTTPClient.Transport)
+	}
+	if tr.ForceAttemptHTTP2 {
+		t.Fatal("ForceAttemptHTTP2 must be false (single shared h2 connection starves concurrent uploads)")
+	}
+	if tr.TLSNextProto == nil || len(tr.TLSNextProto) != 0 {
+		t.Fatalf("TLSNextProto must be an empty non-nil map to disable h2 negotiation, got %#v", tr.TLSNextProto)
+	}
+	if tr.MaxIdleConnsPerHost < 16 {
+		t.Fatalf("MaxIdleConnsPerHost = %d, want >= 16 for concurrent uploads", tr.MaxIdleConnsPerHost)
+	}
+}
