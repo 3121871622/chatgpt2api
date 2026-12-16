@@ -7,6 +7,26 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.69] 2026-12-16 09:05
+
+本地保留清理后联动裁剪图床索引，消除保留期边界死链。
+
+### 背景
+- 1.9.67 裁剪只删除 `local=false` 的过期 imagebed 行；1.9.68 上线后发现 12 条 12/15 08:05~08:10 的旧图：图床清理时本地副本仍在（24h 保留未到）→ 被保留；随后本地 24h 清理删掉本地副本 → 变成 imagebed-only 死链，需等下一次图床清理（约 1h）才清掉。
+- 根因：本地图片保留清理与图床索引裁剪没有联动。
+
+### 改动
+- `services/image_service.py` 新增 `_prune_imagebed_index_after_local_cleanup()`：本地清理（`cleanup_image_retention` 与 `cleanup_expired_images`）完成后，若当前存储模式为 `imagebed` 且 `imagebed_retention_hours > 0`，调用 `prune_expired_imagebed_index(retention_hours)`；有删除时记 `imagebed_index_prune_after_local_cleanup` INFO；失败仅 debug，不影响清理结果。
+- 测试：新增 1 个用例（imagebed 模式触发；local 模式 / retention=0 不触发）。
+
+### 验证
+- 全量 pytest：**1033 passed / 1 skipped**（1.9.54~1.9.69 累计 +141）；Go 与前端未改。
+- 上线后：本地清理（24h 保留）执行后旧图床死链立即被裁剪；配合 1.9.67/1.9.68，图库索引只保留有效条目（本地 24h + 图床 10h 内），旧图链接回退本地 URL。
+
+### 边界
+- 仅在 imagebed 模式且 retention>0 时触发；联动只裁剪索引行，不再删除文件。
+- 边界宽限仍为 30 分钟（与 1.9.67 一致）。
+
 ## [1.9.68] 2026-12-16 08:50
 
 图库旧图链接回退：图床已过保留期但本地副本仍在时改用本地 URL。

@@ -19,6 +19,7 @@ from services.image_storage_service import (
     normalize_image_relative_path,
 )
 from services.image_tags_service import load_tags, remove_tags
+from utils.log import logger
 
 THUMBNAIL_SIZE = (320, 320)
 
@@ -194,6 +195,35 @@ def preview_image_retention_cleanup(retention_hours: int | None = None) -> dict[
     }
 
 
+def _prune_imagebed_index_after_local_cleanup() -> None:
+    """Drop image-bed index rows that lost their local fallback after cleanup.
+
+    Image-bed entries inside the 24h local-retention window were intentionally
+    kept by the image-bed prune (they still had a local copy), but once the
+    local copy expires they become remote-URL-only rows older than the image-bed
+    retention.  Pruning right after local cleanup closes that boundary race so
+    no dead gallery links survive until the next image-bed cleanup pass.
+    """
+    try:
+        settings = config.get_image_storage_settings()
+        if str(settings.get("mode") or "").strip() != "imagebed":
+            return
+        retention_hours = int(settings.get("imagebed_retention_hours") or 0)
+        if retention_hours <= 0:
+            return
+        removed = image_storage_service.prune_expired_imagebed_index(retention_hours)
+        if removed > 0:
+            logger.info({
+                "event": "imagebed_index_prune_after_local_cleanup",
+                "removed": removed,
+            })
+    except Exception as exc:  # noqa: BLE001 - best-effort hygiene after cleanup
+        logger.debug({
+            "event": "imagebed_index_prune_after_local_cleanup_failed",
+            "error": str(exc)[:200],
+        })
+
+
 def cleanup_image_retention(retention_hours: int | None = None) -> dict[str, int | bool]:
     hours = _retention_hours(retention_hours, config.image_retention_hours)
     targets = _retention_cleanup_targets(hours)
@@ -217,6 +247,7 @@ def cleanup_image_retention(retention_hours: int | None = None) -> dict[str, int
     _cleanup_empty_dirs(config.images_dir)
     _cleanup_empty_dirs(config.image_thumbnails_dir)
     _invalidate_storage_stats_cache()
+    _prune_imagebed_index_after_local_cleanup()
     return {
         "removed": removed,
         "removed_size_bytes": removed_size_bytes,
@@ -230,6 +261,7 @@ def cleanup_expired_images(retention_hours: int | None = None) -> dict[str, int]
 
     result = retention_cleanup_coordinator.run_images(retention_hours)
     _invalidate_storage_stats_cache()
+    _prune_imagebed_index_after_local_cleanup()
     return {
         "removed": int(result["removed"]),
         "removed_size_bytes": int(result["removed_size_bytes"]),
