@@ -96,7 +96,12 @@ export interface RealtimeMonitorResponse {
 
 export const monitorApi = {
   realtime() {
-    return apiClient.get<never, RealtimeMonitorResponse>('/api/monitor/realtime')
+    // The console list only renders summary rows; the API's compact projection
+    // cuts the ~0.8MB full snapshot (images/timings/metrics per record) to the
+    // fields these rows use.  Record details still come from the full endpoint.
+    return apiClient.get<never, RealtimeMonitorResponse>('/api/monitor/realtime', {
+      params: { compact: 1 },
+    })
   },
   detail(callId: string) {
     return apiClient.get<never, RealtimeMonitorRecordDetail>(

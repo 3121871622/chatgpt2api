@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from api import accounts, ai, image_tasks, prompts, system
 from api.errors import install_exception_handlers
+from api.http_compression import AdminGZipMiddleware
 from api.support import resolve_web_asset, require_admin, start_account_lifecycle_watcher
 from services.account_check_queue import KIND_CHECK, job_queue
 from services.account_service import account_service
@@ -262,6 +263,10 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
         expose_headers=["X-Export-Requested", "X-Exported", "X-Skipped"],
     )
+    # Admin read APIs are JSON-heavy and polled every 10s; compress /api/*
+    # JSON responses above 1KB.  /v1/* (model requests, SSE streams) and
+    # streaming downloads are deliberately left untouched.
+    app.add_middleware(AdminGZipMiddleware, minimum_size=1024)
     app.include_router(ai.create_router())
     app.include_router(accounts.create_router())
     app.include_router(image_tasks.create_router())

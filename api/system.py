@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from api.call_contract import CallDetail, CallLogStatus, CallSummaryPage
@@ -111,7 +111,11 @@ from services.image_storage_service import ImageStorageError, image_storage_serv
 from services.image_tags_service import set_tags
 from services.log_service import log_service
 from services.model_catalog_service import get_model_catalog
-from services.monitor_view import build_monitor_record_view, build_monitor_view
+from services.monitor_view import (
+    build_monitor_list_view,
+    build_monitor_record_view,
+    build_monitor_view,
+)
 from services.proxy_management_service import (
     ProxyGroupInUseError,
     normalize_proxy_node_url,
@@ -280,6 +284,7 @@ _DASHBOARD_CACHE_DEFAULT_SECONDS = 10.0
 _MONITOR_CACHE_DEFAULT_SECONDS = 2.0
 _dashboard_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
 _monitor_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
+_monitor_compact_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
 
 
 def _view_cache_seconds(name: str, default: float) -> float:
@@ -317,6 +322,8 @@ def _reset_view_caches() -> None:
         _dashboard_cache["expires_at"] = 0.0
         _monitor_cache["value"] = None
         _monitor_cache["expires_at"] = 0.0
+        _monitor_compact_cache["value"] = None
+        _monitor_compact_cache["expires_at"] = 0.0
 
 
 def _build_realtime_monitor_payload() -> dict[str, Any]:
@@ -1291,19 +1298,30 @@ def create_router(app_version: str) -> APIRouter:
         response_model=RealtimeMonitorView,
         response_model_exclude_none=True,
     )
-    async def get_realtime_monitor(authorization: str | None = Header(default=None)):
+    async def get_realtime_monitor(
+        compact: bool = False,
+        authorization: str | None = Header(default=None),
+    ):
         require_admin(authorization)
         ttl = _view_cache_seconds(
             "QINGMENG_MONITOR_CACHE_SECS", _MONITOR_CACHE_DEFAULT_SECONDS
         )
-        cached = _read_view_cache(_monitor_cache, ttl)
+        cache = _monitor_compact_cache if compact else _monitor_cache
+        cached = _read_view_cache(cache, ttl)
         if cached is not None:
-            return cached
+            return JSONResponse(cached) if compact else cached
         # Building the snapshot copies and projects up to hundreds of records;
         # keep that work off the event loop.
         payload = await run_in_threadpool(_build_realtime_monitor_payload)
         _write_view_cache(_monitor_cache, ttl, payload)
-        return payload
+        if not compact:
+            return payload
+        # The console polls every 10s and only renders summary rows; the full
+        # per-record payload (~0.8MB) stays available for direct API consumers
+        # and the record-detail endpoint.  See build_monitor_list_view().
+        slim = build_monitor_list_view(payload)
+        _write_view_cache(_monitor_compact_cache, ttl, slim)
+        return JSONResponse(slim)
 
     @router.get(
         "/api/monitor/realtime/{call_id}",

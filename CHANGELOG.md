@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.75] 2026-12-16 22:20
+
+后台接口 gzip 压缩 + 监控列表紧凑投影；线程/内存参数优化（512→64 / 64→32）。
+
+### 背景（审计发现）
+- 管理接口全部未压缩：`/api/monitor/realtime` 实测 **803KB**（80 recent + 50 slow，每条约 5.9KB：presentation 2.4KB 其中 slow_metrics 1.96KB、images 1KB、timings 0.57KB、metrics 0.55KB…），监控页每 10s 轮询；`/api/logs?limit=200` 328KB；`/api/accounts?page_size=100` 178KB；`/api/dashboard` 29KB。
+- uvicorn 进程 RSS 达 2.9GB、**596 个线程**：其中 490 个 `account-job-worker`（`account_check_workers=512`，但批量刷新/同步 max_active=16、批量检查=32，实际最多用 32 个），64 个 image-task、16 个上传、8 个 genbox 等；大量空闲线程带来内存碎片与调度开销。
+- 监控列表 UI 只渲染少量字段（call_id/endpoint/model/status/时间/账号 + presentation 摘要），详情已有独立记录接口 `/api/monitor/realtime/{call_id}`。
+
+### 改动
+- **Python 管理接口 gzip**：新增 `api/http_compression.py` 的 `AdminGZipMiddleware`（仅 `/api/*` JSON/text、有 Content-Length 且 ≥1KB 才压缩，gzip level 5；重写 content-length 并追加 Vary；`/v1/*`、SSE、ZIP/图片/流式下载保持原样）；`api/app.py` 注册；新增 7 个单测。
+- **监控紧凑投影**：`services/monitor_view.py` 新增 `build_monitor_list_view`（列表记录仅保留 8 个标量字段 + presentation；recent/active 去掉 slow_metrics（置 []）；slow 保留 slow_metrics；丢弃 summary/window/metric_labels 等详情段）；`/api/monitor/realtime?compact=1` 返回紧凑视图（独立 2s TTL 缓存；默认不带参数行为不变，详情接口不变）；前端 `monitorApi.realtime()` 改用 `compact=1`；新增 3 个单测。
+- **运行时参数**（已通过设置 API 生效）：`account_check_workers` 512→64（线程 596→170，CPU 约 25~33%→约 11%）；`image_task_workers` 64→32（随重启生效）；`worker_threads` 等未动。
+- 测试：全量 pytest **1052 passed / 1 skipped**（1.9.54~1.9.75 累计 +160）；前端 `npm run build` 通过。
+
+### 验证
+- 上线后测量：`/api/monitor/realtime?compact=1` 原始大小（预计 788KB→约 180KB）+ gzip 后（预计 <30KB）；`/api/accounts?page_size=100`、`/api/logs?limit=200` gzip 后大小；监控页刷新耗时；重启后线程数（预计约 140）与 RSS（预计从 2.9GB 回落至约 1GB 级）；业务链路（/v1 图片、/api/system/load、new-api）不受影响。
+
+### 边界
+- gzip 仅作用于 `/api/*` 有 Content-Length 的 JSON/text 响应；流式/二进制/`/v1/*` 不压缩。
+- 紧凑列表仅用于监控页轮询；直接 API 调用默认仍返回完整视图，详情接口始终完整。
+- `account_check_workers` 降至 64：批量刷新/同步上限 16、批量检查上限 32，仍有余量；若未来有 >64 并发任务需求可再调高（线程按需扩缩）。
+
 ## [1.9.74] 2026-12-16 20:35
 
 URL 等待年龄判定排除在途上传：大图慢传不再误触发本地回退。

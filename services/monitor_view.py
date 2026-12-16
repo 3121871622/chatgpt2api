@@ -834,5 +834,111 @@ def build_monitor_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_MONITOR_LIST_RECORD_FIELDS = (
+    "call_id",
+    "status",
+    "endpoint",
+    "model",
+    "ended_at",
+    "updated_at",
+    "account_email",
+    "previous_account_email",
+)
+
+_MONITOR_LIST_PRESENTATION_DEFAULTS: dict[str, Any] = {
+    "status_label": "",
+    "status_tone": "muted",
+    "stage_text": "",
+    "error_text": "",
+    "duration_text": "",
+    "metric_digest": "",
+    "egress_text": "",
+    "account_attempt_text": "",
+    "account_egress_text": "",
+    "tracked_duration_ms": 0,
+    "untracked_duration_ms": 0,
+    "slow_metrics": [],
+    "slow_reason_code": "",
+    "slow_reason": "",
+}
+
+
+def _slim_monitor_record(
+    record: Mapping[str, Any],
+    *,
+    keep_slow_metrics: bool = False,
+) -> dict[str, Any]:
+    """Project a monitor record to the fields the console list rows render.
+
+    Full records were ~5.9KB each (presentation 2.4KB incl. slow_metrics,
+    images 1KB, timings 0.6KB, metrics 0.55KB + 40 scalar fields); the 80-row
+    ``recent`` and 50-row ``slow`` lists therefore made one poll ~0.8MB.  The
+    console rows read only the scalar fields below; everything else (images,
+    timings, full metrics) is fetched on demand from the record-detail endpoint.
+    ``slow`` rows keep ``slow_metrics`` because their cards render every item.
+    """
+    presentation_source = _mapping(record.get("presentation"))
+    presentation = dict(_MONITOR_LIST_PRESENTATION_DEFAULTS)
+    for key in _MONITOR_LIST_PRESENTATION_DEFAULTS:
+        if key == "slow_metrics":
+            continue
+        if key in presentation_source:
+            presentation[key] = presentation_source[key]
+    if keep_slow_metrics:
+        presentation["slow_metrics"] = [
+            dict(item)
+            for item in presentation_source.get("slow_metrics", [])
+            if isinstance(item, Mapping)
+        ]
+    result: dict[str, Any] = {
+        field: (record.get(field) if record.get(field) is not None else "")
+        for field in _MONITOR_LIST_RECORD_FIELDS
+    }
+    result["presentation"] = presentation
+    return result
+
+
+def build_monitor_list_view(view: Mapping[str, Any]) -> dict[str, Any]:
+    """Compact monitor payload for the console polling loop (see 1.9.75).
+
+    Drops the detail-only sections (summary/window/metric labels) and projects
+    every list row.  The record-detail endpoint keeps returning the full
+    projection via :func:`build_monitor_record_view`.
+    """
+    threadpool = _mapping(view.get("threadpool"))
+    return {
+        "schema_version": _int(view.get("schema_version")) or MONITOR_SCHEMA_VERSION,
+        "updated_at": str(view.get("updated_at") or ""),
+        "threadpool": {"tokens": _int(threadpool.get("tokens"))},
+        "completed_window_text": str(view.get("completed_window_text") or ""),
+        "entry_queue_text": str(view.get("entry_queue_text") or ""),
+        "active_stage_items": [
+            dict(item)
+            for item in view.get("active_stage_items", [])
+            if isinstance(item, Mapping)
+        ],
+        "diagnostic_groups": [
+            dict(group)
+            for group in view.get("diagnostic_groups", [])
+            if isinstance(group, Mapping)
+        ],
+        "active": [
+            _slim_monitor_record(item)
+            for item in view.get("active", [])
+            if isinstance(item, Mapping)
+        ],
+        "recent": [
+            _slim_monitor_record(item)
+            for item in view.get("recent", [])
+            if isinstance(item, Mapping)
+        ],
+        "slow": [
+            _slim_monitor_record(item, keep_slow_metrics=True)
+            for item in view.get("slow", [])
+            if isinstance(item, Mapping)
+        ],
+    }
+
+
 def build_monitor_record_view(record: Mapping[str, Any]) -> dict[str, Any]:
     return _project_record(record, include_detail=True)
