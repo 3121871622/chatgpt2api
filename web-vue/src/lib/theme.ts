@@ -5,11 +5,13 @@ export type ThemeMode = 'light' | 'dark' | 'system'
 type ResolvedTheme = 'light' | 'dark'
 
 /**
- * Five independent skins.  A palette is not a hue swap: each one ships its own
+ * Independent skins.  A palette is not a hue swap: each one ships its own
  * colour system, radius scale, typography pairing, density and surface
  * treatment (see `style.css`).  `default` is the original console look.
+ * `editorial` (1.9.78) is a full layout rework: masthead top navigation,
+ * serif display type, squared ink cards and hard offset shadows.
  */
-export type PaletteId = 'default' | 'jade' | 'aurora' | 'sakura' | 'obsidian'
+export type PaletteId = 'default' | 'editorial' | 'jade' | 'aurora' | 'sakura' | 'obsidian'
 
 export type PaletteOption = {
   id: PaletteId
@@ -20,6 +22,10 @@ export type PaletteOption = {
   dark: boolean
   /** Layout skin: expanded sidebar width. */
   sidebarWidth: string
+  /** Shell layout used by the skin (previewed in the appearance picker). */
+  layout?: 'sidebar' | 'topbar'
+  /** Optional highlight shown in the picker (e.g. a brand-new UI). */
+  badge?: string
 }
 
 export const PALETTE_OPTIONS: PaletteOption[] = [
@@ -30,6 +36,17 @@ export const PALETTE_OPTIONS: PaletteOption[] = [
     swatches: ['#f7f7f8', '#ffffff', '#1f1f22'],
     dark: false,
     sidebarWidth: '16rem',
+    layout: 'sidebar',
+  },
+  {
+    id: 'editorial',
+    label: '纸墨 · 头版',
+    description: '全新界面：报头式顶栏导航 · 衬线大标题 · 等宽数据 · 直角油墨卡片与硬投影',
+    swatches: ['#f4efe4', '#fffaf0', '#b23a22'],
+    dark: false,
+    sidebarWidth: '18rem',
+    layout: 'topbar',
+    badge: '全新界面',
   },
   {
     id: 'jade',
@@ -38,6 +55,7 @@ export const PALETTE_OPTIONS: PaletteOption[] = [
     swatches: ['#f4f7f4', '#ffffff', '#0f7a5a'],
     dark: false,
     sidebarWidth: '16.5rem',
+    layout: 'sidebar',
   },
   {
     id: 'aurora',
@@ -46,6 +64,7 @@ export const PALETTE_OPTIONS: PaletteOption[] = [
     swatches: ['#0b1020', '#141b33', '#38d6ff'],
     dark: true,
     sidebarWidth: '15rem',
+    layout: 'sidebar',
   },
   {
     id: 'sakura',
@@ -54,6 +73,7 @@ export const PALETTE_OPTIONS: PaletteOption[] = [
     swatches: ['#fff7f5', '#fffdfc', '#c2557a'],
     dark: false,
     sidebarWidth: '17rem',
+    layout: 'sidebar',
   },
   {
     id: 'obsidian',
@@ -62,6 +82,7 @@ export const PALETTE_OPTIONS: PaletteOption[] = [
     swatches: ['#0f0f10', '#17171a', '#d9a441'],
     dark: true,
     sidebarWidth: '14.5rem',
+    layout: 'sidebar',
   },
 ]
 

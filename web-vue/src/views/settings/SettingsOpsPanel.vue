@@ -870,21 +870,54 @@
     <section class="rounded-2xl border border-border bg-card p-5">
       <header>
         <h3 class="text-base font-semibold text-foreground">界面主题</h3>
-        <p class="mt-1 text-xs text-muted-foreground">五套完全独立的视觉体系，一键切换，立即生效。</p>
+        <p class="mt-1 text-xs text-muted-foreground">多套独立界面体系（含全新「纸墨 · 头版」报头式布局），一键切换，立即生效。</p>
       </header>
-      <div class="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-5">
+      <div class="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
         <button
           v-for="option in paletteOptions"
           :key="option.id"
           type="button"
-          class="rounded-xl border p-3 text-left transition-colors"
+          class="group rounded-xl border p-3 text-left transition-[border-color,background-color,box-shadow,transform]"
           :class="currentPalette === option.id ? 'border-primary bg-primary/5' : 'border-border bg-background hover:border-foreground/30'"
           @click="selectPalette(option.id)"
         >
-          <span class="flex items-center gap-1">
-            <span v-for="swatch in option.swatches" :key="swatch" class="h-3 w-3 rounded-full border border-black/10" :style="{ backgroundColor: swatch }"></span>
+          <span class="flex items-center justify-between gap-2">
+            <span class="flex items-center gap-1">
+              <span v-for="swatch in option.swatches" :key="swatch" class="h-3 w-3 rounded-full border border-black/10" :style="{ backgroundColor: swatch }"></span>
+            </span>
+            <span v-if="option.badge" class="inline-flex shrink-0 items-center rounded-full border border-primary/45 bg-primary/10 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-primary">{{ option.badge }}</span>
           </span>
-          <span class="mt-2 block text-xs font-semibold text-foreground">{{ option.label }}</span>
+          <span class="mt-2.5 flex h-14 items-stretch rounded-lg border border-border/70 bg-muted/20 p-1.5" aria-hidden="true">
+            <span v-if="option.layout === 'topbar'" class="flex h-full w-full flex-col gap-1">
+              <span class="flex h-2.5 shrink-0 items-center gap-1 border-b border-border/70 pb-0.5">
+                <span class="h-1.5 w-3 rounded-sm bg-primary/80"></span>
+                <span class="h-1 w-2.5 rounded-sm bg-foreground/45"></span>
+                <span class="h-1 w-2.5 rounded-sm bg-foreground/30"></span>
+                <span class="ml-auto h-1 w-2 rounded-sm bg-foreground/30"></span>
+              </span>
+              <span class="flex min-h-0 flex-1 gap-1">
+                <span class="flex-1 rounded-sm border border-border/60 bg-background"></span>
+                <span class="w-6 rounded-sm border border-primary/35 bg-primary/15"></span>
+              </span>
+            </span>
+            <span v-else class="flex h-full w-full gap-1">
+              <span class="flex w-7 shrink-0 flex-col gap-1 rounded-sm bg-muted/55 p-0.5">
+                <span class="h-1.5 w-full rounded-sm bg-primary/70"></span>
+                <span class="h-1 w-full rounded-sm bg-foreground/35"></span>
+                <span class="h-1 w-full rounded-sm bg-foreground/25"></span>
+                <span class="h-1 w-full rounded-sm bg-foreground/25"></span>
+                <span class="mt-auto h-1 w-2/3 rounded-sm bg-foreground/20"></span>
+              </span>
+              <span class="flex min-w-0 flex-1 flex-col gap-1">
+                <span class="h-1.5 w-1/2 rounded-sm bg-foreground/55"></span>
+                <span class="flex-1 rounded-sm border border-border/60 bg-background"></span>
+              </span>
+            </span>
+          </span>
+          <span class="mt-2 flex items-center gap-1.5">
+            <span class="block text-xs font-semibold text-foreground">{{ option.label }}</span>
+            <span v-if="currentPalette === option.id" class="inline-flex items-center rounded-full border border-primary/40 px-1.5 py-0.5 text-[10px] font-medium leading-none text-primary">当前</span>
+          </span>
           <span class="mt-0.5 block text-[11px] leading-4 text-muted-foreground">{{ option.description }}</span>
         </button>
       </div>

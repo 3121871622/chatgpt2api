@@ -726,10 +726,13 @@ const themeButtonTitle = computed(() => `当前主题：${themeButtonText.value}
 const paletteLabel = computed(
   () => PALETTE_OPTIONS.find(option => option.id === currentPalette.value)?.label || '默认主题',
 )
-const paletteMenuItems = computed<ActionMenuItem[]>(() => PALETTE_OPTIONS.map(option => ({
-  key: option.id,
-  label: option.id === currentPalette.value ? `${option.label}（当前）` : option.label,
-})))
+const paletteMenuItems = computed<ActionMenuItem[]>(() => PALETTE_OPTIONS.map((option) => {
+  const base = option.badge ? `${option.label} · ${option.badge}` : option.label
+  return {
+    key: option.id,
+    label: option.id === currentPalette.value ? `${base}（当前）` : base,
+  }
+}))
 
 const mobileHeaderMenuItems = computed<ActionMenuItem[]>(() => {
   const items: ActionMenuItem[] = []
