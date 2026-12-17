@@ -1546,6 +1546,94 @@ class AccountService:
         assert last_conflict is not None
         raise last_conflict
 
+    def _save_refreshed_account_locked(
+        self,
+        *,
+        old_token: str,
+        new_token: str,
+        rotated: bool,
+        expected_credential_generation: _CredentialGeneration | None = None,
+    ) -> bool:
+        """Persist one refreshed/rotated credential row under the account lock.
+
+        Token renewals run in batches (the account watcher renews expiring ATs)
+        and used to call ``_save_accounts()`` for every credential: an O(pool)
+        diff plus a write of every dirty runtime row, all while holding the
+        global account lock.  During peak traffic that queued ``get_account``
+        callers for 1.0-1.5s (``account_lock_slow
+        blocked_by=_apply_refreshed_tokens``).  Only this credential changed
+        here, so write exactly its row (and delete the old token row on
+        rotation); unrelated dirty runtime rows stay pending for the next
+        regular save.
+        """
+        for attempt in range(self._STORAGE_MUTATION_MAX_ATTEMPTS):
+            account = self._accounts.get(new_token)
+            if account is None:
+                return False
+            mutation = StorageMutation(
+                upserts=(deepcopy(account),),
+                delete_keys=(
+                    (old_token,)
+                    if rotated and old_token and old_token != new_token
+                    else ()
+                ),
+                expected_revision=self._accounts_revision,
+            )
+            try:
+                result = self.storage.mutate_accounts(mutation)
+            except StorageRevisionConflictError:
+                if attempt + 1 >= self._STORAGE_MUTATION_MAX_ATTEMPTS:
+                    self._restore_accounts_after_save_error()
+                    return False
+                try:
+                    snapshot = self.storage.load_accounts_snapshot()
+                    remote, _ = self._normalize_loaded_accounts(
+                        snapshot.items,
+                        recover_interrupted_checks=False,
+                    )
+                    if expected_credential_generation is not None:
+                        expected_access_token = expected_credential_generation[0]
+                        remote_account = remote.get(expected_access_token)
+                        if (
+                            remote_account is None
+                            or self._credential_generation(
+                                expected_access_token,
+                                remote_account,
+                            )
+                            != expected_credential_generation
+                        ):
+                            self._apply_account_view_locked(
+                                remote,
+                                persisted_accounts=remote,
+                                revision=snapshot.revision,
+                            )
+                            return False
+                    merged = self._merge_accounts_after_conflict(
+                        self._persisted_accounts,
+                        self._accounts,
+                        remote,
+                    )
+                    self._apply_account_view_locked(
+                        merged,
+                        persisted_accounts=remote,
+                        revision=snapshot.revision,
+                    )
+                except Exception:
+                    self._restore_accounts_after_save_error()
+                    raise
+                continue
+            except Exception:
+                self._restore_accounts_after_save_error()
+                raise
+            if rotated and old_token and old_token != new_token:
+                self._persisted_accounts.pop(old_token, None)
+            self._persisted_accounts[new_token] = deepcopy(account)
+            self._accounts_revision = result.revision
+            self._account_snapshot_checked_at = time.monotonic()
+            self._prune_token_aliases_locked()
+            return True
+        return False
+
     def _save_account_row_locked(self, access_token: str) -> bool:
         """Persist one account row without diffing the whole pool.
 
@@ -2477,7 +2565,10 @@ class AccountService:
                 old_lease_state = self._selection_index.capture_leases(old_token)
                 self._accounts.pop(old_token, None)
             self._accounts[new_token] = account
-            saved = self._save_accounts(
+            saved = self._save_refreshed_account_locked(
+                old_token=old_token,
+                new_token=new_token,
+                rotated=rotated,
                 expected_credential_generation=expected_generation,
             )
             final_token = (
@@ -3446,6 +3537,7 @@ class AccountService:
             logger.debug({
                 "event": "gateway_sync_done",
                 "sent": sent,
+                "elapsed_ms": int((time.time() - started_at) * 1000),
             })
             if sent <= 0:
                 return

@@ -11,6 +11,8 @@
 //	                lazily (Acquire/Release/Stats) and by a 30s sweeper, so a
 //	                Python process that dies without /v1/lease/release cannot
 //	                pin an account's concurrency slot forever.
+//	GATEWAY_SHUTDOWN_TIMEOUT_SECS  optional graceful-drain window on
+//	                SIGTERM/SIGINT, default 8; range 1..30.
 //	IMAGEBED_HEALTH_INTERVAL_SECS  optional image-bed health watchdog interval,
 //	                default 60; 0 disables; range 5..3600.
 //	IMAGEBED_HEALTH_BASE_URL       optional initial watchdog target (normally
@@ -39,10 +41,13 @@ import (
 	"io"
 	"log"
 	"math"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/3121871622/chatgpt2api/gateway/internal/imagebed"
@@ -508,59 +513,118 @@ func (s *server) imagebedDelete(w http.ResponseWriter, r *http.Request) {
 
 // --- handlers ----------------------------------------------------------------
 
-func (s *server) upsert(w http.ResponseWriter, r *http.Request) {
-	var in struct {
-		Token        string  `json:"token"`
-		Plan         string  `json:"plan"`
-		Source       string  `json:"source"`
-		Ready        bool    `json:"ready"`
-		Status       string  `json:"status"`
-		Quota        int     `json:"quota"`
-		QuotaUnknown bool    `json:"quota_unknown"`
-		LastUsedAt   *string `json:"last_used_at"`
-		RestoreAt    *string `json:"restore_at"`
+// upsertInput is the wire shape shared by POST /v1/accounts/upsert and the
+// batched POST /v1/accounts/upsert-batch ({"accounts":[...]}).
+type upsertInput struct {
+	Token        string  `json:"token"`
+	Plan         string  `json:"plan"`
+	Source       string  `json:"source"`
+	Ready        bool    `json:"ready"`
+	Status       string  `json:"status"`
+	Quota        int     `json:"quota"`
+	QuotaUnknown bool    `json:"quota_unknown"`
+	LastUsedAt   *string `json:"last_used_at"`
+	RestoreAt    *string `json:"restore_at"`
+}
+
+func (in upsertInput) bucket() scheduler.Bucket {
+	return scheduler.Bucket{
+		Plan:   strings.ToLower(in.Plan),
+		Source: strings.ToLower(in.Source),
 	}
+}
+
+func (in upsertInput) storeAccount() store.Account {
+	status := in.Status
+	if status == "" {
+		if in.Ready {
+			status = "normal"
+		} else {
+			status = "disabled"
+		}
+	}
+	acc := store.Account{
+		AccessToken:  in.Token,
+		Plan:         strings.ToLower(in.Plan),
+		Source:       strings.ToLower(in.Source),
+		Status:       status,
+		Quota:        in.Quota,
+		QuotaUnknown: in.QuotaUnknown,
+	}
+	if in.LastUsedAt != nil {
+		if t, err := time.Parse(time.RFC3339, *in.LastUsedAt); err == nil {
+			acc.LastUsedAt = &t
+		}
+	}
+	if in.RestoreAt != nil {
+		if t, err := time.Parse(time.RFC3339, *in.RestoreAt); err == nil {
+			acc.RestoreAt = &t
+		}
+	}
+	return acc
+}
+
+const maxUpsertBatch = 1000
+
+func (s *server) upsert(w http.ResponseWriter, r *http.Request) {
+	var in upsertInput
 	if !decode(w, r, &in) {
 		return
 	}
-	plan := strings.ToLower(in.Plan)
-	src := strings.ToLower(in.Source)
-	b := scheduler.Bucket{Plan: plan, Source: src}
-	changed := s.ix.Upsert(in.Token, b, in.Ready)
-
+	changed := s.ix.Upsert(in.Token, in.bucket(), in.Ready)
 	if s.st != nil {
-		status := in.Status
-		if status == "" {
-			if in.Ready {
-				status = "normal"
-			} else {
-				status = "disabled"
-			}
-		}
-		acc := store.Account{
-			AccessToken:  in.Token,
-			Plan:         plan,
-			Source:       src,
-			Status:       status,
-			Quota:        in.Quota,
-			QuotaUnknown: in.QuotaUnknown,
-		}
-		if in.LastUsedAt != nil {
-			if t, err := time.Parse(time.RFC3339, *in.LastUsedAt); err == nil {
-				acc.LastUsedAt = &t
-			}
-		}
-		if in.RestoreAt != nil {
-			if t, err := time.Parse(time.RFC3339, *in.RestoreAt); err == nil {
-				acc.RestoreAt = &t
-			}
-		}
+		acc := in.storeAccount()
 		if err := s.st.Upsert(r.Context(), acc); err != nil {
 			log.Printf("store upsert %s: %v", in.Token[:min(8, len(in.Token))], err)
 		}
 	}
-
 	reply(w, map[string]bool{"changed": changed})
+}
+
+// upsertBatch handles POST /v1/accounts/upsert-batch: full-pool syncs send
+// 200 accounts per request instead of ~8.4k individual HTTP calls/transactions.
+func (s *server) upsertBatch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Accounts []upsertInput `json:"accounts"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if len(in.Accounts) > maxUpsertBatch {
+		http.Error(w, "too many accounts in one batch", http.StatusBadRequest)
+		return
+	}
+	accepted := 0
+	changed := 0
+	skipped := 0
+	stored := make([]store.Account, 0, len(in.Accounts))
+	for _, item := range in.Accounts {
+		if strings.TrimSpace(item.Token) == "" {
+			skipped++
+			continue
+		}
+		accepted++
+		if s.ix.Upsert(item.Token, item.bucket(), item.Ready) {
+			changed++
+		}
+		if s.st != nil {
+			stored = append(stored, item.storeAccount())
+		}
+	}
+	if s.st != nil && len(stored) > 0 {
+		written, err := s.st.UpsertMany(r.Context(), stored)
+		if err != nil {
+			log.Printf("store batch upsert (%d rows, %d written): %v", len(stored), written, err)
+			http.Error(w, "store batch upsert failed", http.StatusInternalServerError)
+			return
+		}
+	}
+	reply(w, map[string]any{
+		"ok":       true,
+		"upserted": accepted,
+		"changed":  changed,
+		"skipped":  skipped,
+	})
 }
 
 func min(a, b int) int {
@@ -948,6 +1012,15 @@ func newLeaseIndex(leaseTTL time.Duration, logf func(string, ...any)) *scheduler
 }
 
 func main() {
+	// SIGTERM/SIGINT drain the HTTP server instead of dropping in-flight
+	// requests/streams; the lease sweeper and image-bed watchdog stop via ctx.
+	rootCtx, stopSignals := signal.NotifyContext(
+		context.Background(),
+		syscall.SIGTERM,
+		syscall.SIGINT,
+	)
+	defer stopSignals()
+
 	token := os.Getenv("GATEWAY_TOKEN")
 	if len(token) < 16 {
 		log.Fatal("GATEWAY_TOKEN must be set to at least 16 characters")
@@ -966,7 +1039,7 @@ func main() {
 			leaseTTL,
 			leaseSweepInterval,
 		)
-		go runLeaseSweeper(context.Background(), ix, leaseSweepInterval)
+		go runLeaseSweeper(rootCtx, ix, leaseSweepInterval)
 	} else {
 		log.Println(
 			"gateway: lease ttl=disabled (GATEWAY_LEASE_TTL_SECS<=0); leases never expire automatically",
@@ -976,12 +1049,12 @@ func main() {
 
 	if dsn := os.Getenv("DATABASE_URL"); dsn != "" {
 		var err error
-		st, err = waitForStore(context.Background(), dsn, store.New, log.Printf, 2*time.Second, 2*time.Minute)
+		st, err = waitForStore(rootCtx, dsn, store.New, log.Printf, 2*time.Second, 2*time.Minute)
 		if err != nil {
 			log.Fatalf("gateway: connect to PostgreSQL: %v", err)
 		}
 		defer st.Close()
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(rootCtx, 60*time.Second)
 		defer cancel()
 		if err = loadFromDB(ctx, st, ix); err != nil {
 			log.Fatalf("gateway: load accounts: %v", err)
@@ -1023,7 +1096,7 @@ func main() {
 				healthInterval,
 			)
 		}
-		go watch.Run(context.Background())
+		go watch.Run(rootCtx)
 	} else {
 		log.Println(
 			"gateway: imagebed health watchdog disabled (IMAGEBED_HEALTH_INTERVAL_SECS<=0)",
@@ -1050,8 +1123,81 @@ func main() {
 		WriteTimeout: 315 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
-	log.Printf("gateway listening on %s", addr)
-	log.Fatal(srv.ListenAndServe())
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("gateway: listen %s: %v", addr, err)
+	}
+	log.Printf("gateway listening on %s", ln.Addr())
+	if err := serveAndWait(
+		rootCtx,
+		srv,
+		ln,
+		shutdownTimeoutFromEnv(),
+		log.Printf,
+	); err != nil {
+		log.Fatalf("gateway: serve: %v", err)
+	}
+	log.Printf("gateway: stopped cleanly")
+}
+
+// serveAndWait runs srv.Serve on ln and drains in-flight requests when ctx is
+// cancelled (SIGTERM/SIGINT).  Shutdown is bounded by shutdownTimeout; a stuck
+// connection is force-closed after the drain deadline.
+func serveAndWait(
+	ctx context.Context,
+	srv *http.Server,
+	ln net.Listener,
+	shutdownTimeout time.Duration,
+	logf func(string, ...any),
+) error {
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		if logf != nil {
+			logf("gateway: shutdown requested; draining (timeout=%s)", shutdownTimeout)
+		}
+		drainCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := srv.Shutdown(drainCtx); err != nil {
+			if logf != nil {
+				logf("gateway: graceful drain incomplete: %v; closing", err)
+			}
+			_ = srv.Close()
+		}
+		err := <-errCh
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	}
+}
+
+// shutdownTimeoutFromEnv reads GATEWAY_SHUTDOWN_TIMEOUT_SECS (default 8s,
+// clamped to 1..30s).  Docker's default stop grace period is 10s.
+func shutdownTimeoutFromEnv() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("GATEWAY_SHUTDOWN_TIMEOUT_SECS"))
+	if raw == "" {
+		return 8 * time.Second
+	}
+	secs, err := strconv.ParseFloat(raw, 64)
+	if err != nil || secs <= 0 {
+		return 8 * time.Second
+	}
+	if secs < 1 {
+		secs = 1
+	}
+	if secs > 30 {
+		secs = 30
+	}
+	return time.Duration(secs * float64(time.Second))
 }
 
 // newMux wires every gateway route.  Keeping it in one place lets tests use the
@@ -1067,6 +1213,7 @@ func newMux(s *server) *http.ServeMux {
 	// Aggregated ops view for load dashboards / incident response.
 	mux.HandleFunc("GET /v1/ops/summary", s.auth(s.opsSummary))
 	mux.HandleFunc("POST /v1/accounts/upsert", s.auth(s.upsert))
+	mux.HandleFunc("POST /v1/accounts/upsert-batch", s.auth(s.upsertBatch))
 	mux.HandleFunc("POST /v1/accounts/remove", s.auth(s.remove))
 	mux.HandleFunc("POST /v1/accounts/retain", s.auth(s.retain))
 	mux.HandleFunc("POST /v1/lease/acquire", s.auth(s.acquire))

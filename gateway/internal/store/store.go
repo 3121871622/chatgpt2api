@@ -78,9 +78,7 @@ func New(ctx context.Context, dsn string) (*Store, error) {
 // Close releases all pool connections.
 func (s *Store) Close() { s.pool.Close() }
 
-// Upsert inserts or updates one account row.
-func (s *Store) Upsert(ctx context.Context, a Account) error {
-	_, err := s.pool.Exec(ctx, `
+const upsertAccountSQL = `
 		INSERT INTO gw_accounts
 			(access_token, plan, source, status, quota, quota_unknown, last_used_at, restore_at, updated_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
@@ -92,11 +90,45 @@ func (s *Store) Upsert(ctx context.Context, a Account) error {
 			quota_unknown = EXCLUDED.quota_unknown,
 			last_used_at  = EXCLUDED.last_used_at,
 			restore_at    = EXCLUDED.restore_at,
-			updated_at    = now()`,
+			updated_at    = now()`
+
+func upsertAccountArgs(a Account) []any {
+	return []any{
 		a.AccessToken, a.Plan, a.Source, a.Status,
 		a.Quota, a.QuotaUnknown, a.LastUsedAt, a.RestoreAt,
-	)
+	}
+}
+
+// Upsert inserts or updates one account row.
+func (s *Store) Upsert(ctx context.Context, a Account) error {
+	_, err := s.pool.Exec(ctx, upsertAccountSQL, upsertAccountArgs(a)...)
 	return err
+}
+
+// UpsertMany inserts or updates a full-sync batch in one network roundtrip.
+//
+// A Python full-pool sync used to POST one /v1/accounts/upsert per account
+// (~8.4k local HTTP calls and DB transactions on this deployment).  The
+// batched endpoint sends 200 rows per request; pgx.Batch pipelines them into a
+// single roundtrip while keeping the same per-row ON CONFLICT semantics.
+func (s *Store) UpsertMany(ctx context.Context, accounts []Account) (int, error) {
+	if len(accounts) == 0 {
+		return 0, nil
+	}
+	batch := &pgx.Batch{}
+	for _, a := range accounts {
+		batch.Queue(upsertAccountSQL, upsertAccountArgs(a)...)
+	}
+	results := s.pool.SendBatch(ctx, batch)
+	defer results.Close()
+	written := 0
+	for range accounts {
+		if _, err := results.Exec(); err != nil {
+			return written, fmt.Errorf("store: batch upsert row %d: %w", written, err)
+		}
+		written++
+	}
+	return written, nil
 }
 
 // Delete removes one account by access token.

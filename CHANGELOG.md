@@ -7,6 +7,29 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.77] 2026-12-17 21:45
+
+号池框架优化：令牌刷新单行持久化（降低账号锁竞争）+ Go 网关批量账号同步 + 优雅关闭。
+
+### 背景（运行观察）
+- 白天高峰账户锁 `account_lock_slow` 累计 82 次、max_wait 1.5s，`blocked_by` 多为 `_apply_refreshed_tokens`：AT 续期成批刷新时每个令牌都在全局账号锁内调用 `_save_accounts()`（O(pool) 差异计算 + 写出所有脏运行字段 + DB 事务），47 个续期请求会连续占锁。
+- 启动/全量同步时 Python 通过 `sync_accounts` 对 8,406 个账号逐个 POST `/v1/accounts/upsert`（耗时长且 gateway 逐条写 PG）；Go 网关无 SIGTERM 优雅关闭（部署时在途请求/流直接断开）。
+- 当天 11:10~16:30 外网拥塞事件中 pending 峰值 102、gave_up 少量；已由 1.9.72/74 积压跳过+本地回退兜底，无调用级失败；16:30 后恢复，未改上传重试策略。
+
+### 改动
+- **Python 令牌刷新持久化单行化**（`services/account_service.py`）：`_apply_refreshed_tokens` 改用 `_save_refreshed_account_locked()`，只 upsert 当前刷新/轮换后的账号行（轮换时删除旧 token 行），不再为单个续期做全池 diff 与脏行扫库；存储 revision 冲突仍按原有 CAS/凭证代际校验处理；其它脏运行行留给下一次常规保存。新增 2 个测试（轮换仅写目标行、不扫其它脏账号；同 token 刷新单行 upsert + 重载校验）。
+- **Go 批量账号同步**：`store.UpsertMany`（pgx.Batch 单往返）+ `POST /v1/accounts/upsert-batch`（`{"accounts":[...]}`，单批最多 1000，跳过空 token，返回 ok/upserted/changed/skipped，DB 失败 500）；Python `sync_accounts` 改为每 200 个账号一次批量请求，批量接口失败/旧网关时逐条回退 `/v1/accounts/upsert`；批间 sleep 50ms→10ms；全量同步 8,406 HTTP 调用→43；`gateway_sync_done` 日志增加 elapsed_ms 便于核对。新增 4 个 Python 测试（单批、分片、回退、回退失败计数）与 3 个 Go 批量 upsert 用例。
+- **Go 网关优雅关闭**（`gateway/cmd/gateway/main.go`）：SIGTERM/SIGINT → `srv.Shutdown` 限时排空（`GATEWAY_SHUTDOWN_TIMEOUT_SECS`，默认 8s、范围 1~30s），同时取消租约 sweeper 与看门狗 context；超时强制 Close；正常退出打印 `gateway: stopped cleanly`。新增 `serveAndWait`/`shutdownTimeoutFromEnv` 与 3 个测试（在途请求完成、取消即停、超时参数校验）。
+- 测试：全量 pytest **1061 passed / 1 skipped**；`go vet ./...`、`go test ./...` 全绿（Go 新增 6 个用例）。
+
+### 验证
+- 上线后：启动日志 `gateway_sync_done` 的 elapsed_ms（预计 8,406 账号批量同步降至 ~1s 级）、`gateway: listening` 后即可服务；手动 POST `upsert-batch` 空批返回 ok；账号 8,406 tracked/ready 一致；观察峰值 `account_lock_slow` 是否下降（下次 AT 续期批次）；部署重启日志出现 `gateway: shutdown requested` / `stopped cleanly`（若容器重建可查旧日志或下一次重启）；业务/图床/监控指标无回归。
+
+### 边界
+- 令牌单行持久化不改变内存状态与租约迁移；未持久化的其它运行字段仍由常规保存路径写入（与既有语义一致）。
+- 批量 upsert 保留旧接口；Python 对批量失败自动逐条回退，兼容旧网关。
+- 优雅关闭窗口默认 8s（Docker 默认 10s 停服宽限）；长 SSE/上传超过窗口会被强制断开，由既有重试/回退机制兜底。
+
 ## [1.9.76] 2026-12-17 00:35
 
 glibc 内存分配器调优 + 定时 malloc_trim：抑制图像大缓冲导致的 RSS 虚高。

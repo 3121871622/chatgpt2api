@@ -661,6 +661,12 @@ def sync_accounts(
     ``type`` (plan), ``source_type``, ``status``, ``quota``,
     ``image_quota_unknown``, ``last_used_at``, ``restore_at``.
 
+    Uses ``POST /v1/accounts/upsert-batch`` (one request per ``batch_size``
+    accounts, one pgx batch on the gateway): a full 8.4k-account sync becomes
+    43 requests instead of 8.4k.  If the gateway rejects the batched endpoint
+    (older build / 404 / 500 / timeout), each batch falls back to the legacy
+    per-account ``/v1/accounts/upsert`` calls so a sync never drops accounts.
+
     Returns ``(sent, errors)`` counts.
     """
     if not _cfg.enabled:
@@ -669,55 +675,77 @@ def sync_accounts(
     sent = errors = 0
     for i in range(0, len(accounts), batch_size):
         batch = accounts[i: i + batch_size]
-        for acc in batch:
-            token = str(acc.get("access_token") or "").strip()
-            if not token:
-                continue
-            status_raw = str(acc.get("status") or "").strip()
-            # Map Chinese status labels to gateway canonical values
-            status_map = {
-                "正常": "normal",
-                "限流": "limited",
-                "禁用": "disabled",
-                "异常": "invalid",
-            }
-            status = status_map.get(status_raw, status_raw.lower() or "normal")
-            quota = 0
-            try:
-                quota = int(acc.get("quota") or 0)
-            except (TypeError, ValueError):
-                pass
-            quota_unknown = bool(acc.get("image_quota_unknown"))
-            is_ready = (
-                status == "normal"
-                and (quota_unknown or quota > 0)
-            )
-            restore_at = str(acc.get("restore_at") or "").strip() or None
-            last_used = str(acc.get("last_used_at") or "").strip() or None
-            result = _post(
-                "/v1/accounts/upsert",
-                {
-                    "token": token,
-                    "plan": str(acc.get("type") or "").strip().lower(),
-                    "source": str(acc.get("source_type") or "").strip().lower(),
-                    "ready": is_ready,
-                    "status": status,
-                    "quota": quota,
-                    "quota_unknown": quota_unknown,
-                    "last_used_at": last_used,
-                    "restore_at": restore_at,
-                },
-                timeout=request_timeout,
-            )
-            if result is None:
-                errors += 1
-            else:
-                sent += 1
+        payloads = [
+            payload
+            for acc in batch
+            if (payload := _account_upsert_payload(acc)) is not None
+        ]
+        if not payloads:
+            continue
+        batch_result = _post(
+            "/v1/accounts/upsert-batch",
+            {"accounts": payloads},
+            timeout=request_timeout,
+        )
+        if isinstance(batch_result, dict) and batch_result.get("ok", True):
+            sent += len(payloads)
+        else:
+            # Older gateway or batched write failure: preserve per-account
+            # semantics so a full sync never silently drops accounts.
+            for payload in payloads:
+                result = _post(
+                    "/v1/accounts/upsert",
+                    payload,
+                    timeout=request_timeout,
+                )
+                if result is None:
+                    errors += 1
+                else:
+                    sent += 1
         # Short pause between batches to avoid flooding the gateway
         if i + batch_size < len(accounts):
-            time.sleep(0.05)
+            time.sleep(0.01)
 
     return sent, errors
+
+
+def _account_upsert_payload(acc: dict) -> dict | None:
+    """Project one account record onto the gateway upsert wire shape."""
+    token = str(acc.get("access_token") or "").strip()
+    if not token:
+        return None
+    status_raw = str(acc.get("status") or "").strip()
+    # Map Chinese status labels to gateway canonical values
+    status_map = {
+        "正常": "normal",
+        "限流": "limited",
+        "禁用": "disabled",
+        "异常": "invalid",
+    }
+    status = status_map.get(status_raw, status_raw.lower() or "normal")
+    quota = 0
+    try:
+        quota = int(acc.get("quota") or 0)
+    except (TypeError, ValueError):
+        pass
+    quota_unknown = bool(acc.get("image_quota_unknown"))
+    is_ready = (
+        status == "normal"
+        and (quota_unknown or quota > 0)
+    )
+    restore_at = str(acc.get("restore_at") or "").strip() or None
+    last_used = str(acc.get("last_used_at") or "").strip() or None
+    return {
+        "token": token,
+        "plan": str(acc.get("type") or "").strip().lower(),
+        "source": str(acc.get("source_type") or "").strip().lower(),
+        "ready": is_ready,
+        "status": status,
+        "quota": quota,
+        "quota_unknown": quota_unknown,
+        "last_used_at": last_used,
+        "restore_at": restore_at,
+    }
 
 
 def retain_accounts(
