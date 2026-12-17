@@ -3,6 +3,14 @@
     <div class="flex min-h-screen items-center justify-center">
       <div class="w-full max-w-md rounded-[2.5rem] border border-border bg-card p-10 shadow-2xl shadow-black/10">
         <div class="text-center">
+          <span class="login-brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 6.5A2.5 2.5 0 0 1 6.5 4h11A2.5 2.5 0 0 1 20 6.5v7A2.5 2.5 0 0 1 17.5 16H9l-5 4z" />
+              <path d="M8.5 9.5h7" />
+              <path d="M8.5 12.5h4.5" />
+            </svg>
+          </span>
+          <p class="login-eyebrow">QINGMENG · CONTROL PLANE</p>
           <h1 class="text-3xl font-semibold text-foreground">倾梦GPT</h1>
           <p class="mt-2 text-sm text-muted-foreground">
             {{ resetMode ? '重置管理员密码' : loginMode === 'password' ? '账号密码登录' : '控制台登录' }}

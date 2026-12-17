@@ -7,6 +7,35 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.79] 2026-12-18 02:05
+
+### Removed
+- 删除 1.9.78 的 `editorial`（纸墨·头版）皮肤：`web-vue/src/styles/editorial.css`、`web-vue/src/lib/theme.ts` 的 `editorial` palette / `layout` / `badge` 元数据、`web-vue/src/main.ts` 的样式引入，以及 `web-vue/src/views/settings/SettingsOpsPanel.vue` 的布局预览卡与「全新界面」徽标；`AppShell.vue` 的主题菜单恢复为 5 项。
+- `normalizePalette()` 对遗留的本地存储值 `theme-palette=editorial` 自动回退到 `default`，无需数据迁移。
+
+### Changed — UI 架构重做为 Signal 控制台（默认皮肤）
+- **默认皮肤 (`data-palette="default"`) 全量重构**：新增 `web-vue/src/styles/signal.css`（约 1.3k 行，作用域 `html[data-palette="default"]`）。方向为高密度运维控制台：墨蓝导轨侧栏 + 冷雾画布、发丝边框平面卡片、单一钴蓝动作强调色、IBM Plex Sans / JetBrains Mono 字阶；无渐变/玻璃/装饰光效。旧 4 套 palette（jade / aurora / sakura / obsidian）保留 `style.css` 原视觉，不在此作用域。
+- **Token 体系**：`signal.css` 重定义 light/dark 语义 token（`--background/card/foreground/muted-foreground/border/primary/destructive`、`--tone-{success,warning,error,info}-*`、`--side-*`、`--chart-*`）；几何为 12px 面板 / 10px 分组卡 / 8px 控件 / 6px chip，统一 `--shadow-elevated` / `--shadow-floating`；面板内边距收敛到 1.25rem×1.35rem（移动端 1rem）。
+- **字阶落地**：`web-vue/src/style.css` 的 Google Fonts 引入增加 IBM Plex Sans 400–700、JetBrains Mono 400–600（保留 Noto Sans SC 中文回退与 Noto Serif SC 供旧皮肤）；`signal.css` 把 Tailwind `text-xs/sm/base/lg/xl/2xl/3xl` 折到 10/11/12/13/15/17/22/26px 字阶，`.tabular-nums`/code 使用等宽，表单标签/eyebrow/kicker 统一 10px mono。
+- **壳层**（`web-vue/src/layouts/AppShell.vue`）：`menuItems` 按 `navigationGroupByPath` + `navigationGroupOrder` 聚合为 `visibleMenuGroups`（总览 / 运营 / 系统），nav 模板由单层 `space-y-1` 改为 `.shell-nav-groups > .shell-nav-group > .shell-nav-group-items` 分组；新增 `routeEyebrowMap` / `currentPageEyebrow` 并在标题上方渲染 10px mono eyebrow。`aria-current` / `aria-busy` / capability 过滤 / 折叠 rail / 移动抽屉 / 路由进度 / 快捷键逻辑保持不变；侧栏宽 16rem→14.75rem（`theme.ts`）。
+- **组件覆盖**（`signal.css`）：`.ui-btn*`、`.ui-input-*`/textarea/select/`.ui-select-trigger`、`.ui-meta-chip`/`.ui-badge`、`.ui-segmented*`、`.ui-menu-*`、modal/drawer/tooltip/toast、表格表头/行态；Dashboard KPI 及中性化图标瓦片、运行环境面板、账号摘要卡 / 选择条 / 表格行、`metric-strip-*`、监控 `monitor-metric-group/cell`、图库卡、Studio 历史/主面板/输入壳/消息气泡、Proxy `form-section`/`proxy-node-summary-card`、设置与 palette picker、登录页（墨蓝图格画布 + 16px 白卡），及 390px/1024px/1440px 响应式与 `prefers-reduced-motion`。
+- **登录页**（`web-vue/src/views/Login.vue`）：header 区新增 `login-brand-mark` 图标瓦片与 `login-eyebrow`（`QINGMENG · CONTROL PLANE`）；表单/登录逻辑未改；两个新类的基础样式对所有 palette 生效，默认皮肤在 `signal.css` 中细化。
+- **设置页**（`web-vue/src/views/settings/SettingsOpsPanel.vue`）：恢复 5 张 palette 卡片并加 `.palette-picker` / `.palette-picker-grid` / `.palette-card` / `.is-active` 样式钩子；文案说明默认「信号台」为新控制台、其余 4 套保留旧视觉；`theme.ts` 的 default 元数据改为 `信号台 · 默认` / 新描述 / swatches `#0c1523,#f3f5f8,#2557d6` / `sidebarWidth: 14.75rem`。
+- **图表主题**（`web-vue/src/lib/chartTheme.ts`）：新增 `isSignalPalette()` / `cssVar()` / `getSignalTextStyle()` / `getSignalTooltipConfig()` / `signalModelPalette`；`getModelColor()` 在 Signal 下把已知模型按原 palette index 重映射到 10 色数据序列（未知模型按 hash），避免撞色；`getLineChartTheme()` 与 `getPieChartTheme()` 从 `--chart-axis/--chart-grid/--chart-tooltip-*` 解析轴/网格/tooltip/饼标签配色并随 light/dark 变化；非默认 palette 仍走旧逻辑。
+- **对比度修复**（`signal.css`）：`text-muted-foreground/40..80` 统一解析为实色 muted token；`.text-emerald-600` 等状态文字工具类映射到 `--tone-*-strong`；`account-summary-card__value` 的 scoped tone 颜色改用 tone token。修复前 `design_audit` 报 Accounts 13 项 / Settings+Theme 7 项 WCAG AA 失败（最差 2.69:1）；修复后启用文本 0 项。
+- 新增设计文档 `docs/design/signal-ui.md`、更新日志规范 `docs/CHANGELOG_STYLE.md` 与仓库约定 `AGENTS.md`；自本版起 CHANGELOG 以开发视角撰写。
+
+### Verification
+- 前端：`npm run build`（icons:check + tsc + vite build）通过。
+- 后端全量回归（本轮无 Python 业务代码改动）：`pytest -q` → **1061 passed, 1 skipped**。
+- `design_audit`（渲染快照，Dashboard / Accounts / Settings·Theme，1440px 与 390px）：高严重度 contrast 违规 0；单页文本字号数由 13–15 降至 8–9。剩余 medium：spacing-grid（旧组件 Tailwind rem 步进）、palette 数量（状态色 + 图表 + 旧 palette 色点）、tap-target（仅 `sr-only` 自定义 checkbox 与 13px 原生 checkbox，label 提供点击区）；边界与取舍记录在 `docs/design/signal-ui.md`。
+- 无头 Edge/CDP 实机回归（`http://127.0.0.1:5173` 代理线上 API）：1440px 浅/深色 + 390px 的 Dashboard / Accounts / Logs / Monitor / Gallery / Studio / Proxy / Settings / Login；侧栏 rail 折叠（60px、标签隐藏）、移动抽屉（宽 233px、三组导航）、palette 卡片切换 default→jade→default、`theme-palette=editorial` 自动回退 default、图表在 Signal 下的 light/dark token 生效；无 JS 异常。
+- 线上（部署后）：`/version` → `1.9.79`，UI 资源 hash 更新；无 ERROR/Traceback，业务指标正常。
+
+### Compatibility
+- 仅前端改动：未改后端 API、数据库、上传/重试策略或 Go gateway。
+- 默认 palette id 仍为 `default`（仅 label/描述/宽度/视觉变更）；4 套旧 palette 可选且行为未变。
+- 主题切换 API（`getStoredPalette` / `applyPalette` / `setStoredPalette`）、`theme-mode`、storage key 不变；旧值 `editorial` 由 `normalizePalette()` 回退，无需迁移脚本。
 ## [1.9.78] 2026-12-18 00:35
 
 全新「纸墨 · 头版」界面风格（布局级重构，非换色）：报头式顶栏导航 + 编辑风视觉体系，并升级界面主题切换器。

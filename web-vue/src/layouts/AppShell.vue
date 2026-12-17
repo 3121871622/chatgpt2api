@@ -61,44 +61,53 @@
         </div>
 
         <nav id="app-sidebar-navigation" class="sidebar-nav-scroll min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-2 pb-2 pt-3 lg:pt-4">
-          <p class="shell-sidebar-section-label sidebar-section-label px-3 text-xs uppercase tracking-[0.28em] text-muted-foreground">
-            导航
-          </p>
-          <div class="space-y-1">
-            <RouterLink
-              v-for="item in visibleMenuItems"
-              :key="item.path"
-              :to="item.path"
-              class="shell-nav-item group flex items-center overflow-hidden rounded-lg border border-transparent py-1.5 text-sm font-medium transition-colors"
-              :class="navItemClassMap[item.path]"
-              :aria-label="item.label"
-              :aria-current="isNavActive(item.path) ? 'page' : undefined"
-              :aria-busy="isNavPending(item.path) ? 'true' : undefined"
-              @mouseenter="prefetchRouteView(item.path)"
-              @focus="prefetchRouteView(item.path)"
-              @click="handleNavClick(item.path)"
+          <div class="shell-nav-groups">
+            <section
+              v-for="group in visibleMenuGroups"
+              :key="group.label"
+              class="shell-nav-group"
+              :aria-label="group.label"
             >
-              <Tooltip v-if="isSidebarRail" :text="item.label" placement="right">
-                <span
-                  class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
-                  :class="navIconClassMap[item.path]"
+              <p class="shell-sidebar-section-label sidebar-section-label px-3 text-xs uppercase tracking-[0.28em] text-muted-foreground">
+                {{ group.label }}
+              </p>
+              <div class="shell-nav-group-items">
+                <RouterLink
+                  v-for="item in group.items"
+                  :key="item.path"
+                  :to="item.path"
+                  class="shell-nav-item group flex items-center overflow-hidden rounded-lg border border-transparent py-1.5 text-sm font-medium transition-colors"
+                  :class="navItemClassMap[item.path]"
+                  :aria-label="item.label"
+                  :aria-current="isNavActive(item.path) ? 'page' : undefined"
+                  :aria-busy="isNavPending(item.path) ? 'true' : undefined"
+                  @mouseenter="prefetchRouteView(item.path)"
+                  @focus="prefetchRouteView(item.path)"
+                  @click="handleNavClick(item.path)"
                 >
-                  <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
-                    <path :d="item.icon" />
-                  </svg>
-                </span>
-              </Tooltip>
-              <span
-                v-else
-                class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
-                :class="navIconClassMap[item.path]"
-              >
-                <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
-                  <path :d="item.icon" />
-                </svg>
-              </span>
-              <span class="sidebar-label">{{ item.label }}</span>
-            </RouterLink>
+                  <Tooltip v-if="isSidebarRail" :text="item.label" placement="right">
+                    <span
+                      class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
+                      :class="navIconClassMap[item.path]"
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
+                        <path :d="item.icon" />
+                      </svg>
+                    </span>
+                  </Tooltip>
+                  <span
+                    v-else
+                    class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
+                    :class="navIconClassMap[item.path]"
+                  >
+                    <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
+                      <path :d="item.icon" />
+                    </svg>
+                  </span>
+                  <span class="sidebar-label">{{ item.label }}</span>
+                </RouterLink>
+              </div>
+            </section>
           </div>
         </nav>
 
@@ -218,6 +227,7 @@
               </g>
             </svg>
             <div class="min-w-0">
+              <p class="shell-header-eyebrow">{{ currentPageEyebrow }}</p>
               <h2 class="truncate text-base font-semibold text-foreground sm:text-lg lg:text-xl">
                 {{ currentPageTitle }}
               </h2>
@@ -630,14 +640,51 @@ const routeTitleMap: Record<string, string> = {
   studio: '对话画图',
 }
 
+const routeEyebrowMap: Record<string, string> = {
+  dashboard: 'CONTROL PLANE / OVERVIEW',
+  monitor: 'TELEMETRY / LIVE MONITOR',
+  studio: 'WORKSPACE / IMAGE STUDIO',
+  accounts: 'OPERATIONS / ACCOUNTS',
+  logs: 'TELEMETRY / REQUEST LOGS',
+  gallery: 'LIBRARY / IMAGE GALLERY',
+  proxy: 'NETWORK / EGRESS PROXY',
+  settings: 'SYSTEM / SETTINGS',
+}
+
+const navigationGroupByPath: Record<string, string> = {
+  '/': '总览',
+  '/monitor': '总览',
+  '/studio': '总览',
+  '/accounts': '运营',
+  '/logs': '运营',
+  '/gallery': '运营',
+  '/proxy': '运营',
+  '/settings': '系统',
+}
+
+const navigationGroupOrder = ['总览', '运营', '系统']
+
 const visibleMenuItems = computed(() => {
   return menuItems.filter(item => authStore.hasCapability(item.capability))
+})
+
+const visibleMenuGroups = computed(() => {
+  return navigationGroupOrder
+    .map(label => ({
+      label,
+      items: visibleMenuItems.value.filter(item => (navigationGroupByPath[item.path] || '系统') === label),
+    }))
+    .filter(group => group.items.length > 0)
 })
 
 const currentPageTitle = computed(() => {
   const routeName = String(route.name || '')
   const item = visibleMenuItems.value.find(item => isNavActive(item.path))
   return item?.label || routeTitleMap[routeName] || '概览中心'
+})
+
+const currentPageEyebrow = computed(() => {
+  return routeEyebrowMap[String(route.name || '')] || 'CONTROL PLANE / OVERVIEW'
 })
 
 const isImmersivePage = computed(() => Boolean(route.meta.immersive))
@@ -726,13 +773,10 @@ const themeButtonTitle = computed(() => `当前主题：${themeButtonText.value}
 const paletteLabel = computed(
   () => PALETTE_OPTIONS.find(option => option.id === currentPalette.value)?.label || '默认主题',
 )
-const paletteMenuItems = computed<ActionMenuItem[]>(() => PALETTE_OPTIONS.map((option) => {
-  const base = option.badge ? `${option.label} · ${option.badge}` : option.label
-  return {
-    key: option.id,
-    label: option.id === currentPalette.value ? `${base}（当前）` : base,
-  }
-}))
+const paletteMenuItems = computed<ActionMenuItem[]>(() => PALETTE_OPTIONS.map(option => ({
+  key: option.id,
+  label: option.id === currentPalette.value ? `${option.label}（当前）` : option.label,
+})))
 
 const mobileHeaderMenuItems = computed<ActionMenuItem[]>(() => {
   const items: ActionMenuItem[] = []
