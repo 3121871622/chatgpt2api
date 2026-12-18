@@ -46,6 +46,18 @@ type Config struct {
 	// OpsTimeout bounds usage/delete calls; cleanup gets OpsTimeout+30s.
 	// Operational calls are single-attempt (no retry storm).
 	OpsTimeout time.Duration
+	// Adaptive enables the idle-resource upload scheduler (1.9.82).  When
+	// false, Concurrency is a fixed limit exactly as before.
+	Adaptive bool
+	// MinConcurrency/MaxConcurrency bound the adaptive gate.  They default to
+	// Concurrency for non-adaptive callers and to half/double the baseline for
+	// adaptive callers (clamped to MaxConcurrency).
+	MinConcurrency   int
+	MaxConcurrency   int
+	AdaptiveInterval time.Duration
+	ResourceProbe    ResourceProbe
+	// Logf optionally receives adaptive limit-change log lines.
+	Logf func(format string, args ...any)
 }
 
 // ConfigFromEnv builds the production configuration.  Every variable is
@@ -54,16 +66,39 @@ type Config struct {
 //
 //	IMAGEBED_LOCAL_ROOT             default {QINGMENG_DATA_DIR|DATA_DIR|data}/images
 //	IMAGEBED_UPLOAD_CONCURRENCY     default 16, range 1..64
+//	IMAGEBED_UPLOAD_ADAPTIVE        default 1 (0 disables the adaptive gate)
+//	IMAGEBED_UPLOAD_MIN_CONCURRENCY default max(1, concurrency/2), range 1..64
+//	IMAGEBED_UPLOAD_MAX_CONCURRENCY default min(64, concurrency*2), range 1..64
+//	IMAGEBED_UPLOAD_ADAPTIVE_INTERVAL_MS default 2000, range 100..60000
 //	IMAGEBED_UPLOAD_MAX_ATTEMPTS    default 4 (1 initial + 3 retries)
 //	IMAGEBED_UPLOAD_RETRY_DELAYS_MS default "1000,3000,8000"
 //	IMAGEBED_MAX_BYTES              default 33554432 (32MiB)
 //	IMAGEBED_UPLOAD_TIMEOUT_SECS    default 300, range 1..600
 //	IMAGEBED_OPS_TIMEOUT_SECS       default 60, range 1..300
 func ConfigFromEnv() Config {
+	concurrency := envInt("IMAGEBED_UPLOAD_CONCURRENCY", DefaultConcurrency, 1, MaxConcurrency)
+	defaultMin := concurrency / 2
+	if defaultMin < 1 {
+		defaultMin = 1
+	}
+	defaultMax := concurrency * 2
+	if defaultMax > MaxConcurrency {
+		defaultMax = MaxConcurrency
+	}
+	if defaultMax < concurrency {
+		defaultMax = concurrency
+	}
 	return Config{
 		Client:         NewClient(),
 		Root:           DefaultLocalRoot(),
-		Concurrency:    envInt("IMAGEBED_UPLOAD_CONCURRENCY", DefaultConcurrency, 1, MaxConcurrency),
+		Concurrency:    concurrency,
+		Adaptive:       envInt("IMAGEBED_UPLOAD_ADAPTIVE", 1, 0, 1) != 0,
+		MinConcurrency: envInt("IMAGEBED_UPLOAD_MIN_CONCURRENCY", defaultMin, 1, MaxConcurrency),
+		MaxConcurrency: envInt("IMAGEBED_UPLOAD_MAX_CONCURRENCY", defaultMax, 1, MaxConcurrency),
+		AdaptiveInterval: time.Duration(envInt(
+			"IMAGEBED_UPLOAD_ADAPTIVE_INTERVAL_MS", int(DefaultAdaptiveInterval/time.Millisecond), 100, 60000,
+		)) * time.Millisecond,
+		ResourceProbe:  NewProcResourceProbe(),
 		MaxAttempts:    envInt("IMAGEBED_UPLOAD_MAX_ATTEMPTS", DefaultMaxAttempts, 1, 10),
 		RetryDelays:    envRetryDelays("IMAGEBED_UPLOAD_RETRY_DELAYS_MS", DefaultRetryDelays),
 		MaxFileBytes:   envInt64("IMAGEBED_MAX_BYTES", DefaultMaxFileBytes, 1, 1<<30),
@@ -115,10 +150,12 @@ type inflightCall struct {
 type Uploader struct {
 	cfg    Config
 	client *Client
-	sem    chan struct{}
+	gate   *uploadGate
 
 	mu       sync.Mutex
 	inflight map[string]*inflightCall
+
+	adaptive *uploadAdaptive
 
 	// Live upload counters for /v1/ops/summary (see stats.go).
 	statsMu sync.Mutex
@@ -171,12 +208,44 @@ func NewUploader(cfg Config) *Uploader {
 	if cfg.OpsTimeout <= 0 {
 		cfg.OpsTimeout = DefaultOpsTimeout
 	}
-	return &Uploader{
+	if cfg.MinConcurrency <= 0 || cfg.MinConcurrency > cfg.Concurrency {
+		cfg.MinConcurrency = cfg.Concurrency / 2
+		if cfg.MinConcurrency < 1 {
+			cfg.MinConcurrency = 1
+		}
+	}
+	if cfg.MaxConcurrency <= 0 || cfg.MaxConcurrency < cfg.Concurrency {
+		cfg.MaxConcurrency = cfg.Concurrency * 2
+		if cfg.MaxConcurrency > MaxConcurrency {
+			cfg.MaxConcurrency = MaxConcurrency
+		}
+		if cfg.MaxConcurrency < cfg.Concurrency {
+			cfg.MaxConcurrency = cfg.Concurrency
+		}
+	}
+	if cfg.MaxConcurrency > MaxConcurrency {
+		cfg.MaxConcurrency = MaxConcurrency
+	}
+	if cfg.MinConcurrency > cfg.MaxConcurrency {
+		cfg.MinConcurrency = cfg.MaxConcurrency
+	}
+	if cfg.AdaptiveInterval <= 0 {
+		cfg.AdaptiveInterval = DefaultAdaptiveInterval
+	}
+	if cfg.Adaptive && cfg.ResourceProbe == nil {
+		cfg.ResourceProbe = NewProcResourceProbe()
+	}
+	uploader := &Uploader{
 		cfg:      cfg,
 		client:   cfg.Client,
-		sem:      make(chan struct{}, cfg.Concurrency),
+		gate:     newUploadGate(cfg.Concurrency),
 		inflight: make(map[string]*inflightCall),
 	}
+	if cfg.Adaptive {
+		uploader.adaptive = newUploadAdaptive(uploader, cfg)
+		uploader.adaptive.start()
+	}
+	return uploader
 }
 
 // Config returns a normalized copy of the uploader configuration.
@@ -184,6 +253,27 @@ func (u *Uploader) Config() Config {
 	cfg := u.cfg
 	cfg.RetryDelays = append([]time.Duration(nil), u.cfg.RetryDelays...)
 	return cfg
+}
+
+// Close stops the adaptive scheduler when one is running.  Safe to call more
+// than once; uploaders without an adaptive scheduler are a no-op.
+func (u *Uploader) Close() {
+	if u != nil && u.adaptive != nil {
+		u.adaptive.close()
+	}
+}
+
+func (u *Uploader) adaptiveFeedback() (float64, time.Time) {
+	u.statsMu.Lock()
+	defer u.statsMu.Unlock()
+	return u.stats.latencyEwmaMs, u.stats.lastAttemptFailureAt
+}
+
+func (u *Uploader) adaptiveStats() *UploadAdaptiveStats {
+	if u == nil || u.adaptive == nil {
+		return nil
+	}
+	return u.adaptive.snapshot()
 }
 
 // ResolveTimeout applies defaults and clamps a request timeout.
@@ -302,12 +392,10 @@ func (u *Uploader) Upload(ctx context.Context, req Request) (res Result, err err
 	runCtx, cancel := context.WithTimeout(ctx, u.TotalBudget(attemptTimeout))
 	defer cancel()
 
-	select {
-	case u.sem <- struct{}{}:
-		defer func() { <-u.sem }()
-	case <-runCtx.Done():
-		return fail(contextError("waiting for an imagebed upload slot", runCtx.Err()), 0)
+	if err := u.gate.acquire(runCtx); err != nil {
+		return fail(contextError("waiting for an imagebed upload slot", err), 0)
 	}
+	defer u.gate.release()
 
 	input := UploadInput{
 		BaseURL:    target.BaseURL,

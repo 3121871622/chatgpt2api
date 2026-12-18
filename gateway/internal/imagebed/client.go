@@ -257,9 +257,12 @@ func NewClient() *Client {
 		ForceAttemptHTTP2: false,
 		// Empty non-nil map is the documented way to keep net/http from
 		// negotiating h2 even when the server advertises it via ALPN.
-		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
-		MaxIdleConns:          64,
-		MaxIdleConnsPerHost:   32,
+		TLSNextProto: map[string]func(string, *tls.Conn) http.RoundTripper{},
+		// Size the idle pool for the adaptive gate's upper bound
+		// (MaxConcurrency=64), so growth never has to re-dial or reuse a
+		// connection across an in-flight upload.
+		MaxIdleConns:          128,
+		MaxIdleConnsPerHost:   MaxConcurrency,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: time.Second,

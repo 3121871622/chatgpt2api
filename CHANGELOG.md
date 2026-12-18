@@ -7,6 +7,30 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.82] 2026-12-18 17:35
+
+### Added — 图床自适应上传调度（空闲资源感知）
+- 新增 `gateway/internal/imagebed/adaptive.go`：
+  - `uploadGate`：带上下文的计数闸门（FIFO waiter 队列），支持运行时 `setLimit`。扩容会唤醒排队 waiter；缩容不打断在途上传；`acquire()` 取消时移除自身 waiter（若已被 grant 则归还槽位）。`Uploader` 原固定 `sem chan struct{}` 替换为 `gate *uploadGate`，获取槽位失败语义保持 `waiting for an imagebed upload slot`。
+  - `ResourceProbe` / `NewProcResourceProbe`：读 `/proc/stat` CPU 增量与 `/proc/meminfo`（MemAvailable，缺失时用 MemFree）计算宿主 CPU/内存占用百分比；首帧/读取失败返回 `valid=false`，调度器保持当前 limit 不变。
+  - `uploadAdaptive`：默认每 2s 采样一次；CPU 低/高水位 35%/75%，内存低/高水位 60%/85%，`headroom=min(cpuHeadroom,memHeadroom)`；`resourceTarget = min + round((max-min)*headroom)`。仅当 `target>limit` 且（有 waiter 或 `inUse>=limit`）、最近 90s 无上传 attempt 失败、上传耗时 EWMA <60s 时扩容，步长 `max(1,(target-limit+3)/4)` 并封顶 target；CPU/内存压力（`target<limit`）立即降到 target；失败冷却期向 base 回退；无需求且有余量时向 base 回退。不改变重试次数、超时、回退策略或同 rel 合并。
+  - 新增 `UploadStats.Adaptive *UploadAdaptiveStats`（`json:"adaptive,omitempty"`，仅在启用时输出）：`enabled / limit / base / min / max / in_use / waiting / cpu_percent / memory_percent / headroom / resource_target / latency_ewma_ms / last_change_at / last_reason`；随 `/v1/ops/summary` → `/api/system/load` 的 `gateway.imagebed.uploads.adaptive` 可观测。
+- **配置**（`gateway/internal/imagebed/uploader.go`，`Config.FromEnv` 文档同步）：新增 `Config.Adaptive / MinConcurrency / MaxConcurrency / AdaptiveInterval / ResourceProbe / Logf`。环境变量：`IMAGEBED_UPLOAD_ADAPTIVE`（默认 1，0 回到完全固定并发）、`IMAGEBED_UPLOAD_MIN_CONCURRENCY`（默认 max(1, concurrency/2)）、`IMAGEBED_UPLOAD_MAX_CONCURRENCY`（默认 min(64, concurrency*2)）、`IMAGEBED_UPLOAD_ADAPTIVE_INTERVAL_MS`（默认 2000，范围 100–60000）。默认 `Concurrency=16` → 自适应范围 8..32；`Config{Concurrency:N}` 零值 Adaptive=false，既有测试仍是硬上限 N。`NewUploader` 校验并归一化 min/max/interval，`Close()` 幂等停止调度 goroutine。
+- **网关接入**（`gateway/cmd/gateway/main.go`）：`ConfigFromEnv` 后设置 `Logf = log.Printf`；启动日志新增 `gateway: imagebed adaptive uploads min=.. max=.. interval=..`；`defer uploader.Close()`；顶部环境变量注释补齐。
+- **连接池**（`gateway/internal/imagebed/client.go`）：`MaxIdleConns` 64→128、`MaxIdleConnsPerHost` 32→`MaxConcurrency`（64），与自适应上限对齐；HTTP/1.1 隔离（`ForceAttemptHTTP2=false`、空 `TLSNextProto`）不变。
+- **反馈指标**（`gateway/internal/imagebed/stats.go`）：`uploadCounters` 新增 `latencyEwmaMs`（仅 `attempts>0` 的完成调用参与，α=0.2）与 `lastAttemptFailureAt`（仅 attempt 级失败，validation failure 不触发冷却）；`Stats()` 末尾挂载 `Adaptive` 快照，既有上传字段与 `/v1/ops/summary` 结构保持加法兼容。
+- **测试**：新增 `gateway/internal/imagebed/adaptive_test.go`——`/proc/stat` CPU 与 meminfo 解析、waiter 取消清理、低资源时因需求扩闸/高压力缩闸/adaptive JSON 序列化、env 默认与覆盖及非自适应不启动调度、最近失败冷却阻止扩容；计数型并发测试仍验证非自适应 `Config{Concurrency:2}` 峰值 ≤2。
+
+### Verification
+- Go：`go test ./... -count=1` 全通过（cmd/gateway、internal/imagebed、internal/scheduler、internal/upstream）；`go vet ./...` 无输出；自适应/闸门解析用例 `-count=5` 连续通过。
+- Python：`pytest -q` → **1075 passed, 1 skipped**（本版无 Python 业务逻辑改动，仅 VERSION/CHANGELOG 变更；跳过项为既有本地 console assets 用例）。
+- 线上部署验证：回填（/version、自适应日志、adaptive 块、健康/业务指标）。
+
+### Compatibility
+- 无数据库迁移；不改上传重试/超时/回退策略、账号租约或 Python 调用方；`IMAGEBED_UPLOAD_ADAPTIVE=0` 恢复 1.9.81 固定 16 并发行为。
+- 默认并发仍从 16 起步，仅在确有排队需求且资源空闲时最多扩到 32；缩容不会中断在途 HTTP 上传。`UploadStats.Adaptive` 为新增可选字段，旧消费方无需改动。
+- 资源探测基于宿主 `/proc`（容器内为节点视角）；非 Linux/读取失败会保持当前 limit。调度器只解决并发排队与服务器资源利用，不缩短图床远端单连接时延；当前外网退化期间上传并发约 5–11、未触及 16 的固定闸门，因此不能把当时单次 55s 的等待归因于并发上限。
+
 ## [1.9.81] 2026-12-18 14:05
 
 ### Changed — 1.9.80 之后的 P1/P2 优化收官

@@ -24,6 +24,10 @@
 //
 //	IMAGEBED_LOCAL_ROOT             default {QINGMENG_DATA_DIR|DATA_DIR|data}/images
 //	IMAGEBED_UPLOAD_CONCURRENCY     default 16, range 1..64
+//	IMAGEBED_UPLOAD_ADAPTIVE        default 1; 0 disables the idle-resource scheduler
+//	IMAGEBED_UPLOAD_MIN_CONCURRENCY default max(1, concurrency/2)
+//	IMAGEBED_UPLOAD_MAX_CONCURRENCY default min(64, concurrency*2)
+//	IMAGEBED_UPLOAD_ADAPTIVE_INTERVAL_MS default 2000, range 100..60000
 //	IMAGEBED_UPLOAD_MAX_ATTEMPTS    default 4 (1 initial + 3 retries)
 //	IMAGEBED_UPLOAD_RETRY_DELAYS_MS default "1000,3000,8000"
 //	IMAGEBED_MAX_BYTES              default 33554432 (32MiB)
@@ -1063,8 +1067,11 @@ func main() {
 		log.Println("gateway: DATABASE_URL not set, running with in-memory index only")
 	}
 
-	uploader := imagebed.NewUploader(imagebed.ConfigFromEnv())
-	imagebedConfig := uploader.Config()
+	imagebedConfig := imagebed.ConfigFromEnv()
+	imagebedConfig.Logf = log.Printf
+	uploader := imagebed.NewUploader(imagebedConfig)
+	defer uploader.Close()
+	imagebedConfig = uploader.Config()
 	log.Printf(
 		"gateway: imagebed upload root=%s concurrency=%d max_attempts=%d retry_delays=%v timeout=%s ops_timeout=%s",
 		imagebedConfig.Root,
@@ -1074,6 +1081,14 @@ func main() {
 		imagebedConfig.DefaultTimeout,
 		imagebedConfig.OpsTimeout,
 	)
+	if imagebedConfig.Adaptive {
+		log.Printf(
+			"gateway: imagebed adaptive uploads min=%d max=%d interval=%s",
+			imagebedConfig.MinConcurrency,
+			imagebedConfig.MaxConcurrency,
+			imagebedConfig.AdaptiveInterval,
+		)
+	}
 	healthInterval := healthIntervalFromEnv(log.Printf)
 	watch := imagebed.NewWatchdog(
 		uploader,

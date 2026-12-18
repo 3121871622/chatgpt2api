@@ -25,24 +25,25 @@ import (
 //   - Slow60s/Slow120s are process-lifetime counts of completed uploads at or
 //     above 60s / 120s.
 type UploadStats struct {
-	Started   int64   `json:"started"`
-	Completed int64   `json:"completed"`
-	Succeeded int64   `json:"succeeded"`
-	Failed    int64   `json:"failed"`
-	Retries   int64   `json:"retries"`
-	Coalesced int64   `json:"coalesced"`
-	Inflight  int64   `json:"inflight"`
-	AvgMs     float64 `json:"avg_ms"`
-	LastMs    int64   `json:"last_ms"`
-	TotalMs   int64   `json:"total_ms"`
-	P50Ms     float64 `json:"p50_ms"`
-	P95Ms     float64 `json:"p95_ms"`
-	MaxMs     int64   `json:"max_ms"`
-	Samples   int64   `json:"samples"`
-	Slow60s   int64   `json:"slow_60s"`
-	Slow120s  int64   `json:"slow_120s"`
-	LastAt    *string `json:"last_at"`
-	LastError string  `json:"last_error"`
+	Started   int64                `json:"started"`
+	Completed int64                `json:"completed"`
+	Succeeded int64                `json:"succeeded"`
+	Failed    int64                `json:"failed"`
+	Retries   int64                `json:"retries"`
+	Coalesced int64                `json:"coalesced"`
+	Inflight  int64                `json:"inflight"`
+	AvgMs     float64              `json:"avg_ms"`
+	LastMs    int64                `json:"last_ms"`
+	TotalMs   int64                `json:"total_ms"`
+	P50Ms     float64              `json:"p50_ms"`
+	P95Ms     float64              `json:"p95_ms"`
+	MaxMs     int64                `json:"max_ms"`
+	Samples   int64                `json:"samples"`
+	Slow60s   int64                `json:"slow_60s"`
+	Slow120s  int64                `json:"slow_120s"`
+	LastAt    *string              `json:"last_at"`
+	LastError string               `json:"last_error"`
+	Adaptive  *UploadAdaptiveStats `json:"adaptive,omitempty"`
 }
 
 const uploadDurationSampleCapacity = 512
@@ -63,6 +64,10 @@ type uploadCounters struct {
 	slow120s    int64
 	lastAt      time.Time
 	lastError   string
+	// adaptiveFeedback fields: EWMA of completed logical upload latency and
+	// the last failed attempt.  Kept under statsMu like all live counters.
+	latencyEwmaMs        float64
+	lastAttemptFailureAt time.Time
 }
 
 func (u *Uploader) statsBegin() {
@@ -110,6 +115,16 @@ func (u *Uploader) statsFinish(elapsed time.Duration, attempts int, err error, s
 	}
 	if elapsedMs >= 120_000 {
 		u.stats.slow120s++
+	}
+	if attempts > 0 {
+		if u.stats.latencyEwmaMs <= 0 {
+			u.stats.latencyEwmaMs = float64(elapsedMs)
+		} else {
+			u.stats.latencyEwmaMs = u.stats.latencyEwmaMs*0.8 + float64(elapsedMs)*0.2
+		}
+		if err != nil {
+			u.stats.lastAttemptFailureAt = now
+		}
 	}
 	u.stats.lastAt = now
 	u.statsMu.Unlock()
@@ -177,5 +192,6 @@ func (u *Uploader) Stats() UploadStats {
 		at := c.lastAt.Format(time.RFC3339)
 		out.LastAt = &at
 	}
+	out.Adaptive = u.adaptiveStats()
 	return out
 }
