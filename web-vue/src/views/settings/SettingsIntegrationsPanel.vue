@@ -107,6 +107,13 @@
       </FormSection>
 
       <FormSection title="常用接口">
+        <p class="mb-2 text-xs leading-5 text-muted-foreground">
+          下方为常用接口摘要；完整接口列表（含全部参数、请求格式、响应状态与 cURL 示例）请打开
+          <RouterLink to="/api-docs" class="font-medium text-primary underline underline-offset-2">
+            API 文档
+          </RouterLink>
+          。
+        </p>
         <div class="space-y-2">
           <details
             v-for="item in apiDocItems"
@@ -133,6 +140,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue'
+import { RouterLink } from 'vue-router'
 import { Checkbox, FormField, FormSection, Input } from 'nanocat-ui'
 import SurfaceBox from '@/components/ai/SurfaceBox.vue'
 import { getAuthToken } from '@/api/client'

@@ -186,3 +186,39 @@ func TestUploadStatsNilUploaderIsSafe(t *testing.T) {
 		t.Fatalf("nil stats: %+v", got)
 	}
 }
+
+func TestUploadStatsLatencyPercentilesAndSlowCounts(t *testing.T) {
+	uploader := testUploader(t, t.TempDir(), Config{})
+	for seconds := 1; seconds <= 100; seconds++ {
+		uploader.statsFinish(time.Duration(seconds)*time.Second, 1, nil, "")
+	}
+	st := uploader.Stats()
+	if st.Samples != 100 || st.P50Ms != 50_000 || st.P95Ms != 95_000 || st.MaxMs != 100_000 {
+		t.Fatalf("latency window: %+v", st)
+	}
+	if st.Slow60s != 41 || st.Slow120s != 0 {
+		t.Fatalf("slow counters before 120s: %+v", st)
+	}
+
+	uploader.statsFinish(120*time.Second, 1, nil, "")
+	st = uploader.Stats()
+	if st.Samples != 101 || st.MaxMs != 120_000 || st.Slow60s != 42 || st.Slow120s != 1 {
+		t.Fatalf("slow counters after 120s: %+v", st)
+	}
+}
+
+func TestUploadStatsLatencyRingKeepsRecentWindow(t *testing.T) {
+	uploader := testUploader(t, t.TempDir(), Config{})
+	for millis := 1; millis <= 600; millis++ {
+		uploader.statsFinish(time.Duration(millis)*time.Millisecond, 1, nil, "")
+	}
+	st := uploader.Stats()
+	// Window holds 89..600ms; nearest-rank p50 is the 256th value (344ms),
+	// p95 the 487th (575ms), max the newest 600ms.
+	if st.Samples != 512 || st.P50Ms != 344 || st.P95Ms != 575 || st.MaxMs != 600 {
+		t.Fatalf("ring window: %+v", st)
+	}
+	if st.LastMs != 600 || st.AvgMs != 300.5 {
+		t.Fatalf("legacy aggregates must span the full lifetime: %+v", st)
+	}
+}

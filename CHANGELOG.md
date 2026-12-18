@@ -7,6 +7,37 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.80] 2026-12-18 13:45
+
+### Added — 后台 API 文档
+- **后端文档数据源**：新增 `api/api_docs.py`，在 `api/app.py` 注册 `GET /api/api-docs`（`require_admin` 鉴权）。端点读取 `request.app.openapi()`，由 `build_api_reference()` 规范化后缓存到 `app.state._api_reference_cache`（按 `app.version` 失效）；返回 `{version, generated_at, total, groups, methods, content_types, endpoints[]}`。
+- **覆盖范围**：当前 OpenAPI 的 173 个操作 + 2 个 `include_in_schema=False` 的图片读取路由（`GET /images/{image_path}`、`GET /image-thumbnails/{image_path}`）= **175 个接口**，分 8 组（对外 API 12 / 登录与用户密钥 10 / 账号与号池 31 / 图片任务、图库与存储 33 / 代理与外部服务 26 / 日志、监控与概览 6 / 系统设置与运维 54 / 公共资源与其他 3）。Go gateway 内网端点（`/v1/lease/*`、`/v1/accounts/*`、`/v1/ops/summary`）与 SPA 静态路由不在 FastAPI OpenAPI 内，未列入本页。
+- **每个 endpoint 字段**：`method` / `path` / `group` / `title` / `summary` / `description` / `auth{type,label,header,description}` / `content_types` / `parameters[]`（`name,in,required,type,description,default,example,enum`）/ `request_body{required,content_types,fields[],fields_truncated,example,notes}` / `responses[]`（status、description、content_types）/ `notes[]` / `curl`。`request_body.fields` 由 `_resolve_schema()` + `_field_rows()` 展开 `$ref`、`anyOf/oneOf`、数组与嵌套对象（最多 2 层、最多 80 字段并标记 `fields_truncated`）；`_FIELD_DESCRIPTIONS` 为常见字段补中文说明。
+- **请求格式与鉴权**：`content_types` 直接取 OpenAPI `requestBody.content`；额外用 `_CURATED` 为 OpenAPI 无法声明的 raw-body 接口补齐——`POST /v1/images/edits` 与 `POST /api/image-tasks/edits` 同时支持 `multipart/form-data`（`image/images/image[]/images[]` 上传）与 `application/json`（`image_url/images` 引用），字段含 `prompt/model/n/size/quality/response_format/output_format/output_compression/stream`（任务接口强制 `client_task_id`）。`_auth_for()` 区分 `api_key`（/v1）、`admin`（多数 /api）、`identity`（`require_identity` 的 `/api/image-tasks*`、`/api/prompts`、`/api/third-party-apps`、`/api/model-catalog`）、`public`（`/auth/config`、`/files/{file_path}`、`/version`）、`optional`（`/auth/status`）与 `conditional`（`/auth/login`）。参数表中的 `authorization` / `x-api-key` 归并到 AUTH 区块，避免被显示成“可选参数”。
+- **cURL 示例**：`_curl_example()` 生成 `curl -X <METHOD> "{{BASE_URL}}..."`，自动带 query/path 示例与 `Authorization`；JSON 用 `-d`，multipart 用 `-F`（不再手写无 boundary 的 `Content-Type: multipart/form-data` 头）。公开 API 示例（`/v1/images/generations`、`/v1/images/edits`、`/v1/chat/completions`、`/v1/responses`、`/v1/messages`、`/v1/search`、`/v1/editable-file-tasks*`、`/v1/ppt|psd/generations`、`/files/{file_path}`）与 `/auth/login`、`/api/accounts` 等提供中文标题、示例和调用说明；`/api/accounts` 的 `sort` 取值写进参数描述与 notes。
+- **前端页面**：新增 `web-vue/src/api/apiDocs.ts`（类型 + `fetchApiReference()`）与 `web-vue/src/views/ApiDocs.vue`；路由 `web-vue/src/router/routes.ts` 增加 `/api-docs`（name `api-docs`，`meta.requiredCapability='admin_console'`）。`AppShell.vue` 在系统组增加「API 文档」导航、`routeTitleMap`/`routeEyebrowMap`（`DEVELOPER / API REFERENCE`）/`routeViewLoaders`；原 API 接口弹窗页脚新增「完整 API 文档」按钮。`SettingsIntegrationsPanel.vue` 的「常用接口」增加完整文档链接。
+- **文档页交互**：175 条可搜索（匹配 method/path/title/summary/description/参数名/notes）、按方法（GET/POST/PUT/PATCH/DELETE）与分组筛选、接口列表 + 详情双栏；详情展示认证、请求格式、参数表、请求体字段/示例、响应状态、调用说明与 cURL。cURL 在浏览器端把 `{{BASE_URL}}` 替换为 `window.location.origin`、把 `{{ADMIN_TOKEN}}` 替换为当前登录密钥；`{{API_KEY}}` 保留占位并提示到「系统设置 → 用户密钥与额度」创建。支持复制路径/JSON/ cURL；390px 以下表格横向滚动、双栏单列化；`prefers-reduced-motion` 关闭骨架动画。
+- **图标**：`web-vue/src/lib/localLucideIcons.generated.ts` 经 `npm run icons:generate` 增加 `lucide:refresh-cw`、`lucide:search`、`lucide:x`、`lucide:search-x` 等（`icons:check` 通过）。
+- **测试**：新增 `tests/test_api_docs.py`（5 项：175 覆盖/字段完整、请求格式与字段、auth/参数顺序/sort 文档、公共与条件鉴权、端点 admin 鉴权与缓存）、`tests/test_credential_summary_swr.py`（SWR single-flight 与 LRU 容量）、`tests/test_account_list_sort.py`（9 种排序、过滤+分页、非法 sort 回退、epoch/ISO 解析）。
+
+### Changed — 凭证汇总 SWR、上传长尾指标、账号排序 API
+- **credential-summary 跨分钟冷扫描**（`api/accounts.py`、`services/account_credentials.py`）：`_decode_access_token_payload_cached` 8192→32768、`project_upstream_credential_availability_cached` 16384→32768（8.4k 账号×多分钟桶不再立即逐出）；`_credential_summary()` 超过 `_CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS` 后立即返回旧快照（5s TTL），并用单飞（`_CREDENTIAL_SUMMARY_REFRESH_ACTIVE` + `threading.Lock`）后台线程调用 `_scan_credential_summary()` 刷新；`_CREDENTIAL_SUMMARY_GENERATION` 与 `account_service`/`cache_key` 校验防止过期刷新覆盖新数据。store version 变更（导入/删除/更新/刷新/快照重载）仍同步全量扫描，不返回旧计数。`tests/test_credential_summary_cache.py` 相应断言改为 SWR 后等待后台刷新。
+- **Go 上传时延分位**（`gateway/internal/imagebed/stats.go`）：`UploadStats` 新增 `p50_ms`/`p95_ms`/`max_ms`/`samples`/`slow_60s`/`slow_120s`；`statsFinish()` 把每次完成耗时写入 `uploadDurationSampleCapacity=512` 环形窗口，`Stats()` 以 nearest-rank 计算分位（不改既有 started/completed/succeeded/failed/retries/coalesced/inflight/avg_ms/last_ms/total_ms/*_at/last_error）；`/v1/ops/summary` 的 `imagebed.uploads` 自动多出这些字段。`stats_test.go` 新增分位/慢计数与环窗口滚动测试。
+- **账号列表服务端排序**（`api/accounts.py`）：`GET /api/accounts` 新增可选 `sort` 查询参数，`ACCOUNT_SORT_KEYS` 包含 `default`、`quota_asc`、`quota_desc`、`last_used_desc`、`last_used_asc`、`failures_desc`、`created_desc`、`created_asc`、`expires_asc`；`_accounts_page(sort=...)` 对完整过滤结果计算 `_account_sort_key()`（额度未知/无限排最后、缺失 exp 最后、failures 以最后使用时间破平）后分页；`default` 保留原有 `iter_account_window` O(page) 快路径，非法值回退 default，响应字段不变。该参数的后端已就绪，前端排序控件尚未在本版接入（后续版本）。
+
+### Verification
+- 后端全量：`pytest -q` → **1072 passed, 1 skipped**（含本版新增 11 项测试；跳过项为本地未构建 console assets 的既有用例）。
+- Go：`go test ./...`（gateway）全部通过：`cmd/gateway`、`internal/imagebed`、`internal/scheduler`、`internal/upstream`。
+- 前端：`npm run build`（`icons:check` + `tsc` + `vite build`）通过；`web-vue/dist` 生成 `ApiDocs-*.js`。`web-vue/tests` 目录在本机 checkout 缺失，`npm run test:runtime` 无法执行（非本次改动导致的 `MODULE_NOT_FOUND`）。
+- 本地联调（`uvicorn api.app:create_app --factory :8000` + Vite `:5173`，Playwright 无头 Edge 159）：`/api/api-docs` 返回 175 接口 / 257KB JSON；页面 `h1` “API 文档”、首屏列表 175 项、默认选中 `POST /v1/images/generations`；搜索 `images/edits` 命中 2 项，详情含 `multipart/form-data` 与 `-F "image=@./input.png"`；GET 筛选 68 项；1440px / 390px 均无页面横向溢出、无 console/page error；移动端表格为容器内横向滚动。
+- 合成 8,406 账号基准（本地脚本）：`_decode_access_token_payload_cached` 8192→32768 后，跨分钟 `_scan_credential_summary()` 约 189.5ms→45.9ms（本地合成，不含线上开销）。
+
+### Compatibility
+- 无数据库迁移；上传/重试/回退/网关租约策略未改；Go 指标为加法字段，旧消费方忽略未知 JSON 字段即可。
+- `/api/api-docs` 为新增管理员端点；错误返回同 `require_admin` 约定（未认证 401 / 非管理员 403）。文档响应缓存按 app 实例与 `app.version`，重启或版本变化后首次请求重建。
+- `credential-summary` 在 TTL 到期后的首次请求会先返回上一快照并在后台刷新（最多一个 TTL 秒的展示滞后）；任何账号存储版本变更立即同步重算，不等待后台线程。
+- `sort` 为可选查询参数，不传或非法值行为与 1.9.79 完全一致；前端控件接入前不会影响现有账号页。
+
 ## [1.9.79] 2026-12-18 02:05
 
 ### Removed

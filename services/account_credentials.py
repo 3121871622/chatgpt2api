@@ -39,7 +39,7 @@ def decode_access_token_payload(access_token: str) -> dict[str, object]:
     return _decode_access_token_payload_cached(str(access_token or ""))
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=32768)
 def _decode_access_token_payload_cached(access_token: str) -> dict[str, object]:
     try:
         payload = str(access_token or "").split(".")[1]
@@ -149,7 +149,7 @@ def current_credential_minute_bucket() -> int:
     return int(time.time()) // 60
 
 
-@lru_cache(maxsize=16384)
+@lru_cache(maxsize=32768)
 def project_upstream_credential_availability_cached(
     access_token: str,
     refresh_token: str = "",
@@ -164,7 +164,10 @@ def project_upstream_credential_availability_cached(
     the access-token expiry status depends on time and that transition is a
     24h/0s boundary, so one cached value per credential pair per minute is
     accurate enough and removes repeated base64/claim/status work on 8k pools.
-    The bucket is part of the key so a new minute always recomputes.
+    The bucket is part of the key so a new minute always recomputes.  The
+    cache is sized for at least two minute-buckets of an 8k pool (2 * 8406),
+    so rotating the bucket does not immediately evict rows needed by a
+    concurrent page/summary scan.
     """
     return project_upstream_credential_availability(
         access_token,

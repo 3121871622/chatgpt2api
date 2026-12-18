@@ -9,7 +9,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from api import accounts, ai, image_tasks, prompts, system
+from api import accounts, ai, api_docs, image_tasks, prompts, system
 from api.errors import install_exception_handlers
 from api.http_compression import AdminGZipMiddleware
 from api.support import resolve_web_asset, require_admin, start_account_lifecycle_watcher
@@ -290,6 +290,7 @@ def create_app() -> FastAPI:
     app.include_router(image_tasks.create_router())
     app.include_router(prompts.create_router())
     app.include_router(system.create_router(app_version))
+    app.include_router(api_docs.create_router())
 
     @app.middleware("http")
     async def guard_large_admin_uploads(request: Request, call_next):

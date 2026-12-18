@@ -2,6 +2,7 @@ package imagebed
 
 import (
 	"math"
+	"sort"
 	"time"
 )
 
@@ -18,6 +19,11 @@ import (
 //   - Coalesced counts waiters that joined an in-flight upload of the same
 //     asset/endpoint instead of starting a second transfer.
 //   - AvgMs/LastMs are wall-clock durations of the logical Upload call.
+//   - P50Ms/P95Ms/MaxMs summarise the last uploadDurationSampleCapacity
+//     completed uploads (nearest-rank percentiles); Samples is that window's
+//     size.  Unlike AvgMs they expose the slow tail that a 17s average hides.
+//   - Slow60s/Slow120s are process-lifetime counts of completed uploads at or
+//     above 60s / 120s.
 type UploadStats struct {
 	Started   int64   `json:"started"`
 	Completed int64   `json:"completed"`
@@ -29,21 +35,34 @@ type UploadStats struct {
 	AvgMs     float64 `json:"avg_ms"`
 	LastMs    int64   `json:"last_ms"`
 	TotalMs   int64   `json:"total_ms"`
+	P50Ms     float64 `json:"p50_ms"`
+	P95Ms     float64 `json:"p95_ms"`
+	MaxMs     int64   `json:"max_ms"`
+	Samples   int64   `json:"samples"`
+	Slow60s   int64   `json:"slow_60s"`
+	Slow120s  int64   `json:"slow_120s"`
 	LastAt    *string `json:"last_at"`
 	LastError string  `json:"last_error"`
 }
 
+const uploadDurationSampleCapacity = 512
+
 type uploadCounters struct {
-	started   int64
-	completed int64
-	succeeded int64
-	failed    int64
-	retries   int64
-	coalesced int64
-	totalMs   int64
-	lastMs    int64
-	lastAt    time.Time
-	lastError string
+	started     int64
+	completed   int64
+	succeeded   int64
+	failed      int64
+	retries     int64
+	coalesced   int64
+	totalMs     int64
+	lastMs      int64
+	samples     [uploadDurationSampleCapacity]int64
+	sampleNext  int
+	sampleCount int
+	slow60s     int64
+	slow120s    int64
+	lastAt      time.Time
+	lastError   string
 }
 
 func (u *Uploader) statsBegin() {
@@ -81,8 +100,35 @@ func (u *Uploader) statsFinish(elapsed time.Duration, attempts int, err error, s
 	}
 	u.stats.totalMs += elapsedMs
 	u.stats.lastMs = elapsedMs
+	u.stats.samples[u.stats.sampleNext] = elapsedMs
+	u.stats.sampleNext = (u.stats.sampleNext + 1) % uploadDurationSampleCapacity
+	if u.stats.sampleCount < uploadDurationSampleCapacity {
+		u.stats.sampleCount++
+	}
+	if elapsedMs >= 60_000 {
+		u.stats.slow60s++
+	}
+	if elapsedMs >= 120_000 {
+		u.stats.slow120s++
+	}
 	u.stats.lastAt = now
 	u.statsMu.Unlock()
+}
+
+// percentileMs returns the nearest-rank percentile of the buffered durations.
+// sorted must be ascending and non-empty; p is in (0, 1].
+func percentileMs(sorted []int64, p float64) float64 {
+	if len(sorted) == 0 {
+		return 0
+	}
+	rank := int(math.Ceil(p * float64(len(sorted))))
+	if rank < 1 {
+		rank = 1
+	}
+	if rank > len(sorted) {
+		rank = len(sorted)
+	}
+	return float64(sorted[rank-1])
 }
 
 // Stats returns a copy of the live upload counters.
@@ -103,7 +149,22 @@ func (u *Uploader) Stats() UploadStats {
 		Inflight:  c.started - c.completed,
 		LastMs:    c.lastMs,
 		TotalMs:   c.totalMs,
+		Samples:   int64(c.sampleCount),
+		Slow60s:   c.slow60s,
+		Slow120s:  c.slow120s,
 		LastError: c.lastError,
+	}
+	if c.sampleCount > 0 {
+		window := make([]int64, c.sampleCount)
+		if c.sampleCount < uploadDurationSampleCapacity {
+			copy(window, c.samples[:c.sampleCount])
+		} else {
+			copy(window, c.samples[:])
+		}
+		sort.Slice(window, func(i, j int) bool { return window[i] < window[j] })
+		out.P50Ms = percentileMs(window, 0.50)
+		out.P95Ms = percentileMs(window, 0.95)
+		out.MaxMs = window[len(window)-1]
 	}
 	if out.Inflight < 0 {
 		out.Inflight = 0

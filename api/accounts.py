@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import re
+import threading
 import time
 import uuid
 import zipfile
@@ -43,6 +44,7 @@ from services.account_check_queue import KIND_CHECK, KIND_REFRESH, KIND_SYNC, jo
 from services.account_memory_service import account_memory_service
 from services.account_import_job import RemoteImportJobConflictError
 from services.account_credentials import (
+    access_token_timestamps,
     current_credential_minute_bucket,
     project_upstream_credential_availability,
     project_upstream_credential_availability_cached,
@@ -328,11 +330,15 @@ _CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS = 5.0
 # polls it next to the list request.  A short TTL collapses bursts; store_version
 # makes account mutations invalidate immediately instead of serving stale counts.
 _CREDENTIAL_SUMMARY_CACHE: tuple[Any, tuple[int, int, int], float, dict[str, Any]] | None = None
+_CREDENTIAL_SUMMARY_REFRESH_LOCK = threading.Lock()
+_CREDENTIAL_SUMMARY_REFRESH_ACTIVE = False
+_CREDENTIAL_SUMMARY_GENERATION = 0
 
 
 def _invalidate_credential_summary_cache() -> None:
-    global _CREDENTIAL_SUMMARY_CACHE
+    global _CREDENTIAL_SUMMARY_CACHE, _CREDENTIAL_SUMMARY_GENERATION
     _CREDENTIAL_SUMMARY_CACHE = None
+    _CREDENTIAL_SUMMARY_GENERATION += 1
 
 
 def _credential_summary_store_key() -> tuple[int, int, int] | None:
@@ -416,6 +422,60 @@ def _credential_summary_payload(
     return payload
 
 
+def _refresh_credential_summary_in_background(
+    service: Any,
+    cache_key: tuple[int, int, int],
+) -> None:
+    """Single-flight stale-while-revalidate refresh of the whole-pool scan.
+
+    Every minute bucket triggers a fresh credential projection for ~8.4k
+    accounts (~100-300ms).  Returning the expired snapshot immediately and
+    recomputing off the request thread keeps the summary endpoint at cache-hit
+    latency even on the first call after a minute/hour boundary.  Store-version
+    changes are still handled synchronously by :func:`_credential_summary`, so
+    mutations never observe the old snapshot.
+    """
+    global _CREDENTIAL_SUMMARY_REFRESH_ACTIVE
+    with _CREDENTIAL_SUMMARY_REFRESH_LOCK:
+        if _CREDENTIAL_SUMMARY_REFRESH_ACTIVE:
+            return
+        _CREDENTIAL_SUMMARY_REFRESH_ACTIVE = True
+    generation = _CREDENTIAL_SUMMARY_GENERATION
+
+    def run() -> None:
+        global _CREDENTIAL_SUMMARY_CACHE, _CREDENTIAL_SUMMARY_REFRESH_ACTIVE
+        try:
+            scan = _scan_credential_summary()
+            try:
+                current_key = _credential_summary_store_key()
+            except Exception:
+                current_key = None
+            if (
+                generation == _CREDENTIAL_SUMMARY_GENERATION
+                and account_service is service
+                and current_key == cache_key
+            ):
+                _CREDENTIAL_SUMMARY_CACHE = (
+                    service,
+                    cache_key,
+                    time.monotonic(),
+                    scan,
+                )
+        except Exception:
+            # Keep the stale snapshot on a failed background refresh; the next
+            # stale read retries.  A read must never fail because of a refresh.
+            pass
+        finally:
+            with _CREDENTIAL_SUMMARY_REFRESH_LOCK:
+                _CREDENTIAL_SUMMARY_REFRESH_ACTIVE = False
+
+    threading.Thread(
+        target=run,
+        name="credential-summary-refresh",
+        daemon=True,
+    ).start()
+
+
 def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
     """Credential health matrix over the whole pool.
 
@@ -426,6 +486,9 @@ def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
     Results are cached for 5s and invalidated as soon as the account store
     version changes (import/delete/update/refresh/snapshot reload).  Callers get
     a fresh copy so mutating the response cannot corrupt the cached scan.
+    After the TTL the cached snapshot is served once while a single background
+    thread refreshes it (stale-while-revalidate); a store-version mismatch
+    always rescans synchronously before returning.
     """
     global _CREDENTIAL_SUMMARY_CACHE
     cache_key = _credential_summary_store_key()
@@ -436,9 +499,10 @@ def _credential_summary(*, include_tokens: bool = False) -> dict[str, Any]:
         and cached is not None
         and cached[0] is account_service
         and cached[1] == cache_key
-        and now - cached[2] < _CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS
     ):
         scan = cached[3]
+        if now - cached[2] >= _CREDENTIAL_SUMMARY_CACHE_TTL_SECONDS:
+            _refresh_credential_summary_in_background(account_service, cache_key)
     else:
         scan = _scan_credential_summary()
         if cache_key is not None:
@@ -1681,6 +1745,86 @@ def _account_selection_preview(selection: AccountSelectionScope) -> dict[str, An
 
 ACCOUNT_PAGE_SIZE_MAX = 10_000
 
+ACCOUNT_SORT_DEFAULT = "default"
+ACCOUNT_SORT_KEYS = (
+    "default",
+    "quota_asc",
+    "quota_desc",
+    "last_used_desc",
+    "last_used_asc",
+    "failures_desc",
+    "created_desc",
+    "created_asc",
+    "expires_asc",
+)
+
+
+def _resolve_account_sort(value: object) -> str:
+    key = _clean_text(value).lower()
+    return key if key in ACCOUNT_SORT_KEYS else ACCOUNT_SORT_DEFAULT
+
+
+def _epoch_sort_value(value: object) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = _clean_text(value)
+    if not text:
+        return 0
+    try:
+        return int(float(text))
+    except ValueError:
+        pass
+    try:
+        return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp())
+    except ValueError:
+        return 0
+
+
+def _access_token_expiry_sort_value(account: dict[str, Any]) -> int | None:
+    try:
+        _issued, expires = access_token_timestamps(str(account.get("access_token") or ""))
+    except Exception:
+        return None
+    return int(expires) if expires is not None else None
+
+
+def _account_sort_key(account: dict[str, Any], sort_key: str) -> tuple[Any, ...]:
+    """Sort key over raw account records (before API-row projection).
+
+    Unknown/unlimited quotas and missing expiry timestamps sort last instead of
+    masquerading as a low value, so operators looking for low-quota or expiring
+    accounts do not page past unclassified rows.
+    """
+    if sort_key == "quota_asc":
+        if _account_unlimited_quota(account):
+            return (2, 0, 0)
+        if bool(account.get("image_quota_unknown")):
+            return (1, 0, 0)
+        return (0, max(0, int(account.get("quota") or 0)), 0)
+    if sort_key == "quota_desc":
+        if _account_unlimited_quota(account):
+            return (0, 0, 0)
+        if bool(account.get("image_quota_unknown")):
+            return (2, 0, 0)
+        return (1, -max(0, int(account.get("quota") or 0)), 0)
+    if sort_key in {"last_used_desc", "last_used_asc"}:
+        ts = _epoch_sort_value(account.get("last_used_at"))
+        return (-ts if sort_key.endswith("desc") else ts,)
+    if sort_key == "failures_desc":
+        return (
+            -max(0, int(account.get("fail") or 0)),
+            -_epoch_sort_value(account.get("last_used_at")),
+        )
+    if sort_key in {"created_desc", "created_asc"}:
+        ts = _epoch_sort_value(account.get("created_at"))
+        return (-ts if sort_key.endswith("desc") else ts,)
+    if sort_key == "expires_asc":
+        expires = _access_token_expiry_sort_value(account)
+        return (1, 0) if expires is None else (0, expires)
+    return (0,)
+
 
 def _accounts_page(
         *,
@@ -1691,6 +1835,7 @@ def _accounts_page(
         group_id: str,
         credential: str = "all",
         search_token: bool = False,
+        sort: str = ACCOUNT_SORT_DEFAULT,
 ) -> dict[str, Any]:
     """Project one page without copying the whole account pool.
 
@@ -1698,6 +1843,10 @@ def _accounts_page(
     dict copy per account) before slicing it, which is what made a large pool
     unusable.  Unfiltered pages now slice insertion order directly; filtered
     pages stream the live records and project only the requested window.
+
+    ``sort`` (1.9.80) requests a derived order.  That path scans matching
+    records once, sorts lightweight keys, then projects only the requested
+    window; the default order keeps the O(page) fast path.
     """
     safe_page = max(1, page)
     safe_page_size = max(1, min(page_size, ACCOUNT_PAGE_SIZE_MAX))
@@ -1705,17 +1854,46 @@ def _accounts_page(
     end = start + safe_page_size
     group_names = _account_group_names()
     all_total = account_service.account_count()
+    resolved_sort = _resolve_account_sort(sort)
+    has_sort = resolved_sort != ACCOUNT_SORT_DEFAULT
     has_filter = bool(
         keyword.strip()
         or (status and status.strip().lower() not in {"", "all"})
         or (group_id and group_id.strip() not in {"", "all"})
         or (credential and credential.strip().lower() not in {"", "all"})
     )
-    if not has_filter:
+    if not has_filter and not has_sort:
         window = account_service.iter_account_window(start, end)
         return {
             "items": [_account_for_api(item, group_names) for item in window],
             "total": all_total,
+            "all_total": all_total,
+            "page": safe_page,
+            "page_size": safe_page_size,
+        }
+
+    if has_sort:
+        matches: list[tuple[tuple[Any, ...], int, dict[str, Any]]] = []
+        for index, record in enumerate(account_service.iter_account_records()):
+            if not _account_matches_filters(
+                record,
+                keyword=keyword,
+                status=status,
+                group_id=group_id,
+                credential=credential,
+                search_token=search_token,
+            ):
+                continue
+            matches.append((_account_sort_key(record, resolved_sort), index, record))
+        matches.sort(key=lambda item: (item[0], item[1]))
+        total = len(matches)
+        window = matches[start:end]
+        return {
+            "items": [
+                _account_for_api(record, group_names)
+                for _sort_key, _index, record in window
+            ],
+            "total": total,
             "all_total": all_total,
             "page": safe_page,
             "page_size": safe_page_size,
@@ -1898,6 +2076,7 @@ def create_router() -> APIRouter:
             status: str = "all",
             group_id: str = "all",
             credential: str = "all",
+            sort: str = ACCOUNT_SORT_DEFAULT,
             authorization: str | None = Header(default=None),
     ):
         """List accounts with filters.
@@ -1908,6 +2087,9 @@ def create_router() -> APIRouter:
         opt-in because a JWT-sized token needs a full lowercase scan per account.
         ``credential`` accepts the summary buckets plus ``at_expiring`` (same
         semantics as ``credential-summary.access.expiring``).
+        ``sort`` orders the full filtered set before pagination: quota asc/desc,
+        last_used asc/desc, failures_desc, created asc/desc, expires_asc;
+        unknown values fall back to the default insertion order.
         """
         require_admin(authorization)
         # Projection does pool-scale work: keep it off the event loop so page
@@ -1921,6 +2103,7 @@ def create_router() -> APIRouter:
             status=status,
             group_id=group_id,
             credential=credential,
+            sort=sort,
         )
 
     @router.post("/api/accounts/selection-preview")

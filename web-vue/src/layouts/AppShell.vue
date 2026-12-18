@@ -475,6 +475,14 @@
           <ModalFooter class="mt-6" :bordered="false" flush>
             <Button
               size="xs"
+              variant="outline"
+              root-class="min-w-14 justify-center"
+              @click="openApiDocumentation"
+            >
+              完整 API 文档
+            </Button>
+            <Button
+              size="xs"
               variant="primary"
               root-class="min-w-14 justify-center"
               @click="isApiInfoOpen = false"
@@ -627,6 +635,12 @@ const menuItems: NavigationItem[] = [
     icon: 'M4 6h10v2H4V6zm12 0h4v2h-4V6zM4 11h6v2H4v-2zm8 0h8v2h-8v-2zM4 16h10v2H4v-2zm12 0h4v2h-4v-2z',
     capability: 'admin_console',
   },
+  {
+    path: '/api-docs',
+    label: 'API 文档',
+    icon: 'M8.6 6.2 3 12l5.6 5.8v-2.2L5.5 12l3.1-3.6V6.2zm6.8 0v2.2l3.1 3.6-3.1 3.6v2.2L21 12l-5.6-5.8zM13.2 4h2.1L11 20h-2.1L13.2 4z',
+    capability: 'admin_console',
+  },
 ]
 
 const routeTitleMap: Record<string, string> = {
@@ -638,6 +652,7 @@ const routeTitleMap: Record<string, string> = {
   settings: '系统设置',
   monitor: '实时监控',
   studio: '对话画图',
+  'api-docs': 'API 文档',
 }
 
 const routeEyebrowMap: Record<string, string> = {
@@ -649,6 +664,7 @@ const routeEyebrowMap: Record<string, string> = {
   gallery: 'LIBRARY / IMAGE GALLERY',
   proxy: 'NETWORK / EGRESS PROXY',
   settings: 'SYSTEM / SETTINGS',
+  'api-docs': 'DEVELOPER / API REFERENCE',
 }
 
 const navigationGroupByPath: Record<string, string> = {
@@ -660,6 +676,7 @@ const navigationGroupByPath: Record<string, string> = {
   '/gallery': '运营',
   '/proxy': '运营',
   '/settings': '系统',
+  '/api-docs': '系统',
 }
 
 const navigationGroupOrder = ['总览', '运营', '系统']
@@ -800,6 +817,7 @@ const routeViewLoaders: Record<string, () => Promise<unknown>> = {
   '/monitor': () => import('@/views/Monitor.vue'),
   '/proxy': () => import('@/views/Proxy.vue'),
   '/settings': () => import('@/views/Settings.vue'),
+  '/api-docs': () => import('@/views/ApiDocs.vue'),
   '/studio': () => import('@/views/Studio.vue'),
 }
 
@@ -908,6 +926,11 @@ async function openApiInfo() {
   currentAuthToken.value = getAuthToken()
   isApiInfoOpen.value = true
   await Promise.all([loadModelCatalog(), loadPublicRuntimeConfig()])
+}
+
+function openApiDocumentation() {
+  isApiInfoOpen.value = false
+  void router.push('/api-docs')
 }
 
 async function copyText(value: string) {
