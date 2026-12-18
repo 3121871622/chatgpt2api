@@ -7,6 +7,28 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.81] 2026-12-18 14:05
+
+### Changed — 1.9.80 之后的 P1/P2 优化收官
+- **账号列表排序控件接入**：`web-vue/src/api/accounts.ts` 新增 `AccountSortKey`（9 个值）与 `AccountListParams.sort`；`web-vue/src/views/accounts/accountRouteQueryRuntime.ts` 把 `sort` 纳入 `ACCOUNT_ROUTE_MANAGED_KEYS` / `AccountListRouteState` / 白名单解析 / `stateToQuery`（非 default 才写 URL）/ `sameState` / `applyRouteQuery`（作为 `filtersChanged` 触发重载与清选择）/ `hasNonDefaultState` / watch；`accountPageLifecycleRuntime.ts` 的 `sortFilter` 加入筛选监听，切换排序时清空选择、回到第 1 页并防抖重载；`useAccountsPage.ts` 用 `initialRoute.state.sort` 初始化 `sortFilter`，`accountsApi.list()` 传入 `sort`，并导出 `sortFilter`、`sortFilterOptions`（默认顺序、额度升/降、最近/最久使用、失败次数、创建时间升/降、AT 即将到期）；`Accounts.vue` 在凭据筛选后新增 `GroupedSelectMenu`（`aria-label="账号排序方式"`，placeholder 排序方式）。URL 可直接分享 `#/accounts?sort=quota_asc`；不选排序时行为与 1.9.80 一致（默认插入顺序，O(page) 快路径）。`AccountTableRow` / 批量选择 / 导出逻辑未改。
+- **日志页自动刷新**（`web-vue/src/views/Logs.vue`）：`PanelHeader` actions 增加 `StateBadge`（自动刷新 / 已暂停）、间隔 `Input`（5–300 秒，默认 15）与 暂停/继续 按钮；`useSerialVisibilityPolling`（key `logs:poll`）在 `pageRuntime` activate/show 启动、deactivate/hide 停止，`action` 在 `isFetching` 时跳过避免与手动刷新重叠；间隔与开关写入 `localStorage['qingmeng_logs_refresh_interval_secs']`；`usePageVisibilityReload` 的原有 reload 保留；手动「刷新」按钮行为不变。
+- **Dashboard 缓存单飞/请求合并**（`api/system.py`）：新增 `_dashboard_build_lock` 与 `_build_dashboard_cached(app_version, ttl)`；TTL 到期或缓存为空时，第一个线程在锁内再检查一次缓存并调用 `build_dashboard_view()`，其余并发请求等锁后直接使用刚写入的结果；`get_dashboard` 改为 `run_in_threadpool(_build_dashboard_cached, app_version, ttl)`。`QINGMENG_DASHBOARD_CACHE_SECS=0` 仍每次重建；TTL 语义、响应结构、`build_dashboard_view` 调用参数不变。
+- **`/api/system/load` 的 `governor.history` 裁剪**（`api/system.py`）：新增 `_LOAD_GOVERNOR_HISTORY_LIMIT=60` 与 `_governor_load_snapshot()`；`history` 多于 60 条时只返回最近 60 条，并附 `history_total`（原长度）/ `history_truncated: true`；短于等于 60 条时原样返回。governor 专属端点（`/api/system/scheduler` 等仍返回完整 snapshot）不受影响；`/api/system/load` 其它字段与 `governor` 其它键不变。
+- **Signal 触控热区**（`web-vue/src/styles/signal.css`）：新增 `@media (pointer: coarse)`，默认皮肤下 `.ui-btn` `min-height:40px`、`.ui-btn-icon/.ui-btn-icon-sm` `min-width:40px`、`.ui-select-trigger/.ui-input-sm/.ui-input-md` `min-height:40px`；鼠标/触控板视觉密度不变。账号表粘性表头在 1.9.80 之前已由 `TableShell` 的 `sticky-header` 属性提供，本次无需改动。
+- **测试**：新增 `tests/test_p2_load_cache.py`（3 项：240 条 history → 60 条与总数/标记、短 history 不变、8 线程并发只构建一次 dashboard）。
+
+### Verification
+- 后端全量：`pytest -q` → **1075 passed, 1 skipped**（较 1.9.80 新增 3 项 `test_p2_load_cache.py`；跳过项为既有本地 console assets 用例）。
+- 前端：`npm run build`（`icons:check` + `tsc` + `vite build`）通过。
+- 本地无头 Edge：打开 `#/accounts?sort=quota_asc&page_size=20`，排序控件显示「额度从低到高」，`/api/accounts` 请求带 `sort=quota_asc`；真实点击下拉「额度从低到高」后 URL 变为 `#/accounts?page_size=20&sort=quota_asc` 并重新请求；`#/logs` 的 16.5s 观察窗内产生 1 次 `/api/logs?` 自动请求，点击「暂停刷新」后 16s 内 0 次自动请求并显示「继续刷新」；390px `has_touch/is_mobile` 下媒体查询 `(pointer: coarse)` 为 true、`.ui-btn` 实测最小高度 40px、`.ui-btn-icon` 最小宽度 40px；无 console/page error。
+- `web-vue/tests` 在本机 checkout 缺失，`npm run test:runtime` 未运行（与 1.9.80 相同）。
+
+### Compatibility
+- 无数据库迁移；排名默认值/响应字段不变；`sort` 由 1.9.80 后端支持，本版只接前端控件与 URL 状态。
+- Logs 自动刷新仅页面可见且激活时轮询；切到后台/离开页面停止；手动刷新与分页/筛选逻辑不变。
+- Dashboard 单飞只影响并发重建，不改变 TTL 到期后的重建行为和 JSON 结构；`/api/system/load` 的 `governor.history` 新增可选字段 `history_total` / `history_truncated`，消费方忽略未知字段即可；完整历史仍由 governor 端点提供。
+- P2 的 Go gateway 批量 acquire 与旧 4 套皮肤统一**未在本版实施**：当前无热路径的 Python `acquire_lease` 调用方（网关 inflight/leases 仅 0–2），批量接口无收益；旧 4 套 palette 保留为兼容选项，不影响默认 Signal 主题。
+
 ## [1.9.80] 2026-12-18 13:45
 
 ### Added — 后台 API 文档

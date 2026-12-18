@@ -270,6 +270,17 @@ export type AccountCredentialFilter =
   | 'rt_invalid'
   | 'at_expiring'
 
+export type AccountSortKey =
+  | 'default'
+  | 'quota_asc'
+  | 'quota_desc'
+  | 'last_used_desc'
+  | 'last_used_asc'
+  | 'failures_desc'
+  | 'created_desc'
+  | 'created_asc'
+  | 'expires_asc'
+
 export type AccountListParams = {
   page?: number
   page_size?: number
@@ -279,6 +290,8 @@ export type AccountListParams = {
   credential?: AccountCredentialFilter
   /** 1 = 关键词同时匹配 access token；后端默认不搜索 Token，避免慢查询。 */
   search_token?: 0 | 1
+  /** 全量过滤后排序再分页；不传沿用服务端默认插入顺序。 */
+  sort?: AccountSortKey
 }
 
 export type AccountSelectionScope = {

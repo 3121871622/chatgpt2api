@@ -285,6 +285,8 @@ _MONITOR_CACHE_DEFAULT_SECONDS = 2.0
 _dashboard_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
 _monitor_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
 _monitor_compact_cache: dict[str, Any] = {"value": None, "expires_at": 0.0}
+_dashboard_build_lock = threading.Lock()
+_LOAD_GOVERNOR_HISTORY_LIMIT = 60
 
 
 def _view_cache_seconds(name: str, default: float) -> float:
@@ -313,6 +315,48 @@ def _write_view_cache(cache: dict[str, Any], ttl: float, value: Any) -> None:
     with _VIEW_CACHE_LOCK:
         cache["value"] = value
         cache["expires_at"] = time.monotonic() + ttl
+
+
+def _build_dashboard_cached(app_version: str, ttl: float) -> Any:
+    """Single-flight dashboard view build.
+
+    The dashboard polls roughly once per cache TTL.  When a poll lands just
+    after expiry (or two tabs/refreshes overlap), the first caller builds the
+    view while the others wait on the lock and then reuse the freshly cached
+    value instead of each running the ~0.5s aggregation again.
+    """
+    cached = _read_view_cache(_dashboard_cache, ttl)
+    if cached is not None:
+        return cached
+    with _dashboard_build_lock:
+        cached = _read_view_cache(_dashboard_cache, ttl)
+        if cached is not None:
+            return cached
+        view = build_dashboard_view(app_version=app_version)
+        _write_view_cache(_dashboard_cache, ttl, view)
+        return view
+
+
+def _governor_load_snapshot() -> dict[str, Any]:
+    """Return the governor snapshot with a bounded history for /system/load.
+
+    The full 240-point history is still available from the governor-specific
+    endpoints; the polled load payload only needs the recent tail.  Keeping the
+    tail at 60 points trims ~75% of this field's serialized bytes without
+    changing any other key consumed by the monitor UI.
+    """
+    snapshot = governor().snapshot()
+    if not isinstance(snapshot, dict):
+        return snapshot  # type: ignore[return-value]
+    history = snapshot.get("history")
+    if isinstance(history, list) and len(history) > _LOAD_GOVERNOR_HISTORY_LIMIT:
+        return {
+            **snapshot,
+            "history": history[-_LOAD_GOVERNOR_HISTORY_LIMIT:],
+            "history_total": len(history),
+            "history_truncated": True,
+        }
+    return snapshot
 
 
 def _reset_view_caches() -> None:
@@ -737,7 +781,7 @@ def create_router(app_version: str) -> APIRouter:
         return {
             "admission": gate.stats(),
             "thread_tokens": thread_tokens,
-            "governor": governor().snapshot(),
+            "governor": _governor_load_snapshot(),
             "scheduler": task_scheduler().snapshot(),
             "account_index": account_service.selection_index_stats(),
             "account_lock": account_service.lock_diagnostics(),
@@ -1469,15 +1513,11 @@ def create_router(app_version: str) -> APIRouter:
         ttl = _view_cache_seconds(
             "QINGMENG_DASHBOARD_CACHE_SECS", _DASHBOARD_CACHE_DEFAULT_SECONDS
         )
-        cached = _read_view_cache(_dashboard_cache, ttl)
-        if cached is not None:
-            return cached
-        view = await run_in_threadpool(
-            build_dashboard_view,
-            app_version=app_version,
+        return await run_in_threadpool(
+            _build_dashboard_cached,
+            app_version,
+            ttl,
         )
-        _write_view_cache(_dashboard_cache, ttl, view)
-        return view
 
     @router.post("/api/backup/test")
     async def test_backup_connection(authorization: str | None = Header(default=None)):

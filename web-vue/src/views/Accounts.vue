@@ -60,6 +60,13 @@
               selected-indicator="none"
               aria-label="账号凭据筛选"
             />
+            <GroupedSelectMenu
+              v-model="sortFilter"
+              :options="sortFilterOptions"
+              placeholder="排序方式"
+              selected-indicator="none"
+              aria-label="账号排序方式"
+            />
           </FilterToolbar>
 
           <div class="accounts-toolbar-view">
@@ -1034,6 +1041,8 @@ const {
   statusFilterOptions,
   groupFilterOptions,
   credentialFilterOptions,
+  sortFilterOptions,
+  sortFilter,
   editingId,
   accounts,
   accountListTotal,

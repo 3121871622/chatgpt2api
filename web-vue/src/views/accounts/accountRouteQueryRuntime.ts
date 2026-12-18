@@ -1,7 +1,7 @@
 import { watch, type Ref } from 'vue'
 import { useRoute, useRouter, type LocationQuery } from 'vue-router'
 
-import type { AccountCredentialFilter } from '@/api/accounts'
+import type { AccountCredentialFilter, AccountSortKey } from '@/api/accounts'
 import type { AccountStatusFilter } from './viewUtils'
 
 /**
@@ -20,6 +20,7 @@ export const ACCOUNT_ROUTE_MANAGED_KEYS = [
   'group_id',
   'credential',
   'search_token',
+  'sort',
 ] as const
 
 const STATUS_FILTERS: readonly AccountStatusFilter[] = ['all', 'normal', 'limited', 'abnormal', 'disabled']
@@ -32,6 +33,17 @@ const CREDENTIAL_FILTERS: readonly AccountCredentialFilter[] = [
   'rt_invalid',
   'at_expiring',
 ]
+const SORT_FILTERS: readonly AccountSortKey[] = [
+  'default',
+  'quota_asc',
+  'quota_desc',
+  'last_used_desc',
+  'last_used_asc',
+  'failures_desc',
+  'created_desc',
+  'created_asc',
+  'expires_asc',
+]
 
 export type AccountListRouteState = {
   page: number
@@ -41,6 +53,7 @@ export type AccountListRouteState = {
   groupId: string
   credential: AccountCredentialFilter
   searchToken: boolean
+  sort: AccountSortKey
 }
 
 export type AccountListRouteDefaults = {
@@ -81,6 +94,10 @@ function isCredentialFilter(value: string): value is AccountCredentialFilter {
   return (CREDENTIAL_FILTERS as readonly string[]).includes(value)
 }
 
+function isSortFilter(value: string): value is AccountSortKey {
+  return (SORT_FILTERS as readonly string[]).includes(value)
+}
+
 function parsePositiveInt(value: string, fallback: number): number {
   if (!/^\d+$/.test(value)) return fallback
   const parsed = Number(value)
@@ -105,6 +122,7 @@ export function readAccountListRouteQuery(
     : defaults.pageSize
   const rawStatus = queryText(query.status)
   const rawCredential = queryText(query.credential)
+  const rawSort = queryText(query.sort)
   const hasManagedQuery = ACCOUNT_ROUTE_MANAGED_KEYS.some((key) => queryText(query[key]) !== '')
   return {
     state: {
@@ -115,6 +133,7 @@ export function readAccountListRouteQuery(
       groupId: queryText(query.group_id) || 'all',
       credential: isCredentialFilter(rawCredential) ? rawCredential : 'all',
       searchToken: parseBooleanFlag(queryText(query.search_token)),
+      sort: isSortFilter(rawSort) ? rawSort : 'default',
     },
     hasPageSize,
     hasManagedQuery,
@@ -130,6 +149,7 @@ type AccountRouteQuerySyncOptions = {
   groupFilter: Ref<string>
   credentialFilter: Ref<AccountCredentialFilter>
   searchToken: Ref<boolean>
+  sortFilter: Ref<AccountSortKey>
   defaults: AccountListRouteDefaults
   setPageSilently: (page: number) => void
 }
@@ -153,6 +173,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
       groupId: options.groupFilter.value || 'all',
       credential: options.credentialFilter.value,
       searchToken: options.searchToken.value,
+      sort: options.sortFilter.value,
     }
   }
 
@@ -164,6 +185,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
       && left.groupId === right.groupId
       && left.credential === right.credential
       && left.searchToken === right.searchToken
+      && left.sort === right.sort
   }
 
   function queryKey(query: Record<string, string>) {
@@ -181,6 +203,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
     if (state.groupId !== 'all') query.group_id = state.groupId
     if (state.credential !== 'all') query.credential = state.credential
     if (state.searchToken) query.search_token = '1'
+    if (state.sort !== 'default') query.sort = state.sort
     return query
   }
 
@@ -239,7 +262,8 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
     const groupChanged = next.groupId !== current.groupId
     const credentialChanged = next.credential !== current.credential
     const searchTokenChanged = next.searchToken !== current.searchToken
-    const filtersChanged = keywordChanged || statusChanged || groupChanged || credentialChanged || searchTokenChanged
+    const sortChanged = next.sort !== current.sort
+    const filtersChanged = keywordChanged || statusChanged || groupChanged || credentialChanged || searchTokenChanged || sortChanged
     if (!pageChanged && !pageSizeChanged && !filtersChanged) return { ...EMPTY_APPLY_RESULT }
 
     if (pageChanged) options.setPageSilently(next.page)
@@ -252,6 +276,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
     if (groupChanged) options.groupFilter.value = next.groupId
     if (credentialChanged) options.credentialFilter.value = next.credential
     if (searchTokenChanged) options.searchToken.value = next.searchToken
+    if (sortChanged) options.sortFilter.value = next.sort
     return {
       changed: true,
       pageChanged,
@@ -273,6 +298,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
       || state.groupId !== 'all'
       || state.credential !== 'all'
       || state.searchToken
+      || state.sort !== 'default'
   }
 
   function start() {
@@ -289,6 +315,7 @@ export function useAccountRouteQuerySync(options: AccountRouteQuerySyncOptions) 
       options.groupFilter,
       options.credentialFilter,
       options.searchToken,
+      options.sortFilter,
     ],
     () => {
       writeNow()

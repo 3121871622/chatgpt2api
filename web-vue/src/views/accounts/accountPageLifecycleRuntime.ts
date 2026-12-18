@@ -25,6 +25,7 @@ export type AccountPageLifecycleRuntimeOptions = {
   groupFilter: Ref<string>
   credentialFilter: Ref<string>
   searchToken: Ref<boolean>
+  sortFilter: Ref<string>
   selectedCount: Readonly<Ref<number>>
   pageSizeDefault: number
   pageSizeMax: number
@@ -177,6 +178,7 @@ export function useAccountPageLifecycleRuntime(options: AccountPageLifecycleRunt
       options.groupFilter,
       options.credentialFilter,
       options.searchToken,
+      options.sortFilter,
     ],
     () => {
       if (applyingInitial || applyingExternalRoute) return

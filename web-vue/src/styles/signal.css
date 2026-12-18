@@ -1611,3 +1611,19 @@ html[data-palette="default"] body section[aria-label="调用概览"] > * .tabula
     padding: 1rem !important;
   }
 }
+
+/* Touch targets: keep the dense desktop console, but give coarse pointers a
+   >=40px hit area without changing the visual control height on mouse/trackpad. */
+@media (pointer: coarse) {
+  html[data-palette="default"] .ui-btn {
+    min-height: 40px;
+  }
+
+  html[data-palette="default"] :where(.ui-btn-icon, .ui-btn-icon-sm) {
+    min-width: 40px;
+  }
+
+  html[data-palette="default"] :where(.ui-select-trigger, .ui-input-sm, .ui-input-md) {
+    min-height: 40px;
+  }
+}

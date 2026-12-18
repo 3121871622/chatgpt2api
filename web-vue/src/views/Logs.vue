@@ -10,6 +10,28 @@
       <div class="log-control-panel">
         <PanelHeader title="日志管理" align="start">
           <template #actions>
+            <StateBadge :tone="logsAutoRefresh ? 'success' : 'muted'" shape="rounded">
+              {{ logsAutoRefresh ? '自动刷新' : '已暂停' }}
+            </StateBadge>
+            <label class="flex items-center gap-2 text-xs text-muted-foreground">
+              <span class="whitespace-nowrap">间隔</span>
+              <Input
+                :model-value="String(logsRefreshIntervalSeconds)"
+                type="number"
+                min="5"
+                max="300"
+                step="1"
+                root-class="w-16"
+                @update:model-value="setLogsRefreshIntervalInput"
+                @blur="applyLogsRefreshInterval()"
+                @change="applyLogsRefreshInterval()"
+                @keyup.enter="applyLogsRefreshInterval()"
+              />
+              <span class="whitespace-nowrap">秒</span>
+            </label>
+            <Button size="sm" variant="outline" @click="toggleLogsAutoRefresh">
+              {{ logsAutoRefresh ? '暂停刷新' : '继续刷新' }}
+            </Button>
             <Button size="sm" variant="outline" :disabled="isFetching" @click="fetchLogs">
               {{ isFetching ? '刷新中...' : '刷新' }}
             </Button>
@@ -169,6 +191,7 @@ import MetricStrip from '@/components/ai/MetricStrip.vue'
 import OperationProgressDrawer from '@/components/ai/OperationProgressDrawer.vue'
 import PagePanel from '@/components/ai/PagePanel.vue'
 import PanelHeader from '@/components/ai/PanelHeader.vue'
+import StateBadge from '@/components/ai/StateBadge.vue'
 import { logsApi } from '@/api/logs'
 import type { SystemLogRow, SystemLogsResponse } from '@/api/logs'
 import {
@@ -178,7 +201,7 @@ import {
 import { useToast } from '@/composables/useToast'
 import { usePageRuntime } from '@/composables/usePageRuntime'
 import { useListLayoutPreference } from '@/composables/useListLayoutPreference'
-import { usePageDebouncedAction, usePagedQuery, usePageVisibilityReload } from '@/composables/usePageQuery'
+import { usePageDebouncedAction, usePagedQuery, usePageVisibilityReload, useSerialVisibilityPolling } from '@/composables/usePageQuery'
 import { useGalleryFileActions } from '@/composables/useGalleryFileActions'
 import { errorMessage } from '@/lib/errorMessage'
 import { getNumberPreference, preferenceKeys, setNumberPreference } from '@/lib/preferences'
@@ -609,6 +632,80 @@ usePageVisibilityReload({
   runtime: pageRuntime,
   invalidate: deactivateLogsView,
   reload: fetchLogs,
+})
+
+const LOGS_POLL_TIMER_KEY = 'logs:poll'
+const LOGS_REFRESH_INTERVAL_STORAGE_KEY = 'qingmeng_logs_refresh_interval_secs'
+const LOGS_DEFAULT_REFRESH_INTERVAL_SECONDS = 15
+const LOGS_MIN_REFRESH_INTERVAL_SECONDS = 5
+const LOGS_MAX_REFRESH_INTERVAL_SECONDS = 300
+
+function clampLogsRefreshInterval(value: unknown) {
+  const seconds = Math.round(Number(value || LOGS_DEFAULT_REFRESH_INTERVAL_SECONDS))
+  if (!Number.isFinite(seconds)) return LOGS_DEFAULT_REFRESH_INTERVAL_SECONDS
+  return Math.min(LOGS_MAX_REFRESH_INTERVAL_SECONDS, Math.max(LOGS_MIN_REFRESH_INTERVAL_SECONDS, seconds))
+}
+
+function readStoredLogsRefreshInterval() {
+  try {
+    const raw = window.localStorage.getItem(LOGS_REFRESH_INTERVAL_STORAGE_KEY)
+    if (raw === null || raw === '') return LOGS_DEFAULT_REFRESH_INTERVAL_SECONDS
+    return clampLogsRefreshInterval(raw)
+  } catch {
+    return LOGS_DEFAULT_REFRESH_INTERVAL_SECONDS
+  }
+}
+
+const logsAutoRefresh = ref(true)
+const logsRefreshIntervalSeconds = ref(readStoredLogsRefreshInterval())
+const logsPolling = useSerialVisibilityPolling({
+  runtime: pageRuntime,
+  key: LOGS_POLL_TIMER_KEY,
+  intervalMs: () => clampLogsRefreshInterval(logsRefreshIntervalSeconds.value) * 1000,
+  enabled: () => logsAutoRefresh.value,
+  action: () => {
+    if (isFetching.value) return
+    return fetchLogs()
+  },
+})
+
+function setLogsRefreshIntervalInput(value: unknown) {
+  logsRefreshIntervalSeconds.value = clampLogsRefreshInterval(value)
+}
+
+function applyLogsRefreshInterval(restart = true) {
+  const nextValue = clampLogsRefreshInterval(logsRefreshIntervalSeconds.value)
+  logsRefreshIntervalSeconds.value = nextValue
+  try {
+    window.localStorage.setItem(LOGS_REFRESH_INTERVAL_STORAGE_KEY, String(nextValue))
+  } catch {
+    // ignore storage errors
+  }
+  if (restart && logsAutoRefresh.value) logsPolling.start()
+}
+
+function toggleLogsAutoRefresh() {
+  logsAutoRefresh.value = !logsAutoRefresh.value
+  if (logsAutoRefresh.value) {
+    applyLogsRefreshInterval()
+    logsPolling.start()
+    if (!isFetching.value) void fetchLogs()
+  } else {
+    logsPolling.stop()
+  }
+}
+
+pageRuntime.onActivate(() => {
+  if (logsAutoRefresh.value) logsPolling.start()
+})
+pageRuntime.onDeactivate(() => {
+  logsPolling.stop()
+})
+pageRuntime.onShow(() => {
+  if (logsAutoRefresh.value) logsPolling.start()
+})
+pageRuntime.onHide(() => {
+  logsPolling.stop()
 })
 
 </script>

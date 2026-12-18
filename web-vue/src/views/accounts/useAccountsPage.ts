@@ -8,6 +8,7 @@ import {
   type Account,
   type AccountCredentialFilter,
   type AccountSelectionScope,
+  type AccountSortKey,
 } from '@/api/accounts'
 import { usePageRuntime } from '@/composables/usePageRuntime'
 import { usePagedQuery } from '@/composables/usePageQuery'
@@ -91,6 +92,7 @@ export function useAccountsPage() {
   const groupFilter = ref(initialRoute.state.groupId)
   const credentialFilter = ref<AccountCredentialFilter>(initialRoute.state.credential)
   const searchToken = ref(initialRoute.state.searchToken)
+  const sortFilter = ref<AccountSortKey>(initialRoute.state.sort)
   const pageSize = ref(initialRoute.state.pageSize)
 
   function setCustomPageSize(value: unknown) {
@@ -121,6 +123,7 @@ export function useAccountsPage() {
       group_id: groupFilter.value,
       credential: credentialFilter.value,
       search_token: searchToken.value ? 1 : undefined,
+      sort: sortFilter.value,
     }, { signal }),
     resolvePage: (res) => res.page,
     resolvePageCount: (res) => {
@@ -170,6 +173,18 @@ export function useAccountsPage() {
     { label: '死号（AT+RT 都失效）', value: 'unavailable' },
     { label: 'RT 缺失', value: 'rt_missing' },
     { label: 'RT 失效', value: 'rt_invalid' },
+  ] as const
+
+  const sortFilterOptions = [
+    { label: '默认顺序', value: 'default' },
+    { label: '额度从低到高', value: 'quota_asc' },
+    { label: '额度从高到低', value: 'quota_desc' },
+    { label: '最近使用优先', value: 'last_used_desc' },
+    { label: '最久未用优先', value: 'last_used_asc' },
+    { label: '失败次数优先', value: 'failures_desc' },
+    { label: '最近添加优先', value: 'created_desc' },
+    { label: '最早添加优先', value: 'created_asc' },
+    { label: 'AT 即将到期优先', value: 'expires_asc' },
   ] as const
 
   const accountSelection = useAccountSelectionRuntime({
@@ -253,6 +268,7 @@ export function useAccountsPage() {
     groupFilter,
     credentialFilter,
     searchToken,
+    sortFilter,
     defaults: {
       pageSize: DEFAULT_PAGE_SIZE,
       pageSizeMax: ACCOUNT_PAGE_SIZE_MAX,
@@ -607,6 +623,7 @@ export function useAccountsPage() {
     groupFilter,
     credentialFilter,
     searchToken,
+    sortFilter,
     selectedCount,
     pageSizeDefault: DEFAULT_PAGE_SIZE,
     pageSizeMax: ACCOUNT_PAGE_SIZE_MAX,
@@ -680,9 +697,11 @@ export function useAccountsPage() {
     groupFilter,
     credentialFilter,
     searchToken,
+    sortFilter,
     statusFilterOptions,
     groupFilterOptions,
     credentialFilterOptions,
+    sortFilterOptions,
     editingId,
     accounts,
     accountListTotal,
