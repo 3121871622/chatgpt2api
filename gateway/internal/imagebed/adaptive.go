@@ -383,7 +383,12 @@ func (a *uploadAdaptive) tick() {
 			next = a.base
 		}
 		reason = "failure_backoff"
-	case limit > a.base && snap.Waiting == 0 && snap.InUse < limit:
+	case limit > a.base && snap.Waiting == 0 && snap.InUse < a.base:
+		// Hysteresis: hold the extra slots while the baseline is still
+		// saturated.  Decaying when inUse < limit (e.g. 16 < 20) produced a
+		// 16→20→19→18→17→16 sawtooth every 2s while 16 upload workers stayed
+		// busy, which hid the extra capacity exactly when the backlog needed
+		// it.  Only start ratcheting down once usage falls below baseline.
 		next = limit - 1
 		reason = "demand_decay"
 	case limit < a.base && target >= a.base && snap.Waiting == 0 && snap.InUse < limit:

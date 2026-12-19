@@ -351,7 +351,7 @@ _FIELD_SPECS: dict[str, dict[str, Any]] = {
     "image_storage.imagebed_upload_concurrency": _field_metadata(
         int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
         min=1,
-        max=16,
+        max=32,
         unit="个",
     ),
     "genbox_push.enabled": _field_metadata(False),

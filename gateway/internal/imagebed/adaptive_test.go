@@ -251,3 +251,62 @@ func TestAdaptiveSchedulerRespectsRecentFailureCooldown(t *testing.T) {
 		gate.release()
 	}
 }
+
+func TestAdaptiveGateHoldsGrowthWhileBaselineSaturated(t *testing.T) {
+	probe := &fakeResourceProbe{}
+	probe.set(10, 20)
+	uploader := NewUploader(Config{
+		Root:             t.TempDir(),
+		Adaptive:         true,
+		Concurrency:      2,
+		MinConcurrency:   1,
+		MaxConcurrency:   6,
+		AdaptiveInterval: 10 * time.Millisecond,
+		ResourceProbe:    probe,
+	})
+	defer uploader.Close()
+
+	gate := uploader.gate
+	if err := gate.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.acquire(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- gate.acquire(context.Background()) }()
+	deadline := time.Now().Add(2 * time.Second)
+	for gate.snapshot().Limit <= 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("gate did not grow: %+v", gate.snapshot())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("waiter not granted after growth")
+	}
+
+	// Drop usage to the baseline while keeping the raised limit.  The old
+	// demand_decay branch dropped the limit back to base within a tick even
+	// though the baseline was still fully busy.
+	gate.release()
+	time.Sleep(70 * time.Millisecond)
+	if limit := gate.snapshot().Limit; limit <= 2 {
+		t.Fatalf("raised limit ratcheted down while baseline was saturated: limit=%d", limit)
+	}
+
+	gate.release()
+	gate.release()
+	deadline = time.Now().Add(time.Second)
+	for gate.snapshot().Limit != 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("gate did not decay after demand fell below baseline: %+v", gate.snapshot())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}

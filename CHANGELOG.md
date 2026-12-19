@@ -7,6 +7,23 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.83] 2026-12-19 15:10
+
+### Fixed — 自适应上传扩容滞回 + Python 上传 worker 上限 16→32
+- **线上问题（12-19 10:00/13:00/14:00）**：高并发时段 URL 模式响应出现 `free.317ak.cc` 本地链接（10:00 30 笔、13:00 90 笔、14:00 103 笔；15:00 15m 事件 `imagebed_url_wait_skipped_backlog=50`），根因是上传队列超过 `backlog_limit=max(8,worker=16)=16` 后 `_wait_for_imagebed_remote()` 按 1.9.72 提前返回本地 URL。
+- **Go 自适应闸门滞回**（`gateway/internal/imagebed/adaptive.go`）：`demand_decay` 条件从 `waiting==0 && inUse < limit` 改为 `waiting==0 && inUse < base`。旧逻辑在 16 个 worker 持续满载时日志出现 `limit 16→20→19→18→17→16` 每 2s 锯齿（`inUse=16<limit=20` 立刻触发回落），扩容保持不住；新逻辑在基线仍饱和（`inUse >= base`）时保留已获得的额外槽位，只有使用量低于基线才逐 tick 回退。配合 1.9.82 的资源/EWMA/失败保护，达到上限的额外容量可稳定被上传队列利用。
+- **Python worker 上限**：`contracts/settings.py` `_ImageStorageFields.imagebed_upload_concurrency` 上限 16→32；`services/config.py` 归一化上限 16→32；`services/settings_management_service.py` `image_storage.imagebed_upload_concurrency` 字段元数据 max 16→32。默认仍为 4，生产设置为 16，兼容旧值；本次部署后将运营设置提升到 32，使 Python 侧 32 个上传 worker 能与 Go 侧的 8..32 自适应闸门配合（此前 Go 侧即使扩到 20+ 也只有 16 个 worker，多出的槽位空闲）。
+- **测试**：`gateway/internal/imagebed/adaptive_test.go` 新增 `TestAdaptiveGateHoldsGrowthWhileBaselineSaturated`（满载基线时扩闸后不振荡、低于基线才回落）；更新 `tests/test_image_storage_imagebed.py` 上限断言（32 合法、33 拒绝、99 归一化为 32；字段 max=32）。
+
+### Verification
+- Go：`go test ./... -count=1`、`go vet ./...` 全通过；自适应用例（含新增滞回回归）`-count=3` 通过。
+- Python：定向设置/契约测试 17 passed；全量 `pytest -q` → **1075 passed, 1 skipped**（跳过项为既有本地 console assets 用例）。
+- 线上：部署并设置 `imagebed_upload_concurrency=32` 后，复查 URL 模式响应/`skip_backlog`/pending 与自适应 log（回填）。
+
+### Compatibility
+- 无数据库迁移；设置默认值 4 不变；旧配置≤16 原样有效。上传 worker 数/设置上限扩大需要用户显式改设置（本次由运维将生产值 16→32），Go 侧仍受 `min 8 / base16 / max32` 的 EWMA/资源/失败保护约束，链路高延迟（EWMA≥60s）时不扩闸。
+- 本次修复不改变重试次数/超时/本地回退触发阈值；`imagebed_url_wait_skipped_backlog` 仍是过载保护。高负载时通过更高有效上传吞吐避免触发，而非取消保护。
+
 ## [1.9.82] 2026-12-18 17:35
 
 ### Added — 图床自适应上传调度（空闲资源感知）
@@ -24,7 +41,7 @@
 ### Verification
 - Go：`go test ./... -count=1` 全通过（cmd/gateway、internal/imagebed、internal/scheduler、internal/upstream）；`go vet ./...` 无输出；自适应/闸门解析用例 `-count=5` 连续通过。
 - Python：`pytest -q` → **1075 passed, 1 skipped**（本版无 Python 业务逻辑改动，仅 VERSION/CHANGELOG 变更；跳过项为既有本地 console assets 用例）。
-- 线上部署验证：回填（/version、自适应日志、adaptive 块、健康/业务指标）。
+- 线上（部署后 `sh /root/verify1982.sh`）：`/version` **1.9.82**，healthy、restarts 0；启动日志 `gateway: imagebed adaptive uploads min=8 max=32 interval=2s`；`/api/system/load` 的 `gateway.imagebed.uploads.adaptive` 已输出：`enabled=true, limit=16, base=16, min=8, max=32, in_use=1, waiting=0, cpu_percent=5.1, memory_percent=14.7, headroom=1, resource_target=32, latency_ewma_ms=9417, last_change_at=null`；约 1 分钟后复查 `watch.last_probe_ok=True/elapsed_ms=178`，adaptive 仍 `limit=16/waiting=0`（当前流量无排队，故未扩容）、`cpu_percent=2.3, memory_percent=14.6`；`today=1901, today_failed=0`，pending=1，API 文档 175 接口正常（200）。
 
 ### Compatibility
 - 无数据库迁移；不改上传重试/超时/回退策略、账号租约或 Python 调用方；`IMAGEBED_UPLOAD_ADAPTIVE=0` 恢复 1.9.81 固定 16 并发行为。

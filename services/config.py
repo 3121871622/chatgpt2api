@@ -309,7 +309,7 @@ def _normalize_image_storage_settings(value: object) -> dict[str, object]:
             source.get("imagebed_upload_concurrency"),
             int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
             1,
-            16,
+            32,
         ),
         # Retained only for migrating the pre-target single R2 configuration.
         "r2_account_id": str(source.get("r2_account_id") or "").strip(),

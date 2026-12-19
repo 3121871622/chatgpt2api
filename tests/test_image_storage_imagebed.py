@@ -684,7 +684,7 @@ def test_config_clamps_imagebed_numbers() -> None:
     assert clamped_low["imagebed_async_upload"] is True
     assert clamped_low["imagebed_delivery_max_edge"] == 16_384
     assert clamped_low["imagebed_delivery_quality"] == 50
-    assert clamped_low["imagebed_upload_concurrency"] == 16
+    assert clamped_low["imagebed_upload_concurrency"] == 32
 
 
 def test_config_resets_imagebed_mode_when_disabled() -> None:
@@ -753,7 +753,7 @@ def test_contracts_accept_imagebed_mode() -> None:
     with pytest.raises(ValueError):
         ImageStoragePatch(imagebed_upload_concurrency=0)
     with pytest.raises(ValueError):
-        ImageStoragePatch(imagebed_upload_concurrency=17)
+        ImageStoragePatch(imagebed_upload_concurrency=33)
 
 
 def test_settings_management_exposes_async_imagebed_fields() -> None:
@@ -770,7 +770,7 @@ def test_settings_management_exposes_async_imagebed_fields() -> None:
     concurrency = _FIELD_SPECS["image_storage.imagebed_upload_concurrency"]
     assert concurrency["default"] == 4
     assert concurrency["min"] == 1
-    assert concurrency["max"] == 16
+    assert concurrency["max"] == 32
     assert concurrency["unit"] == "个"
 
 

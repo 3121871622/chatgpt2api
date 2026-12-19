@@ -82,7 +82,7 @@ class _ImageStorageFields(_StrictModel):
     # Parallel upload workers.  The link to the image bed is per-stream
     # latency-bound (~18KB/s) but scales with concurrency (~105KB/s at 8
     # streams), so queued delivery copies are uploaded in parallel.
-    imagebed_upload_concurrency: int = Field(default=4, ge=1, le=16)
+    imagebed_upload_concurrency: int = Field(default=4, ge=1, le=32)
 
 
 class ImageStorageSettings(_ImageStorageFields):
