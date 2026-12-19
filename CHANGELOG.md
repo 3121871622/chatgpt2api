@@ -7,6 +7,22 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.86] 2026-12-20 02:40
+
+### Fixed — 开启图床/远端存储时 URL 模式不再在 pending/重试中返回系统链接
+- `services/image_storage_service.py`：`IMAGEBED_URL_WAIT_SECS` / `_LARGE_SECS` 默认改为 `0.0`（无短上限）；`_wait_for_imagebed_remote` 默认等待到明确终态：**成功 `remote_url` 出现 → 返回远端链接；`imagebed_failed=True` 或 `imagebed_pending` 被移除且无 remote → 认为上传失败并回退本地链接**。pending/queued/retrying（含 `imagebed_attempts>0`、`imagebed_next_attempt_at`）继续等待，不提前本地回退。
+- 删除 URL 等待中的 `backlog`/oldest-stale/oversized 提前返回本地捷径（常量保留兼容诊断）；新增 `imagebed_url_wait_failed`（附 elapsed/error）与 `imagebed_url_wait_item_missing` 事件。`imagebed_url_wait_timeout` 仅在显式 `IMAGEBED_URL_WAIT_SECONDS`/`_LARGE_SECONDS` 调试 cap 或 `deadline_monotonic` 到期时出现；`0` 环境值的新语义为“无上限”，正数仍为显式回滚 cap。
+- URL 模式（`response_format != b64_json`，conversation 已设置 `wait_for_remote=True`）的 `imagebed` 异步上传成功只返回远端 URL；同步上传失败、R2 无可用目标/全部目标失败、oversized 被 worker 一次 give_up 等明确失败路径返回本地 fallback（不改变旧失败可用性）。R2 成功仍只返回远端 URL；`webdav`/`both` 的既有失败抛错语义不变。无新增异常/502 分支，`services/protocol/conversation.py` 未改。
+- 影响：图床重试预算最坏为 4 次×300s 上传 + 30/120/300s backoff（约 27.5min，另有排队），URL 模式请求在 pending 时可能等待到终态；调用方/gateway/反代读超时需放宽，或由运维用 `IMAGEBED_URL_WAIT_SECONDS` 显式设 cap。生产当前无 IMAGEBED_URL_WAIT* 环境变量。
+
+### Verification
+- `tests/test_image_storage_imagebed.py`：**100 passed**（30.09s）；新建 `tests/test_remote_storage_strict.py`：**10 passed**（6.56s），覆盖 pending 不回本地、retry 中继续等到远端、重试预算耗尽的 `imagebed_failed` 才回本地、oversized give_up 才回本地、非 URL 模式后台上传保持、R2 全失败回本地/成功只回远端、conversation 仅 URL 模式设置 `wait_for_remote`。
+- 定向 `pytest tests -q -k 'image or imagebed or gallery'`：**336 passed, 800 deselected**；全量 `pytest -q`：**1135 passed, 1 skipped**（135.27s，skip 为既有无 console assets 测试）。
+- 线上：1.9.86 部署后待验证（版本/健康、线上 `imagebed_url_wait_failed` 事件与 URL 模式远端链接；部署时回填）。
+
+### Compatibility / Migration
+- 破坏性行为变更（按用户 2026-12-20 明确要求）：启用 imagebed/R2 后，URL 模式不再因短超时或积压而返回 `free.317ak.cc` 本地链接；只有上传明确失败才回退本地。无配置/数据库迁移；旧 `IMAGEBED_URL_WAIT_BACKLOG_*` 常量仅保留导入兼容，不再短路等待。`IMAGEBED_URL_WAIT_SECONDS=0` 从“立即回本地”改为“无上限”，如需旧行为设正数 cap 或本地模式。
+
 ## [1.9.85] 2026-12-20 02:10
 
 ### Changed — 控制台首屏、静态资源与主要慢页面

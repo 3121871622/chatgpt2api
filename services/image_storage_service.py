@@ -59,34 +59,27 @@ IMAGEBED_UPLOAD_MAX_RETRIES = len(IMAGEBED_UPLOAD_RETRY_DELAYS)
 IMAGEBED_UPLOAD_TIMEOUT_FLOOR = 300.0
 IMAGEBED_UPLOAD_IDLE_WAIT_SECS = 1.0
 IMAGEBED_UPLOAD_PENDING_SCAN_SECS = 60.0
-# URL-mode responses hand the link to the caller immediately, so a pending
-# async upload would surface the slow local origin URL (and lose it on the
-# retention cleanup). Bounded wait for the queued delivery copy to land.
-# Upscaled 2K/4K copies are multi-megabyte and take much longer than small
-# ones over the ~11-15KB/s link, so the wait must cover them; a broken/slow
-# link is worse for the caller than a longer response.
-IMAGEBED_URL_WAIT_SECS = 120.0
-# 1.9.56: 2K/4K originals measured 9.4~10.6MB and 142-188s to upload to the
-# Wuhan image bed.  Large images therefore get a 240s window (small images keep
-# 120s); otherwise URL mode handed the caller the slow local origin link just
-# before the upload completed.  IMAGEBED_URL_WAIT_SECONDS still globally
-# overrides both values, and IMAGEBED_URL_WAIT_LARGE_SECONDS can tune the large
-# window (never below the base window).
-IMAGEBED_URL_WAIT_LARGE_SECS = 240.0
+# URL-mode responses must return the image-bed link once the upload succeeds,
+# and the local fallback only after the uploader records a terminal failure.
+# Pending / retrying uploads are not failures, so there is no default time
+# limit: 0 means wait until ``remote_url`` or ``imagebed_failed`` (or an item
+# that is no longer pending) appears.  The old 120s/240s windows returned the
+# local URL while a slow upload or a retry backoff was still running.
+# IMAGEBED_URL_WAIT_SECONDS (and IMAGEBED_URL_WAIT_LARGE_SECONDS for >=6MiB
+# assets) remain explicit operator-only debug/rollback caps; 0 = no limit.
+IMAGEBED_URL_WAIT_SECS = 0.0
+IMAGEBED_URL_WAIT_LARGE_SECS = 0.0
 IMAGEBED_URL_WAIT_LARGE_MIN_BYTES = 6 * 1024 * 1024
 # PHP image bed default IMAGE_BED_MAX_BYTES (32 MiB, see imagebed/config.example.php).
 # A delivery payload above this limit is rejected by the image bed with HTTP
-# 413 and can never upload; checking it upfront avoids a 120/240s URL wait for
-# an answer that cannot arrive and four retry rounds (30/120/300s) on a
-# permanent rejection.  Measured 2026-12-16 12:48~12:58: 33.5MiB/33.6MB 4K
-# originals waited 240s then fell back locally and retried twice more.
+# 413 and can never upload; checking it upfront avoids four futile retry rounds
+# (30/120/300s) on a permanent rejection.  URL-mode waiters now wait for that
+# recorded terminal failure and then take the local fallback.  Measured
+# 2026-12-16 12:48~12:58: 33.5MiB/33.6MB 4K originals.
 IMAGEBED_MAX_UPLOAD_BYTES = 32 * 1024 * 1024
-# When the upload queue backs up because the network is slow (measured
-# 2026-12-16 16:00: pending 37, gateway upload avg 119s, 22 Python fallbacks in
-# 15m, new-api avg 214s), waiting the normal 120/240s URL window almost always
-# ends in a timeout and multiplies request latency.  If the queue already shows
-# a backlog, return the local URL immediately and let the background worker keep
-# uploading; a successful upload still updates the catalog to the image-bed URL.
+# Legacy backlog thresholds kept importable for diagnostics.  A backlog no
+# longer short-circuits the URL wait: queued / retrying uploads are still in
+# progress, so URL mode keeps waiting for the terminal outcome.
 IMAGEBED_URL_WAIT_BACKLOG_MAX = 8
 IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS = 90.0
 # Only log successful waits that actually held the request for a while.
@@ -1205,18 +1198,24 @@ class ImageStorageService:
             return None
 
     def _imagebed_url_wait_seconds(self, size_bytes: int = 0) -> float:
-        """Return the URL-mode wait window for an asset of ``size_bytes``.
+        """Return the explicit URL-mode wait cap for an asset of ``size_bytes``.
+
+        ``0`` (the default) means no cap: URL mode waits until the async
+        uploader records ``remote_url`` or a terminal failure.  Pending and
+        retrying uploads must not be turned into a local answer by a timer.
+        The old 120s/240s defaults were removed; the environment overrides
+        remain as explicit operator-only debug/rollback knobs.
 
         Priority:
 
-        1. ``IMAGEBED_URL_WAIT_SECONDS`` is the global override (``0`` disables
-           waiting); it applies to every size so existing tests/operators keep
-           one rollback knob.
+        1. ``IMAGEBED_URL_WAIT_SECONDS`` is the global override (``0`` = no
+           limit); it applies to every size so existing operators keep one
+           rollback knob.
         2. Images >= ``IMAGEBED_URL_WAIT_LARGE_MIN_BYTES`` (6MiB) use
-           ``IMAGEBED_URL_WAIT_LARGE_SECS`` (240s), optionally overridden by
-           ``IMAGEBED_URL_WAIT_LARGE_SECONDS``; the large window is never
-           smaller than the base window.
-        3. Smaller images keep ``IMAGEBED_URL_WAIT_SECS`` (120s).
+           ``IMAGEBED_URL_WAIT_LARGE_SECS`` (0 by default), optionally
+           overridden by ``IMAGEBED_URL_WAIT_LARGE_SECONDS``; the large cap is
+           never smaller than the base cap.
+        3. Smaller images keep ``IMAGEBED_URL_WAIT_SECS`` (0 by default).
         """
         global_override = self._imagebed_url_wait_env_seconds("IMAGEBED_URL_WAIT_SECONDS")
         if global_override is not None:
@@ -1237,102 +1236,31 @@ class ImageStorageService:
         rel: str,
         deadline_monotonic: float | None = None,
     ) -> dict[str, object] | None:
-        """Block briefly until the queued imagebed upload records its URL.
+        """Block until the queued imagebed upload reaches a terminal state.
 
-        The wait limit follows the asset size stored in the catalog: small
-        images keep the 120s window, >=6MiB originals get 240s (1.9.56).  If the
-        item is not visible on the first pass we start with the base window and
-        recompute as soon as its real size appears.
+        Returns the catalog item once it has ``remote_url`` (success) or has
+        reached a definite failure: ``imagebed_failed`` is set, or the item is
+        no longer ``imagebed_pending``.  Pending, queued and retrying entries
+        (including ones with ``imagebed_attempts`` or
+        ``imagebed_next_attempt_at``) keep waiting; there is no default time
+        limit.  Explicit environment caps and ``deadline_monotonic`` remain
+        available for debug/rollback use.
         """
         started = time.monotonic()
         timeout = self._imagebed_url_wait_seconds(0)
-        if timeout <= 0:
-            return None
-        try:
-            delivery_max_edge, _delivery_quality = imagebed_delivery_settings(self.settings())
-        except Exception:
-            delivery_max_edge = 0
-        try:
-            upload_concurrency = self._imagebed_upload_concurrency()
-        except Exception:
-            upload_concurrency = 1
-        # A queue no longer than the worker pool is still drained immediately, so
-        # waiting for a URL is worthwhile; only a real queue (or workers stuck on
-        # never-attempted items) indicates degraded uploads.  Stragglers that are
-        # already on a retry (attempts >= 1) must not keep every new request in
-        # local-fallback mode after the upload path recovers.  Assets currently
-        # being uploaded are also excluded from the age check: a slow large
-        # upload still has attempts == None until it fails, so counting it made
-        # healthy-but-slow transfers look like stuck queue items.
-        try:
-            with self._imagebed_upload_condition:
-                inflight_rels = set(self._imagebed_upload_inflight)
-        except Exception:
-            inflight_rels = set()
-        backlog_limit = max(IMAGEBED_URL_WAIT_BACKLOG_MAX, upload_concurrency)
-        with self._index_guard():
-            snapshot = self._load_clean_index()
-        initial_item = snapshot.get(rel)
-        if isinstance(initial_item, dict) and not _clean(initial_item.get("remote_url")):
-            pending_count = 0
-            oldest_pending_secs = 0.0
-            now_naive = beijing_now().replace(tzinfo=None)
-            for pending_rel, value in snapshot.items():
-                if not isinstance(value, dict) or not value.get("imagebed_pending"):
-                    continue
-                pending_count += 1
-                if value.get("imagebed_attempts") or pending_rel in inflight_rels:
-                    # Already being retried / currently uploading: it is not a
-                    # stuck queue entry and must not trigger the age shortcut.
-                    continue
-                created = parse_to_beijing_naive(value.get("created_at"))
-                if created is not None:
-                    oldest_pending_secs = max(
-                        oldest_pending_secs,
-                        (now_naive - created).total_seconds(),
-                    )
-            if (
-                pending_count > backlog_limit
-                or oldest_pending_secs > IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS
-            ):
-                logger.warning({
-                    "event": "imagebed_url_wait_skipped_backlog",
-                    "rel": rel,
-                    "size_bytes": max(0, _to_int(initial_item.get("size"))),
-                    "pending": pending_count,
-                    "oldest_pending_secs": round(oldest_pending_secs, 1),
-                    "limit_pending": backlog_limit,
-                    "limit_age_secs": IMAGEBED_URL_WAIT_BACKLOG_AGE_SECS,
-                })
-                return initial_item
         size_bytes = 0
+        seen_item = False
         while True:
             with self._index_guard():
                 item = self._load_clean_index().get(rel)
             if isinstance(item, dict):
+                seen_item = True
                 item_size = max(0, _to_int(item.get("size")))
                 if item_size != size_bytes:
-                    # The item (or its real size) just became visible: recompute
-                    # the window so a late-visible 10MB original still gets the
-                    # large-image budget.
+                    # Recompute an explicit debug cap if the item (or its real
+                    # size) became visible after the wait started.
                     size_bytes = item_size
                     timeout = self._imagebed_url_wait_seconds(size_bytes)
-                if (
-                    not _clean(item.get("remote_url"))
-                    and delivery_max_edge <= 0
-                    and size_bytes > IMAGEBED_MAX_UPLOAD_BYTES
-                ):
-                    # The delivery copy is the untouched original and exceeds the
-                    # PHP upload limit, so it can never get a remote URL; answer
-                    # the local fallback immediately instead of blocking the
-                    # request for the full large-image window.
-                    logger.info({
-                        "event": "imagebed_url_wait_skipped_oversized",
-                        "rel": rel,
-                        "size_bytes": size_bytes,
-                        "limit_bytes": IMAGEBED_MAX_UPLOAD_BYTES,
-                    })
-                    return item
                 remote_url = _clean(item.get("remote_url"))
                 if remote_url:
                     waited_ms = int((time.monotonic() - started) * 1000)
@@ -1345,8 +1273,29 @@ class ImageStorageService:
                             "url": remote_url[:300],
                         })
                     return item
+                if bool(item.get("imagebed_failed")) or not bool(item.get("imagebed_pending")):
+                    # Only a recorded terminal failure may produce the local
+                    # fallback.  Attempts in progress (even a retry with
+                    # imagebed_attempts >= 1 and a next_attempt_at) keep waiting.
+                    logger.warning({
+                        "event": "imagebed_url_wait_failed",
+                        "rel": rel,
+                        "size_bytes": size_bytes,
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        "error": _clean(item.get("imagebed_error"))[:300],
+                    })
+                    return item
+            elif seen_item:
+                # The row disappeared while we waited (deleted/pruned): no
+                # remote link can arrive, so stop instead of polling forever.
+                logger.warning({
+                    "event": "imagebed_url_wait_item_missing",
+                    "rel": rel,
+                    "elapsed_ms": int((time.monotonic() - started) * 1000),
+                })
+                return None
             elapsed = time.monotonic() - started
-            if elapsed >= timeout:
+            if timeout > 0 and elapsed >= timeout:
                 logger.warning({
                     "event": "imagebed_url_wait_timeout",
                     "rel": rel,
@@ -1364,7 +1313,9 @@ class ImageStorageService:
                     "elapsed_ms": int(elapsed * 1000),
                 })
                 return item if isinstance(item, dict) else None
-            next_check = min(0.5, max(0.05, timeout - elapsed))
+            next_check = 0.5
+            if timeout > 0:
+                next_check = min(next_check, max(0.05, timeout - elapsed))
             if deadline_monotonic is not None:
                 remaining_deadline = deadline_monotonic - time.monotonic()
                 if remaining_deadline > 0:
@@ -1526,12 +1477,14 @@ class ImageStorageService:
             # URL-mode responses hand the link straight to the caller (and to
             # new-api channel clients). The local origin link is reachable but
             # slow from abroad and disappears with the retention cleanup, so
-            # wait for the async imagebed upload to land and return that URL
-            # instead. A bounded wait keeps the request from hanging when the
-            # upload keeps failing. Runs outside the per-asset guard so the
+            # wait for the async imagebed upload to reach a terminal state.
+            # Success returns the remote URL; only a recorded terminal failure
+            # (imagebed_failed / item no longer pending without a remote URL)
+            # falls through to the local fallback. Pending and retrying
+            # uploads keep waiting. Runs outside the per-asset guard so the
             # upload worker can record its result.
             remote_item = self._wait_for_imagebed_remote(rel, deadline_monotonic)
-            if isinstance(remote_item, dict) and _clean(remote_item.get("remote_url")):
+            if isinstance(remote_item, dict):
                 item = remote_item
                 remote_url = _clean(remote_item.get("remote_url"))
         return StoredImage(rel=rel, url=remote_url or self._public_url(rel, base_url), storage=str(item["storage"]), size=len(image_data))
