@@ -181,6 +181,15 @@ export type SystemLogsListParams = {
   search?: string
   limit?: number
   offset?: number
+  /**
+   * Optional server-side projection (backend 1.9.85+): when false the response
+   * keeps the same shape but returns empty facet maps and skips their
+   * aggregation queries. Older backends ignore the parameter and return the
+   * full payload, so callers must tolerate both.
+   */
+  include_facets?: boolean
+  /** Optional top-N cap per facet (backend default 200; 0 = unlimited). */
+  facet_limit?: number
 }
 
 export type SystemLogsResponse = {
@@ -446,7 +455,7 @@ function emptyTimelinePresentation(): TimelinePresentation {
 function normalizeSystemParams(params?: SystemLogsListParams) {
   const limit = Number(params?.limit || 500)
   const offset = Number(params?.offset || 0)
-  return {
+  const normalized: Record<string, unknown> = {
     type: cleanString(params?.type),
     start_date: cleanString(params?.start_date),
     end_date: cleanString(params?.end_date),
@@ -459,6 +468,14 @@ function normalizeSystemParams(params?: SystemLogsListParams) {
     limit: Number.isFinite(limit) ? Math.min(Math.max(Math.trunc(limit), 1), 20000) : 500,
     offset: Number.isFinite(offset) ? Math.max(Math.trunc(offset), 0) : 0,
   }
+  // Only send the optional projection when the caller asked for it: the
+  // default request must keep talking to backends that predate the parameter.
+  if (params?.include_facets !== undefined) normalized.include_facets = params.include_facets !== false
+  if (params?.facet_limit !== undefined) {
+    const facetLimit = Number(params.facet_limit)
+    if (Number.isFinite(facetLimit)) normalized.facet_limit = Math.max(0, Math.trunc(facetLimit))
+  }
+  return normalized
 }
 
 function normalizeNonNegativeNumber(value: unknown): number {
@@ -482,9 +499,10 @@ function normalizeImageAttempts(value: AttemptSummary[]): ImageAttempt[] {
 }
 
 export const logsApi = {
-  listSystem: async (params?: SystemLogsListParams) => {
+  listSystem: async (params?: SystemLogsListParams, options?: { signal?: AbortSignal }) => {
     return apiClient.get<never, SystemLogsResponse>('/api/logs', {
       params: normalizeSystemParams(params),
+      signal: options?.signal,
     })
   },
 

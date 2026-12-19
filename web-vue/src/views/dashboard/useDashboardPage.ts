@@ -7,6 +7,7 @@ import type {
 } from '@/types/api'
 import { usePageQuery, useSerialVisibilityPolling } from '@/composables/usePageQuery'
 import { usePageRuntime } from '@/composables/usePageRuntime'
+import { loadEcharts, type ChartInstance, type EChartsGlobal } from '@/lib/echartsLoader'
 import {
   getLineChartTheme,
   createLineSeries,
@@ -128,17 +129,11 @@ function prefersReducedDashboardMotion() {
 
 
 export function useDashboardPage() {
-  type ChartInstance = {
-    setOption: (
-      option: unknown,
-      opts?: boolean | { notMerge?: boolean; lazyUpdate?: boolean; replaceMerge?: string[] }
-    ) => void
-    resize: () => void
-    dispose: () => void
-    clear?: () => void
-  }
   type RenderMode = 'initial' | 'entry' | 'range' | 'refresh'
   const pageRuntime = usePageRuntime('dashboard')
+  // Dashboard is the only route that renders charts: start the (previously
+  // index.html-blocking) ECharts download here, in parallel with its API call.
+  void loadEcharts()
   const DASHBOARD_DATA_REQUEST_KEY = 'dashboard:data'
   const CHART_BOOTSTRAP_TIMER_KEY = 'dashboard:chart-bootstrap'
   const DASHBOARD_POLL_TIMER_KEY = 'dashboard:poll'
@@ -381,22 +376,26 @@ export function useDashboardPage() {
   }
 
   function initChart(
+    echarts: EChartsGlobal,
     ref: HTMLDivElement | null,
     key: ChartKey,
     updateFn: (mode?: RenderMode) => void
   ) {
-    const echarts = (window as any).echarts as { init: (el: HTMLElement) => ChartInstance } | undefined
-    if (!echarts || !ref) return
+    if (!ref || charts[key]) return
     charts[key] = echarts.init(ref)
     updateFn('initial')
   }
 
-  function bootstrapCharts() {
+  async function bootstrapCharts() {
     if (chartsBootstrapped.value || !pageRuntime.canRun.value) return
-    initChart(trendChartRef.value, 'trend', updateTrendChart)
-    initChart(modelChartRef.value, 'model', updateModelChart)
-    initChart(responseTimeChartRef.value, 'responseTime', updateResponseTimeChart)
-    initChart(modelResponseTimeChartRef.value, 'modelResponseTime', updateModelResponseTimeChart)
+    const echarts = await loadEcharts()
+    // The route may have been left while the vendor bundle was downloading.
+    if (!echarts || chartsBootstrapped.value || !pageRuntime.canRun.value) return
+    initChart(echarts, trendChartRef.value, 'trend', updateTrendChart)
+    initChart(echarts, modelChartRef.value, 'model', updateModelChart)
+    initChart(echarts, responseTimeChartRef.value, 'responseTime', updateResponseTimeChart)
+    initChart(echarts, modelResponseTimeChartRef.value, 'modelResponseTime', updateModelResponseTimeChart)
+    if (!charts.trend && !charts.model && !charts.responseTime && !charts.modelResponseTime) return
     chartsBootstrapped.value = true
     bindChartResizeObserver()
   }

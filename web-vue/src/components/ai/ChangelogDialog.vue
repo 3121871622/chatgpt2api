@@ -117,12 +117,23 @@
       </article>
     </div>
 
+    <p v-if="loadMoreError" class="mt-3 text-xs text-rose-600 dark:text-rose-400">{{ loadMoreError }}</p>
     <ModalFooter class="mt-6" :bordered="false" flush>
+      <Button
+        v-if="hasMoreReleases"
+        size="xs"
+        variant="outline"
+        :disabled="loadingMore"
+        @click="loadMoreReleases"
+      >
+        {{ loadingMore ? '加载中…' : `加载更多更新（还有 ${remainingReleaseCount} 条）` }}
+      </Button>
       <Button
         v-if="view?.archive?.length"
         size="xs"
         variant="outline"
-        @click="showArchive = !showArchive"
+        :disabled="loadingMore"
+        @click="toggleArchive"
       >
         {{ showArchive ? '只看当前版本线' : `查看历史版本（${view.totals.archive}）` }}
       </Button>
@@ -146,10 +157,32 @@ import ModalShell from '@/components/ai/ModalShell.vue'
 const props = defineProps<{ open: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 
+// The dialog opens on the newest releases only. The previous limit=20
+// payload was ~83KB JSON (mostly long Chinese release notes) even though most
+// users only read the latest entries; the rest loads on demand.
+const CHANGELOG_INITIAL_LIMIT = 5
+const CHANGELOG_MAX_LIMIT = 50
+const CHANGELOG_NEXT_PAGE_STEP = 15
+
 const loading = ref(false)
 const error = ref('')
 const view = ref<ChangelogView | null>(null)
 const showArchive = ref(false)
+const loadingMore = ref(false)
+const loadMoreError = ref('')
+
+const hasMoreReleases = computed(() => {
+  const current = view.value
+  if (!current) return false
+  return current.releases.length < current.totals.releases
+    && current.releases.length < CHANGELOG_MAX_LIMIT
+})
+
+const remainingReleaseCount = computed(() => {
+  const current = view.value
+  if (!current) return 0
+  return Math.max(0, current.totals.releases - current.releases.length)
+})
 
 const check = ref<UpdateCheckView | null>(null)
 const checking = ref(false)
@@ -200,13 +233,44 @@ function typeTone(type: string): 'default' | 'muted' | 'success' | 'warning' | '
 async function load() {
   loading.value = true
   error.value = ''
+  loadMoreError.value = ''
   try {
-    view.value = await systemOpsApi.changelog(20)
+    view.value = await systemOpsApi.changelog(CHANGELOG_INITIAL_LIMIT)
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : '读取更新日志失败'
   } finally {
     loading.value = false
   }
+}
+
+async function loadMoreReleases() {
+  if (loadingMore.value || !view.value) return
+  loadingMore.value = true
+  loadMoreError.value = ''
+  try {
+    const nextLimit = Math.min(
+      CHANGELOG_MAX_LIMIT,
+      Math.max(
+        view.value.releases.length + CHANGELOG_NEXT_PAGE_STEP,
+        view.value.totals.archive || 0,
+      ),
+    )
+    view.value = await systemOpsApi.changelog(nextLimit)
+  } catch (cause) {
+    loadMoreError.value = cause instanceof Error ? cause.message : '读取更多更新日志失败'
+  } finally {
+    loadingMore.value = false
+  }
+}
+
+async function toggleArchive() {
+  if (!view.value) return
+  // The initial small page also truncates `archive`; fetch the bigger page
+  // before revealing it so the "查看历史版本（N）" count matches what is listed.
+  if (!showArchive.value && view.value.archive.length < view.value.totals.archive) {
+    await loadMoreReleases()
+  }
+  showArchive.value = !showArchive.value
 }
 
 async function checkUpdates(force = false) {

@@ -360,6 +360,7 @@ func (a *uploadAdaptive) tick() {
 
 	failureCooling := !lastFailure.IsZero() && now.Sub(lastFailure) < adaptiveFailureCooldown
 	latencyHigh := ewma > 0 && ewma >= adaptiveLatencyGuardMs
+	queueBacklog := snap.Waiting > 0
 
 	switch {
 	case target < limit:
@@ -367,16 +368,30 @@ func (a *uploadAdaptive) tick() {
 		// never interrupted.
 		next = target
 		reason = "resource_pressure"
-	case target > limit && (snap.Waiting > 0 || snap.InUse >= limit) && !failureCooling && !latencyHigh:
+	case target > limit && !failureCooling &&
+		(queueBacklog || (!latencyHigh && snap.InUse >= limit)):
+		// Real waiters plus an idle host outweigh the latency EWMA guard:
+		// slow completions can themselves be queueing delay behind the gate
+		// (1.9.84 field case: in_use=16, waiting=15, ewma=271s, cpu=7.3%,
+		// mem=18.8%), and holding the gate at base only extends that queue.
+		// Without waiters the EWMA guard still vetoes growth.  While it is
+		// overridden, add one slot per tick rather than jumping towards the
+		// resource target so an unhealthy upstream can still push latency
+		// back down.
 		step := (target - limit + 3) / 4
 		if step < 1 {
 			step = 1
+		}
+		if queueBacklog && latencyHigh {
+			step = 1
+			reason = "queue_backlog_growth"
+		} else {
+			reason = "idle_resources_demand"
 		}
 		next = limit + step
 		if next > target {
 			next = target
 		}
-		reason = "idle_resources_demand"
 	case failureCooling && limit > a.base && snap.InUse < limit:
 		next = limit - 1
 		if next < a.base {

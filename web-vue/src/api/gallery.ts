@@ -139,8 +139,11 @@ export function resolveGalleryFileUrl(url: string, baseUrl = defaultFileBaseUrl(
 }
 
 export const galleryApi = {
-  getFiles: (params?: GalleryParams) =>
-    apiClient.get<never, GalleryResponse>('/api/images', { params: params || undefined }),
+  getFiles: (params?: GalleryParams, options?: { signal?: AbortSignal }) =>
+    apiClient.get<never, GalleryResponse>('/api/images', {
+      params: params || undefined,
+      signal: options?.signal,
+    }),
 
   deleteFiles: (paths: string[]) =>
     apiClient.post<{ paths: string[] }, { removed: number }>('/api/images/delete', {

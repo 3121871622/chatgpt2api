@@ -14,7 +14,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+from collections import OrderedDict
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -31,6 +33,7 @@ _RELEASE_PATTERN = re.compile(
 _SECTION_PATTERN = re.compile(r"^###\s+(?P<title>.+?)\s*$")
 _ITEM_PATTERN = re.compile(r"^[+*-]\s+\[(?P<type>[^\]]+)\]\s+(?P<text>.+)$")
 _ARCHIVE_MARKERS = ("历史版本", "更新日志存档")
+_BODY_CACHE_LIMIT = 16
 
 
 class ChangelogService:
@@ -39,6 +42,7 @@ class ChangelogService:
         self._lock = Lock()
         self._cache_key: str | None = None
         self._cache: dict[str, Any] | None = None
+        self._body_cache: OrderedDict[tuple[str, str, int], tuple[bytes, str]] = OrderedDict()
 
     # ------------------------------------------------------------------ read
 
@@ -49,10 +53,57 @@ class ChangelogService:
             return ""
 
     def view(self, limit: int = 10) -> dict[str, Any]:
-        limit = max(1, min(int(limit or 10), 50))
-        releases, archive = self._parse()
+        limit = self._clamp_limit(limit)
+        releases, archive, _ = self._parse_with_key()
+        return self._view(releases, archive, limit)
+
+    def view_payload(self, limit: int = 10) -> tuple[bytes, str]:
+        """Serialized JSON view plus a content-derived ETag.
+
+        The console revalidates this endpoint while CHANGELOG.md rarely
+        changes.  The cache key contains the CHANGELOG content hash, the
+        VERSION text and the requested limit, so editing either file yields a
+        new body/ETag immediately.  Callers can answer ``If-None-Match`` with
+        304 and skip resending the (large) JSON document.
+        """
+        limit = self._clamp_limit(limit)
+        releases, archive, content_key = self._parse_with_key()
+        version = self.current_version()
+        cache_key = (content_key, version, limit)
+        with self._lock:
+            cached = self._body_cache.get(cache_key)
+            if cached is not None:
+                self._body_cache.move_to_end(cache_key)
+                return cached
+        body = json.dumps(
+            self._view(releases, archive, limit, version=version),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+        etag = f'"{hashlib.sha1(body).hexdigest()}"'
+        cached = (body, etag)
+        with self._lock:
+            self._body_cache[cache_key] = cached
+            self._body_cache.move_to_end(cache_key)
+            while len(self._body_cache) > _BODY_CACHE_LIMIT:
+                self._body_cache.popitem(last=False)
+        return cached
+
+    @staticmethod
+    def _clamp_limit(limit: int | None) -> int:
+        return max(1, min(int(limit or 10), 50))
+
+    def _view(
+        self,
+        releases: list[dict[str, Any]],
+        archive: list[dict[str, Any]],
+        limit: int,
+        *,
+        version: str | None = None,
+    ) -> dict[str, Any]:
         return {
-            "current_version": self.current_version(),
+            "current_version": self.current_version() if version is None else version,
             "source": self._path.name,
             "available": bool(releases or archive),
             "releases": releases[:limit],
@@ -63,20 +114,26 @@ class ChangelogService:
     # ----------------------------------------------------------------- parse
 
     def _parse(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        releases, archive, _ = self._parse_with_key()
+        return releases, archive
+
+    def _parse_with_key(
+        self,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         try:
             raw = self._path.read_bytes()
         except OSError:
-            return [], []
+            return [], [], "missing"
         # Content hash beats mtime for an editor that rewrites in place within
         # the same timestamp granularity; the file is only a few KB.
         key = hashlib.sha1(raw).hexdigest()
         with self._lock:
             if self._cache_key == key and self._cache is not None:
-                return self._cache["releases"], self._cache["archive"]
+                return self._cache["releases"], self._cache["archive"], key
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
-            return [], []
+            return [], [], key
 
         releases: list[dict[str, Any]] = []
         archive: list[dict[str, Any]] = []
@@ -147,7 +204,7 @@ class ChangelogService:
         with self._lock:
             self._cache_key = key
             self._cache = {"releases": releases, "archive": archive}
-        return releases, archive
+        return releases, archive, key
 
 
 changelog_service = ChangelogService()

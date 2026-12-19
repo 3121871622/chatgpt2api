@@ -310,3 +310,236 @@ func TestAdaptiveGateHoldsGrowthWhileBaselineSaturated(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// newTickableAdaptive builds an uploader whose scheduler is not running, so a
+// test can call tick() directly and assert one scheduling decision per call
+// without racing the background ticker.
+func newTickableAdaptive(t *testing.T, probe ResourceProbe, concurrency, min, max int) (*Uploader, *uploadAdaptive) {
+	t.Helper()
+	uploader := NewUploader(Config{
+		Root:             t.TempDir(),
+		Concurrency:      concurrency,
+		MinConcurrency:   min,
+		MaxConcurrency:   max,
+		AdaptiveInterval: time.Hour,
+		ResourceProbe:    probe,
+	})
+	return uploader, newUploadAdaptive(uploader, uploader.cfg)
+}
+
+func setAdaptiveFeedback(uploader *Uploader, ewmaMs float64, lastFailure time.Time) {
+	uploader.statsMu.Lock()
+	uploader.stats.latencyEwmaMs = ewmaMs
+	uploader.stats.lastAttemptFailureAt = lastFailure
+	uploader.statsMu.Unlock()
+}
+
+func acquireGateSlots(t *testing.T, gate *uploadGate, count int) {
+	t.Helper()
+	for i := 0; i < count; i++ {
+		if err := gate.acquire(context.Background()); err != nil {
+			t.Fatalf("acquire slot %d/%d: %v", i+1, count, err)
+		}
+	}
+}
+
+type gateWaiterGroup struct {
+	cancel  context.CancelFunc
+	errs    chan error
+	started int
+}
+
+func startGateWaiters(t *testing.T, gate *uploadGate, count int) *gateWaiterGroup {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	group := &gateWaiterGroup{cancel: cancel, errs: make(chan error, count), started: count}
+	for i := 0; i < count; i++ {
+		go func() { group.errs <- gate.acquire(ctx) }()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for gate.snapshot().Waiting < count {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("waiters not registered: %+v", gate.snapshot())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return group
+}
+
+// stop cancels every waiter still blocked in acquire and waits for all of
+// them to return, so a subsequent releaseGateSlots cannot accidentally wake
+// a leftover waiter.
+func (g *gateWaiterGroup) stop(t *testing.T) {
+	t.Helper()
+	g.cancel()
+	timeout := time.After(2 * time.Second)
+	for i := 0; i < g.started; i++ {
+		select {
+		case <-g.errs:
+		case <-timeout:
+			t.Fatalf("waiters did not return: %d/%d", i, g.started)
+		}
+	}
+}
+
+func releaseGateSlots(gate *uploadGate) {
+	for i := gate.snapshot().InUse; i > 0; i-- {
+		gate.release()
+	}
+}
+
+func TestAdaptiveQueueBacklogGrowthOverridesHighLatencyGuard(t *testing.T) {
+	const base, min, max = 16, 8, 32
+	probe := &fakeResourceProbe{}
+	probe.set(7.3, 18.8) // 1.9.84 field snapshot: idle host, deep upload queue.
+	uploader, adaptive := newTickableAdaptive(t, probe, base, min, max)
+	setAdaptiveFeedback(uploader, 271_000, time.Time{})
+	gate := uploader.gate
+	acquireGateSlots(t, gate, base)
+	waiters := startGateWaiters(t, gate, 20)
+	defer func() {
+		waiters.stop(t)
+		releaseGateSlots(gate)
+	}()
+
+	adaptive.tick()
+	snap := gate.snapshot()
+	if snap.Limit != base+1 {
+		t.Fatalf("first queue-aware step = %+v, want limit %d (one slot per tick while the EWMA guard is active)", snap, base+1)
+	}
+	if snap.Waiting != 19 {
+		t.Fatalf("waiting after first step = %d, want 19", snap.Waiting)
+	}
+	if got := adaptive.view.lastReason; got != "queue_backlog_growth" {
+		t.Fatalf("last reason = %q, want queue_backlog_growth", got)
+	}
+
+	for i := 0; i < max-base-1; i++ {
+		adaptive.tick()
+	}
+	if snap := gate.snapshot(); snap.Limit != max || snap.InUse != max {
+		t.Fatalf("limit after queue-aware growth = %+v, want limit=%d in_use=%d", snap, max, max)
+	}
+	for i := 0; i < 3; i++ {
+		adaptive.tick()
+	}
+	if snap := gate.snapshot(); snap.Limit != max {
+		t.Fatalf("queue-aware growth exceeded max: %+v", snap)
+	}
+
+	// Real host pressure still shrinks the gate even with waiters and the
+	// EWMA guard active; a queue must not pin capacity above the resource target.
+	probe.set(95, 95)
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != min {
+		t.Fatalf("pressure with waiters = %+v, want limit %d", snap, min)
+	}
+}
+
+func TestAdaptiveHighLatencyStillBlocksGrowthWithoutWaiting(t *testing.T) {
+	probe := &fakeResourceProbe{}
+	probe.set(10, 20)
+	uploader, adaptive := newTickableAdaptive(t, probe, 2, 1, 6)
+	setAdaptiveFeedback(uploader, 271_000, time.Time{})
+	gate := uploader.gate
+	acquireGateSlots(t, gate, 2)
+	defer releaseGateSlots(gate)
+
+	for i := 0; i < 5; i++ {
+		adaptive.tick()
+	}
+	if snap := gate.snapshot(); snap.Limit != 2 {
+		t.Fatalf("high EWMA grew the gate without waiters: %+v", snap)
+	}
+	if got := adaptive.view.lastReason; got != "" {
+		t.Fatalf("unexpected change reason without growth: %q", got)
+	}
+
+	setAdaptiveFeedback(uploader, 500, time.Time{})
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit <= 2 {
+		t.Fatalf("gate did not resume normal growth after EWMA cleared: %+v", snap)
+	}
+}
+
+func TestAdaptiveQueueBacklogGrowthRequiresNoFailureCooldown(t *testing.T) {
+	probe := &fakeResourceProbe{}
+	probe.set(10, 20)
+	uploader, adaptive := newTickableAdaptive(t, probe, 2, 1, 6)
+	setAdaptiveFeedback(uploader, 271_000, time.Now())
+	gate := uploader.gate
+	acquireGateSlots(t, gate, 2)
+	waiters := startGateWaiters(t, gate, 3)
+	defer func() {
+		waiters.stop(t)
+		releaseGateSlots(gate)
+	}()
+
+	for i := 0; i < 3; i++ {
+		adaptive.tick()
+	}
+	if snap := gate.snapshot(); snap.Limit != 2 {
+		t.Fatalf("growth during failure cooldown: %+v", snap)
+	}
+
+	setAdaptiveFeedback(uploader, 271_000, time.Time{})
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 3 {
+		t.Fatalf("queue-aware growth after cooldown: %+v, want limit 3", snap)
+	}
+}
+
+func TestAdaptiveQueueBacklogGrowthStillDecaysAndBacksOff(t *testing.T) {
+	probe := &fakeResourceProbe{}
+	probe.set(10, 20)
+	uploader, adaptive := newTickableAdaptive(t, probe, 2, 1, 6)
+	setAdaptiveFeedback(uploader, 271_000, time.Time{})
+	gate := uploader.gate
+	acquireGateSlots(t, gate, 2)
+	waiters := startGateWaiters(t, gate, 1)
+	adaptive.tick()
+	waiters.stop(t)
+	if snap := gate.snapshot(); snap.Limit != 3 || snap.InUse != 3 || snap.Waiting != 0 {
+		t.Fatalf("queue-aware growth = %+v, want limit=3 in_use=3 waiting=0", snap)
+	}
+
+	// Hysteresis: with the baseline still saturated, dropping just below the
+	// raised limit must not decay the extra slot.
+	gate.release()
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 3 {
+		t.Fatalf("raised limit decayed while baseline was saturated: %+v", snap)
+	}
+
+	gate.release()
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 2 || adaptive.view.lastReason != "demand_decay" {
+		t.Fatalf("decay after demand fell below baseline: %+v reason=%q", snap, adaptive.view.lastReason)
+	}
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 2 {
+		t.Fatalf("decay went below the baseline: %+v", snap)
+	}
+
+	// Grow once more, then release one slot under failure cooldown: the
+	// pre-existing failure_backoff branch must still step the limit down.
+	acquireGateSlots(t, gate, 1) // in_use 1 -> 2 (limit is base 2)
+	waiters = startGateWaiters(t, gate, 1)
+	adaptive.tick()
+	waiters.stop(t)
+	if snap := gate.snapshot(); snap.Limit != 3 || snap.InUse != 3 {
+		t.Fatalf("second queue-aware growth = %+v, want limit=3 in_use=3", snap)
+	}
+	setAdaptiveFeedback(uploader, 271_000, time.Now())
+	gate.release() // in_use 3 -> 2, below the raised limit 3
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 2 || adaptive.view.lastReason != "failure_backoff" {
+		t.Fatalf("failure backoff = %+v reason=%q", snap, adaptive.view.lastReason)
+	}
+	adaptive.tick()
+	if snap := gate.snapshot(); snap.Limit != 2 {
+		t.Fatalf("failure backoff went below the baseline: %+v", snap)
+	}
+	releaseGateSlots(gate)
+}

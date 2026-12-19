@@ -536,6 +536,11 @@ function clearGalleryTimers() {
 }
 
 function activateGalleryView(refresh = false) {
+  // Storage stats used to be fetched only after the list response applied,
+  // creating a second round trip on every page open. Kick it off together
+  // with the list instead; the operations runtime dedupes it (30s TTL +
+  // in-flight promise), so reacting to the list again costs nothing.
+  void refreshStorageStats({ lock: false, silent: true })
   if (refresh) {
     void loadGallery()
   }

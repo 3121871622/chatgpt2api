@@ -77,7 +77,29 @@ export type ApiDocReference = {
   endpoints: ApiDocEndpoint[]
 }
 
-export async function fetchApiReference(): Promise<ApiDocReference> {
-  const response = await apiClient.get<never, ApiDocReference>('/api/api-docs')
-  return response
+// The reference payload is ~257KB for ~175 endpoints. ApiDocs remounts on
+// every visit (it is not KeepAlive-cached), so keep one short-lived copy in
+// module scope and share concurrent mounts. "刷新文档" passes force=true.
+const API_DOCS_CACHE_TTL_MS = 120_000
+let cachedReference: ApiDocReference | null = null
+let cachedAt = 0
+let inflightReference: Promise<ApiDocReference> | null = null
+
+export async function fetchApiReference(options: { force?: boolean } = {}): Promise<ApiDocReference> {
+  const force = options.force === true
+  if (!force && cachedReference && Date.now() - cachedAt < API_DOCS_CACHE_TTL_MS) {
+    return cachedReference
+  }
+  if (!force && inflightReference) return inflightReference
+  const request = apiClient.get<never, ApiDocReference>('/api/api-docs').then((response) => {
+    cachedReference = response
+    cachedAt = Date.now()
+    return response
+  })
+  inflightReference = request
+  try {
+    return await request
+  } finally {
+    if (inflightReference === request) inflightReference = null
+  }
 }

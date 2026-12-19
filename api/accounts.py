@@ -2336,12 +2336,21 @@ def create_router() -> APIRouter:
     async def create_accounts(body: AccountCreateRequest, authorization: str | None = Header(default=None)):
         identity = require_admin(authorization)
         actor = _audit_actor(identity)
+        started_at = time.monotonic()
         target_group_id = _target_account_group_id(body.target_group_id)
         account_payloads = [
             {**item, **({"group_id": target_group_id} if target_group_id is not None else {})}
             for item in body.accounts
             if isinstance(item, dict)
         ]
+        # Entries without a usable token used to be dropped silently (the
+        # request still returned 200).  Surface the count so an operator can
+        # tell "payload was malformed" apart from "token already existed".
+        invalid_payloads = sum(
+            1
+            for item in body.accounts
+            if not isinstance(item, dict) or not _account_payload_token(item)
+        )
         payload_tokens = [_account_payload_token(item) for item in account_payloads]
         tokens = _unique_tokens([*body.tokens, *payload_tokens])
         if not tokens:
@@ -2423,10 +2432,13 @@ def create_router() -> APIRouter:
             labels = _account_operation_labels(targets)
             added = max(0, int(result.get("added") or 0))
             skipped = max(0, int(result.get("skipped") or 0))
+            updated = max(0, int(result.get("updated") or 0))
             payload = _account_mutation_response(
                 added=added,
                 skipped=skipped,
                 synced=0,
+                removed=0,
+                invalid=invalid_payloads,
                 updated_ids=updated_ids,
                 events=_account_mutation_events(
                     action="import_account",
@@ -2436,6 +2448,7 @@ def create_router() -> APIRouter:
                 ),
                 include_items=body.return_items,
             )
+            payload["updated"] = updated
             if body.sync_after_import is None and body.refresh is not None:
                 payload["refreshed"] = payload["synced"]
             audit_service.record(
@@ -2446,20 +2459,51 @@ def create_router() -> APIRouter:
                     "requested": len(tokens),
                     "added": added,
                     "skipped": skipped,
+                    "updated": updated,
                     "synced": 0,
-                    "updated": len(updated_ids),
+                    "still_present": len(updated_ids),
                     "removed": 0,
                     "sync_after_import": False,
+                    "invalid_payloads": invalid_payloads,
+                    "duration_ms": int((time.monotonic() - started_at) * 1000),
                     "target_group_id": target_group_id or "",
                     "restore": bool(body.restore),
                 },
             )
             return payload
 
-        refresh_result = await run_in_threadpool(
-            account_service.sync_accounts_and_quota,
-            _unique_tokens([active_token for active_token, _account_id in targets]),
-        )
+        sync_crashed = False
+        try:
+            refresh_result = await run_in_threadpool(
+                account_service.sync_accounts_and_quota,
+                _unique_tokens([active_token for active_token, _account_id in targets]),
+                # An import must not delete what it just wrote.  A transient
+                # validation failure (or an AT-only row whose RT refresh fails)
+                # used to trip auto_remove_invalid_accounts and silently drop the
+                # account inside the same request, leaving `added=N` but a pool
+                # that never grew.  Keep the row (marked 异常) for an explicit
+                # credential cleanup instead.
+                remove_invalid=False,
+            )
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
+            # The import has already been committed to storage.  A crash in the
+            # post-import sync must not turn the response into a 500: the caller
+            # would retry (seeing added=0/skipped=N) or assume nothing was
+            # written.  Report the saved counts plus one sync error instead.
+            sync_crashed = True
+            refresh_result = {
+                "synced": 0,
+                "errors": [
+                    {
+                        "id": "",
+                        "code": "import_sync_failed",
+                        "error": f"账号已保存，但导入后同步异常: {exc}",
+                    }
+                ],
+                "items": [],
+            }
         updated_ids, removed_ids = _partition_account_ids([
             account_id for _token, account_id in targets
         ])
@@ -2472,11 +2516,14 @@ def create_router() -> APIRouter:
         labels = _account_operation_labels(targets)
         added = max(0, int(result.get("added") or 0))
         skipped = max(0, int(result.get("skipped") or 0))
+        updated = max(0, int(result.get("updated") or 0))
         synced = max(0, int(refresh_result.get("synced") or 0))
         payload = _account_mutation_response(
             added=added,
             skipped=skipped,
             synced=synced,
+            removed=len(removed_ids),
+            invalid=invalid_payloads,
             updated_ids=updated_ids,
             removed_ids=removed_ids,
             errors=sanitized_errors,
@@ -2491,6 +2538,7 @@ def create_router() -> APIRouter:
             ),
             include_items=body.return_items,
         )
+        payload["updated"] = updated
         if body.sync_after_import is None and body.refresh is not None:
             payload["refreshed"] = payload["synced"]
         audit_service.record(
@@ -2501,10 +2549,15 @@ def create_router() -> APIRouter:
                 "requested": len(tokens),
                 "added": added,
                 "skipped": skipped,
+                "updated": updated,
                 "synced": synced,
-                "updated": len(updated_ids),
+                "sync_error": sync_crashed,
+                "still_present": len(updated_ids),
                 "removed": len(removed_ids),
                 "sync_after_import": True,
+                "invalid_payloads": invalid_payloads,
+                "auto_remove_invalid": False,
+                "duration_ms": int((time.monotonic() - started_at) * 1000),
                 "target_group_id": target_group_id or "",
                 "restore": bool(body.restore),
             },
@@ -2871,7 +2924,11 @@ def create_router() -> APIRouter:
                 account = account_service.fetch_remote_info(
                     token,
                     "sync_accounts_and_quota",
-                    remove_invalid=None,
+                    # Sync is a read/refresh action: it must not delete rows.
+                    # Removal stays available through the explicit cleanup and
+                    # account-check flows, so a transient validation failure
+                    # during a post-import sync cannot wipe the imported batch.
+                    remove_invalid=False,
                     preflight_refresh=False,
                 )
             except Exception as exc:

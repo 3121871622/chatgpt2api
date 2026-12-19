@@ -7,6 +7,45 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.85] 2026-12-20 02:10
+
+### Changed — 控制台首屏、静态资源与主要慢页面
+- `web-vue/index.html`、`web-vue/src/lib/echartsLoader.ts`、`web-vue/src/views/dashboard/useDashboardPage.ts`：删除入口全局同步的 `vendor/echarts/echarts.min.js`（1,034,102B，约 340KB gzip），改为 Dashboard 路由单飞按需注入、与 `/api/dashboard` 并行加载；非 Dashboard 路由首屏不再下载 ECharts。loader 在脚本失败后移除 script 可重试，已有 `window.echarts` 时不重复注入。
+- `web-vue/src/views/Accounts.vue`：`AccountTestModal` 改 `defineAsyncComponent` + `v-if`，解除 `markdown-it`/`highlight.js` 共享 chunk 的静态加载；Accounts 初始 JS gzip 110.99kB→40.25kB，共享 markdown chunk 178.10kB→1.72kB。
+- `web-vue/src/api/logs.ts`、`web-vue/src/views/Logs.vue`、`web-vue/src/views/logs/logsView.ts`：日志请求支持 AbortSignal；facet 仅在筛选签名变化或 60s 过期时请求，15s 轮询默认 `include_facets=false` 并保留上次 facets；新版后端兼容旧的默认模式。`web-vue/src/api/gallery.ts`、`Gallery.vue`、`galleryQueryRuntime.ts`：图库 storage 统计与列表请求并行；`ApiDocs.vue`/`apiDocs.ts`：120s 单飞模块缓存 + 强制刷新；`ChangelogDialog.vue`：首包 limit 20→5、点击加载更多 20→35→50、错误保留正文。
+- `web-vue/package.json`、`package-lock.json`：package version 同步为 1.9.85（lock 同步 name/version）；根 `web_dist` 与当前 `web-vue/dist` 重新同步（101 files），修复本地旧 `web_dist` 缺 ApiDocs chunk 的问题。生产镜像仍由 Dockerfile 从 `web-vue` 源码构建。
+
+### Changed — 日志 / 更新日志读路径
+- `services/storage/call_record_repository.py`、`services/call_record_service.py`、`api/system.py` `/api/logs`：`list_page` 把 total、image_count、outcome 合并为一次 `GROUP BY outcome`；分页行改为 Core `select(payload)` 避免 200 个 ORM 实例与 deepcopy；`facets` 按 count desc/key asc 取 topN；新增可选 query 参数 `include_facets`（默认 true）与 `facet_limit`（默认 200，`0` 保留旧全量语义），返回字段、stats、total_scope/facets_scope 不变。新增 summary LRU(2048) 与整页响应 LRU(8)，以 `call_records` 的 count/max(sequence)/generation fingerprint 失效（非 TTL）；`/api/logs` 在线程池 `json.dumps` 后直接 `Response`，跳过 FastAPI 对 200 行的重复校验序列化。
+- `services/changelog_service.py`、`api/system.py` `/api/system/changelog`：缓存序列化 JSON bytes + 基于 CHANGELOG 哈希/VERSION/limit 的 ETag；`If-None-Match` 命中返回 304（`Cache-Control: private, no-cache`），文件变化即失效；200 body 不变。
+- `api/http_observability.py`、`api/app.py`：新增最外层 `RequestObservabilityMiddleware`，所有响应增加 `Server-Timing: app;dur=…`（流式为响应头 TTFB）并回显/生成 `X-Request-ID`，CORS 暴露这两个头；不缓冲 body。
+- `api/web_cache.py`、`api/app.py`：`/assets/*` 内容哈希文件 `Cache-Control: public, max-age=31536000, immutable`；`/vendor/*` 一天 + stale-while-revalidate；根静态文件 1 小时；`index.html` 保持 `no-cache, must-revalidate`。
+
+### Fixed — 账号批量导入与号池一致性
+- `api/accounts.py` `create_accounts`：导入后的 `sync_accounts_and_quota` 显式 `remove_invalid=False`，防止刚新增的号在校验失败时被同一请求自动移除；sync 抛异常时返回 200 + 已保存计数 + `errors[{code:"import_sync_failed"}]`，不再 500；`POST /api/accounts/sync` 同样不自动删号（与 /check 只读口径一致）。
+- `api/accounts.py`、`services/account_service.py`：导入响应/审计新增 `updated`（已有账号真实改写数，区别于纯重复 skipped）、`invalid`（缺 access_token 条目）、`removed`、`still_present`、`duration_ms`、`auto_remove_invalid`、`sync_error`；`_add_account_payloads_impl` 精确统计 updated，不改 skipped/item_results 语义。
+- 现场取证（注册机只读库/日志）：清空前 registered=2021、三件套齐全1411；大量号在注册机 exporter 的 RT 补全/Codex RT 校验阶段被跳过（日志 5342 条 skip、1641 条补全后仍缺 RT），nginx `POST /api/accounts` 历史次数远少于完整号数；号池 id 跨度仅约25个删除，不存在“1000个入库后大量删除”。注册机侧还需修 exporter 成功判据（看 response.added，而非 HTTP 200）与 `sync_after_import`/timeout。
+
+### Changed — 自适应上传调度与运行时
+- `gateway/internal/imagebed/adaptive.go`：`tick()` 增加 `queueBacklog = Waiting>0`；增长条件为 `target>limit && !failureCooling && (queueBacklog || (!latencyHigh && InUse>=limit))`。高 EWMA 但有真实 waiter 且资源 target 允许时，每 tick 仅 +1（新 reason `queue_backlog_growth`）；无 waiting 时保留 EWMA 保护，failure cooldown、resource_pressure、demand_decay、restore_base、max32 均不变。`adaptive_test.go` 新增 4 组队列/延迟/失败冷却/回落测试。
+- `services/log_service.py`：`LoggedCall` 新增 `_persist_log`，从 event loop 中调用（原 8 处同步 `self.log`）全部改为 `await run_in_threadpool(self.log, ...)`；日志写失败只记录有界 `call_record_persist_failed` warning，不把已成功响应变 500，业务异常仍原样抛出。流式 generator 内原线程池路径（2 处）保持。
+- `services/application_database.py`：文件型 SQLite 由 NullPool 改为显式 QueuePool（复用 connect hook/PRAGMA），使用 `DATABASE_POOL_SIZE`/`DATABASE_MAX_OVERFLOW`/`DATABASE_POOL_TIMEOUT_SECONDS`；内存 SQLite 保持 NullPool，PostgreSQL 路径不变。
+- `api/app.py`：lifespan 退出时补 `stop_loop()`（legacy_sync/pool_alert/account_governance/local_backup）、`debug_log_service.stop()` 与 `dispose_all_database_engines()`，避免后台循环/备份与 DB 引擎关闭竞态。
+- 新增 `scripts/bench_read_paths.py`：零第三方依赖的读接口基线脚本（`QINGMENG_ADMIN_TOKEN` + `--base-url`）。
+
+### Verification
+- Python 全量（本地 .venv，含新增测试）：**1125 passed, 1 skipped**；定向：`tests/test_call_record_list_page.py tests/test_changelog_service.py` 23 passed，`tests/test_account_import_resilience.py` 等 16 passed，`tests/test_log_persistence_async.py tests/test_log_database_pool.py` 19 passed，`tests/test_web_static_cache.py`/`tests/test_http_observability.py` 8 passed。
+- Go（gateway）：`go test -count=1 ./...` 全包 ok；`go vet ./...` 无输出；`gofmt -l` 两文件无输出。
+- 前端：`npm run build`（icons:check + tsc + vite build）通过；`node tests/echarts-lazy-runtime.mjs` 12 checks、`node tests/frontend-perf-contract.mjs` 17 checks 通过（含 `web_dist==dist` sha256）。`npm run test:runtime` 因既有 `web-vue/tests` 23 个 runtime 测试文件在本 checkout 缺失而 blocked（未伪造/未删测试声明）。
+- 服务端同生产容器数据副本测量（backend-logs）：`/api/logs?limit=200` 209.3ms→首次/变化 98.6ms、重复轮询 16.5ms；gzip 74.7→26.3KB；limit=50 83.8→50.6ms 冷/10.8ms 重复、57.4→9.2KB；`changelog?limit=50` 18.5→9.3ms（If-None-Match 304 4.2ms/0 body）。输出均通过 `CallSummaryPage.model_validate`。
+- 运行时测量（runtime-opt，本机 Windows SQLite）：40 次 append 中位 98.5ms→1.6ms、p95 1454.8→2.9ms；250ms 慢 log stub 时 event loop 最大停顿 253.9→24.7ms；真实 SQLite 非流式耗时 180.8→10.2ms。SQLite 池并发写 64线程×128 全成功、结束 checkedout=0。
+- 线上：1.9.85 部署后验证 `/version`、`/api/logs?include_facets=false` 与 `facet_limit=200` 形态、changelog 304、静态 Cache-Control/Server-Timing、`/api/system/load` adaptive、无异常日志（部署时回填）。
+
+### Compatibility / Migration
+- `/api/logs` 默认 `facets.accounts` 从全量改为 top200（`facet_limit=0` 恢复旧行为；`include_facets=false` 各 facet 为 `{}`）；`facets_scope`/`stats_scope`/`total_scope`/`stats` 字段不变。`/api/system/changelog` 200 结构不变，新增 ETag/304。
+- 无数据库迁移。SQLite 文件库连接池新增可调 env（默认 size10/overflow20/timeout30s）；PG 与内存 SQLite 行为不变。adaptive 仍由 env 控制，高 EWMA+waiter 时新增每2s +1 的小步扩容；无 waiting 时旧保护不变。
+- 账号导入的 `sync_after_import=true` 仍执行校验，但校验失败不再自动删刚导入行；导入客户端仍应把 `response.added`/`skipped`/`updated` 纳入成功判据。旧版前端/外部调用方不受新可选参数影响。
+
 ## [1.9.84] 2026-12-19 15:25
 
 ### Fixed — 补齐 `imagebed_upload_concurrency=32` 的两处运行时 clamp（1.9.83 后续）
@@ -16,7 +55,7 @@
 
 ### Verification
 - Python 定向：`tests/test_image_storage_imagebed.py -k 'config or contract or settings or accepts_32'` 18 passed；全量 `pytest -q` → **1076 passed, 1 skipped**（新增 `test_async_upload_concurrency_accepts_32`）。
-- 线上：1.9.84 部署后 `/api/settings` 显示 32、容器内 `_imagebed_upload_concurrency()==32`、上传 worker 数 32 生效；再观察 URL 模式 local 链接/`skip_backlog`（回填）。
+- 线上：1.9.84 于 15:23 部署后，`/api/settings` 显示 32，容器内 config/normalized/service 均==32；16:21 生产日志实测自适应 `limit 16→20→23→26`（in_use 16→23，wait2），需求回落后逐级回落16。
 
 ### Compatibility
 - 仅修复 clamp；默认仍 4，旧值不变；1.9.83 的 Go 滞回/契约调整保留。无数据库迁移。
@@ -32,7 +71,7 @@
 ### Verification
 - Go：`go test ./... -count=1`、`go vet ./...` 全通过；自适应用例（含新增滞回回归）`-count=3` 通过。
 - Python：定向设置/契约测试 17 passed；全量 `pytest -q` → **1075 passed, 1 skipped**（跳过项为既有本地 console assets 用例）。
-- 线上：部署并设置 `imagebed_upload_concurrency=32` 后，复查 URL 模式响应/`skip_backlog`/pending 与自适应 log（回填）。
+- 线上：1.9.83 于 15:11 部署后，Go 启动日志 `imagebed adaptive uploads min=8 max=32 interval=2s`；设置字段上限均为32，随后 1.9.84 补齐两处运行时 clamp（见上）。
 
 ### Compatibility
 - 无数据库迁移；设置默认值 4 不变；旧配置≤16 原样有效。上传 worker 数/设置上限扩大需要用户显式改设置（本次由运维将生产值 16→32），Go 侧仍受 `min 8 / base16 / max32` 的 EWMA/资源/失败保护约束，链路高延迟（EWMA≥60s）时不扩闸。

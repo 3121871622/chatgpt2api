@@ -12,10 +12,13 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from api import accounts, ai, api_docs, image_tasks, prompts, system
 from api.errors import install_exception_handlers
 from api.http_compression import AdminGZipMiddleware
+from api.http_observability import RequestObservabilityMiddleware
 from api.support import resolve_web_asset, require_admin, start_account_lifecycle_watcher
+from api.web_cache import static_cache_headers
 from services.account_check_queue import KIND_CHECK, job_queue
 from services.account_service import account_service
 from services.adaptive_governor import governor
+from services.application_database import dispose_all_database_engines
 from services.backup_service import backup_service
 from services.config import config
 from services.dashboard_metrics_service import dashboard_metrics_service
@@ -251,6 +254,31 @@ def create_app() -> FastAPI:
             yield
         finally:
             stop_event.set()
+            # The long-lived service loops own their own stop events; the
+            # earlier shutdown path only stopped the short-lived workers.
+            # Signal them before closing DB engines so a shutdown cannot be
+            # raced by a backup/governance/debug-log write.
+            for name, stop_loop in (
+                ("legacy_sync", legacy_sync_service.stop_loop),
+                ("pool_alert", pool_alert_service.stop_loop),
+                ("account_governance", account_governance_service.stop_loop),
+                ("local_backup", local_backup_service.stop_loop),
+            ):
+                try:
+                    stop_loop()
+                except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
+                    logger.warning({
+                        "event": "background_loop_stop_failed",
+                        "service": name,
+                        "error": str(exc)[:200],
+                    })
+            try:
+                debug_log_service.stop()
+            except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
+                logger.warning({
+                    "event": "debug_log_service_stop_failed",
+                    "error": str(exc)[:200],
+                })
             thread.join(timeout=1)
             account_cleanup_thread.join(timeout=1)
             imagebed_cleanup_thread.join(timeout=1)
@@ -271,6 +299,13 @@ def create_app() -> FastAPI:
             except Exception as exc:
                 logger.error({"event": "dashboard_metrics_shutdown_sync_failed", "error": str(exc)})
             backup_service.stop()
+            try:
+                dispose_all_database_engines()
+            except Exception as exc:  # noqa: BLE001 - shutdown is best-effort
+                logger.warning({
+                    "event": "database_engine_dispose_failed",
+                    "error": str(exc)[:200],
+                })
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
     install_exception_handlers(app)
     app.add_middleware(
@@ -279,12 +314,21 @@ def create_app() -> FastAPI:
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Export-Requested", "X-Exported", "X-Skipped"],
+        expose_headers=[
+            "X-Export-Requested",
+            "X-Exported",
+            "X-Skipped",
+            "X-Request-ID",
+            "Server-Timing",
+        ],
     )
     # Admin read APIs are JSON-heavy and polled every 10s; compress /api/*
     # JSON responses above 1KB.  /v1/* (model requests, SSE streams) and
     # streaming downloads are deliberately left untouched.
     app.add_middleware(AdminGZipMiddleware, minimum_size=1024)
+    # Outermost middleware: measure the full app+compression time in the
+    # response header without buffering streaming bodies.
+    app.add_middleware(RequestObservabilityMiddleware)
     app.include_router(ai.create_router())
     app.include_router(accounts.create_router())
     app.include_router(image_tasks.create_router())
@@ -349,7 +393,7 @@ def create_app() -> FastAPI:
             # at hashed bundles the new image no longer serves, which surfaces
             # as a blank console or dead buttons (e.g. the changelog dialog).
             return FileResponse(asset, headers={"Cache-Control": "no-cache, must-revalidate"})
-        return FileResponse(asset)
+        return FileResponse(asset, headers=static_cache_headers(asset))
 
     return app
 

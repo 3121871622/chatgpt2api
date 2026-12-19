@@ -5729,7 +5729,12 @@ class AccountService:
     def add_accounts(self, tokens: list[str], source_type: str = "web", return_items: bool = True) -> dict:
         tokens = list(dict.fromkeys(token for token in tokens if token))
         if not tokens:
-            return {"added": 0, "skipped": 0, "items": self.list_accounts() if return_items else []}
+            return {
+                "added": 0,
+                "skipped": 0,
+                "updated": 0,
+                "items": self.list_accounts() if return_items else [],
+            }
         return self._add_account_payloads([
             {"access_token": token, "source_type": self._normalize_source_type(source_type)}
             for token in tokens
@@ -5853,6 +5858,7 @@ class AccountService:
             result = {
                 "added": 0,
                 "skipped": 0,
+                "updated": 0,
                 "items": self.list_accounts() if return_items else [],
             }
             if return_item_results:
@@ -5878,6 +5884,11 @@ class AccountService:
 
         with self._lock:
             added = 0
+            # Existing rows whose stored record actually changed because of this
+            # import (new refresh_token / metadata).  These were counted as
+            # "skipped" before, which made a re-import with rotated credentials
+            # indistinguishable from an unchanged duplicate.
+            updated = 0
             skipped = len(input_tokens) - len(deduped)
             outcomes_by_token: dict[str, str] = {}
             management_id_owners = {
@@ -5905,6 +5916,7 @@ class AccountService:
                     outcomes_by_token[access_token] = "skipped"
                     continue
                 current = self._accounts.get(access_token)
+                is_new_account = current is None
                 if current is None:
                     fingerprint = self._access_token_fingerprint(access_token)
                     if fingerprint in token_fingerprint_owners:
@@ -5932,6 +5944,8 @@ class AccountService:
                 merged["type"] = incoming_type or current_type
                 account = self._normalize_account(merged)
                 if account is not None:
+                    if not is_new_account and account != current:
+                        updated += 1
                     previous_management_id = str(
                         current.get("management_id") or ""
                     ).strip().lower()
@@ -5967,7 +5981,12 @@ class AccountService:
             items = [dict(item) for item in self._accounts.values()] if return_items else []
             log_service.add(LOG_TYPE_ACCOUNT, f"新增 {added} 个账号，跳过 {skipped} 个",
                             {"added": added, "skipped": skipped})
-        result = {"added": added, "skipped": skipped, "items": items}
+        result = {
+            "added": added,
+            "skipped": skipped,
+            "updated": updated,
+            "items": items,
+        }
         added_tokens = [
             access_token
             for access_token, outcome in outcomes_by_token.items()

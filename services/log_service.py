@@ -576,19 +576,19 @@ class LoggedCall:
         except ImageGenerationError as exc:
             release_slot()
             self._log_failure("handler", exc, image=image_request, account_email=getattr(exc, "account_email", ""))
-            self.log("调用失败", status="failed", error=_public_image_exception_message(exc), account_email=getattr(exc, "account_email", ""),
-                     conversation_id=getattr(exc, "conversation_id", ""),
-                     extra=_exception_log_fields(exc, image=image_request))
+            await self._persist_log("调用失败", status="failed", error=_public_image_exception_message(exc), account_email=getattr(exc, "account_email", ""),
+                                    conversation_id=getattr(exc, "conversation_id", ""),
+                                    extra=_exception_log_fields(exc, image=image_request))
             return _image_error_response(exc)
         except HTTPException as exc:
             release_slot()
             self._log_failure("handler", exc, image=image_request)
-            self.log("调用失败", status="failed", error=str(exc.detail))
+            await self._persist_log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
             release_slot()
             self._log_failure("handler", exc, image=image_request, account_email=getattr(exc, "account_email", ""))
-            self.log("调用失败", status="failed", error=(
+            await self._persist_log("调用失败", status="failed", error=(
                 _public_image_exception_message(exc) if image_request else str(exc)
             ), account_email=getattr(exc, "account_email", ""),
                      extra=_exception_log_fields(exc, image=image_request))
@@ -621,7 +621,7 @@ class LoggedCall:
             projected_extra: dict[str, object] = {}
             if projected_status != "success" and result.get("error_code"):
                 projected_extra["error_code"] = result["error_code"]
-            self.log(
+            await self._persist_log(
                 "调用失败" if projected_status == "failed" else "调用完成",
                 result,
                 status=projected_status,
@@ -674,18 +674,18 @@ class LoggedCall:
             has_first, first = await run_in_threadpool(_next_item_with_timing)
         except ImageGenerationError as exc:
             release_slot()
-            self.log("调用失败", status="failed", error=_public_image_exception_message(exc), account_email=getattr(exc, "account_email", ""),
-                     conversation_id=getattr(exc, "conversation_id", ""),
-                     extra=_exception_log_fields(exc, image=image_request))
+            await self._persist_log("调用失败", status="failed", error=_public_image_exception_message(exc), account_email=getattr(exc, "account_email", ""),
+                                    conversation_id=getattr(exc, "conversation_id", ""),
+                                    extra=_exception_log_fields(exc, image=image_request))
             return _image_error_response(exc)
         except HTTPException as exc:
             release_slot()
-            self.log("调用失败", status="failed", error=str(exc.detail))
+            await self._persist_log("调用失败", status="failed", error=str(exc.detail))
             raise
         except Exception as exc:
             release_slot()
             self._log_failure("stream", exc, image=image_request)
-            self.log("调用失败", status="failed", error=(
+            await self._persist_log("调用失败", status="failed", error=(
                 _public_image_exception_message(exc) if image_request else str(exc)
             ), account_email=getattr(exc, "account_email", ""),
                      extra=_exception_log_fields(exc, image=image_request))
@@ -708,12 +708,46 @@ class LoggedCall:
                 return _image_error_response(exc)
             return _protocol_error_response(exc, 502, sse)
         if not has_first:
-            self.log("流式调用结束")
+            await self._persist_log("流式调用结束")
             return StreamingResponse(sender(_released_stream(())), media_type="text/event-stream")
         return StreamingResponse(
             sender(_released_stream(self.stream(itertools.chain([first], result)))),
             media_type="text/event-stream",
         )
+
+    async def _persist_log(self, suffix: str, *args: Any, **kwargs: Any) -> None:
+        """Persist a call record off the event loop without failing the call.
+
+        ``log()`` builds the detail payload and commits the SQLite row
+        synchronously.  Running it inline here blocked every other coroutine
+        for the whole connect/insert/commit (and for up to the 30 second
+        busy timeout when the database was locked).  Awaiting the thread pool
+        keeps the previous ordering guarantee -- the record is durable before
+        the response is released -- while the event loop keeps serving.
+
+        Logging is observability, not part of the response contract: a failed
+        write must not turn a successful call into a 5xx and must not mask a
+        business exception raised by the handler.  Only a bounded structured
+        warning is emitted; the exception's content is never used as a
+        response.
+        """
+        try:
+            await run_in_threadpool(self.log, suffix, *args, **kwargs)
+        except Exception as exc:
+            self._report_log_persistence_failure(exc)
+
+    def _report_log_persistence_failure(self, exc: BaseException) -> None:
+        try:
+            logger.warning({
+                "event": "call_record_persist_failed",
+                "call_id": self.call_id,
+                "endpoint": self.endpoint,
+                "model": self.model,
+                "error_type": type(exc).__name__,
+                "error": diagnostic_excerpt(str(exc), 800),
+            })
+        except Exception:
+            pass
 
     def _is_image_request(self) -> bool:
         if self.image_request or self.endpoint.startswith("/v1/images"):

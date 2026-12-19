@@ -370,6 +370,34 @@ let silentSystemFilterUpdates = 0
 let pendingSilentSystemFilterCallbacks: Array<() => void> = []
 const routeTargetLogId = ref('')
 
+// Facets can carry thousands of accounts and cost the backend extra
+// aggregation queries on every list request. Only request them when the
+// filter set changed or the stamp is stale; background polling reuses the
+// previously applied facet maps (the response shape stays identical).
+const LOG_FACETS_MAX_AGE_MS = 60_000
+let logFacetSignature = ''
+let logFacetLoadedAt = 0
+let lastSystemLogsRequestIncludedFacets = true
+
+function currentLogFacetSignature() {
+  return JSON.stringify([
+    filters.type,
+    filters.status,
+    filters.endpoint,
+    filters.model,
+    filters.account,
+    filters.conversationId,
+    filters.search,
+    filters.startDate,
+    filters.endDate,
+  ])
+}
+
+function shouldIncludeLogFacets() {
+  if (currentLogFacetSignature() !== logFacetSignature) return true
+  return Date.now() - logFacetLoadedAt >= LOG_FACETS_MAX_AGE_MS
+}
+
 const systemLogsQuery = usePagedQuery({
   runtime: pageRuntime,
   key: SYSTEM_LOGS_REQUEST_KEY,
@@ -377,19 +405,24 @@ const systemLogsQuery = usePagedQuery({
   loading: isFetching,
   error: logsLoadError,
   errorMessage: '日志加载失败',
-  fetch: ({ page, pageSize }) => logsApi.listSystem({
-    type: filters.type || undefined,
-    start_date: filters.startDate || undefined,
-    end_date: filters.endDate || undefined,
-    status: filters.status || undefined,
-    endpoint: filters.endpoint || undefined,
-    model: filters.model || undefined,
-    account: filters.account || undefined,
-    conversation_id: filters.conversationId || undefined,
-    search: filters.search || undefined,
-    limit: pageSize,
-    offset: (page - 1) * pageSize,
-  }),
+  fetch: ({ page, pageSize, signal }) => {
+    const includeFacets = shouldIncludeLogFacets()
+    lastSystemLogsRequestIncludedFacets = includeFacets
+    return logsApi.listSystem({
+      type: filters.type || undefined,
+      start_date: filters.startDate || undefined,
+      end_date: filters.endDate || undefined,
+      status: filters.status || undefined,
+      endpoint: filters.endpoint || undefined,
+      model: filters.model || undefined,
+      account: filters.account || undefined,
+      conversation_id: filters.conversationId || undefined,
+      search: filters.search || undefined,
+      limit: pageSize,
+      offset: (page - 1) * pageSize,
+      include_facets: includeFacets ? undefined : false,
+    }, { signal })
+  },
   resolvePage: (response) => Math.floor(response.offset / Math.max(1, response.limit || filters.limit)) + 1,
   resolvePageCount: (response) => Math.ceil(response.total / Math.max(1, response.limit || filters.limit)),
   resolveTotal: (response) => response.total,
@@ -403,7 +436,11 @@ const systemLogsQuery = usePagedQuery({
     logMeta.facets_scope = response.facets_scope
     logMeta.stats_scope = response.stats_scope
     logMeta.total_scope = response.total_scope
-    logMeta.facets = response.facets
+    if (lastSystemLogsRequestIncludedFacets) {
+      logMeta.facets = response.facets
+      logFacetSignature = currentLogFacetSignature()
+      logFacetLoadedAt = Date.now()
+    }
     logMeta.stats = response.stats
   },
   onError: (message) => {

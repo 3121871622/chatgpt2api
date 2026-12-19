@@ -425,6 +425,7 @@
     </PagePanel>
 
     <AccountTestModal
+      v-if="showAccountTestModal"
       :open="showAccountTestModal"
       :account="accountTestAccount"
       :mode="accountTestMode"
@@ -1001,7 +1002,6 @@ import AccountGridCard from './accounts/AccountGridCard.vue'
 import AccountImportTargetGroupField from './accounts/AccountImportTargetGroupField.vue'
 import AccountOperationDrawer from './accounts/AccountOperationDrawer.vue'
 import AccountSelectionBar from './accounts/AccountSelectionBar.vue'
-import AccountTestModal from './accounts/AccountTestModal.vue'
 import AccountTableRow from './accounts/AccountTableRow.vue'
 import { useAccountsPage } from './accounts/useAccountsPage'
 import { useListLayoutPreference } from '@/composables/useListLayoutPreference'
@@ -1018,6 +1018,10 @@ import {
 defineOptions({ name: 'Accounts' })
 
 const RemoteAccountImportPanel = defineAsyncComponent(() => import('@/components/ai/RemoteAccountImportPanel.vue'))
+// The account-test modal pulls in StudioMarkdownContent → markdown-it +
+// highlight.js (~70KB gzipped). It used to be a static import rendered on
+// every visit, so the whole pool page paid for it. Load it on first open only.
+const AccountTestModal = defineAsyncComponent(() => import('./accounts/AccountTestModal.vue'))
 
 const {
   loading,

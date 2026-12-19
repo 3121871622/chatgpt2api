@@ -7,7 +7,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, event, make_url
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import declarative_base
-from sqlalchemy.pool import NullPool
+from sqlalchemy.pool import NullPool, QueuePool
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -119,6 +119,33 @@ def _nonnegative_int(name: str, default: int, *, minimum: int = 0) -> int:
         return default
 
 
+def _sqlite_url_uses_memory(database_url: str) -> bool:
+    """True for in-memory SQLite URLs, whose database lives per connection."""
+    url = make_url(database_url)
+    database = str(url.database or "").strip().lower()
+    if database in {"", ":memory:"} or database.startswith("file::memory:"):
+        return True
+    if "mode=memory" in database:
+        return True
+    mode = url.query.get("mode")
+    if isinstance(mode, (list, tuple)):
+        mode = mode[0] if mode else ""
+    return str(mode or "").strip().lower() == "memory"
+
+
+def _pool_options() -> dict[str, int]:
+    """Sizing shared by PostgreSQL and file-backed SQLite engines."""
+    return {
+        "pool_size": _nonnegative_int("DATABASE_POOL_SIZE", 10, minimum=1),
+        "max_overflow": _nonnegative_int("DATABASE_MAX_OVERFLOW", 20),
+        "pool_timeout": _nonnegative_int(
+            "DATABASE_POOL_TIMEOUT_SECONDS",
+            30,
+            minimum=1,
+        ),
+    }
+
+
 def _build_database_engine(database_url: str) -> Engine:
     backend = database_backend_name(database_url)
     if backend not in {"sqlite", "postgresql"}:
@@ -132,17 +159,25 @@ def _build_database_engine(database_url: str) -> Engine:
     if backend == "sqlite":
         timeout_seconds = _positive_float("SQLITE_BUSY_TIMEOUT_SECONDS", 30.0)
         kwargs["connect_args"] = {"timeout": timeout_seconds}
-        kwargs["poolclass"] = NullPool
+        if _sqlite_url_uses_memory(database_url):
+            # An in-memory database is scoped to its connection, so it must
+            # never be handed to another thread/connection from a pool.
+            kwargs["poolclass"] = NullPool
+        else:
+            # File-backed SQLite: reuse pooled connections.  With NullPool
+            # every repository call opened a new DBAPI connection, ran all
+            # four PRAGMAs (including journal_mode=WAL) and tore the
+            # connection down at commit -- measured at tens of milliseconds
+            # per appended call record on Windows.  A pooled connection runs
+            # the connect hook once.  SQLAlchemy sets check_same_thread=False
+            # for file databases, so a returned connection may move between
+            # worker threads; sessions return it clean after commit/rollback.
+            # Sizing follows DATABASE_POOL_SIZE / DATABASE_MAX_OVERFLOW /
+            # DATABASE_POOL_TIMEOUT_SECONDS, like PostgreSQL.
+            kwargs["poolclass"] = QueuePool
+            kwargs.update(_pool_options())
     else:
-        kwargs.update({
-            "pool_size": _nonnegative_int("DATABASE_POOL_SIZE", 10, minimum=1),
-            "max_overflow": _nonnegative_int("DATABASE_MAX_OVERFLOW", 20),
-            "pool_timeout": _nonnegative_int(
-                "DATABASE_POOL_TIMEOUT_SECONDS",
-                30,
-                minimum=1,
-            ),
-        })
+        kwargs.update(_pool_options())
 
     engine = create_engine(database_url, **kwargs)
     if backend == "sqlite":

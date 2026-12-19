@@ -116,7 +116,10 @@ export function optionFromFacet(facet: Record<string, number>, allLabel: string)
     ...Object.keys(facet)
       .map(cleanLogString)
       .filter(Boolean)
-      .sort((a, b) => a.localeCompare(b))
+      // Plain code-unit sort is several times faster than localeCompare for
+      // the account facet (thousands of entries). Account emails/model ids
+      // are ASCII; the order is still deterministic for other labels.
+      .sort()
       .map((value) => ({ label: `${value} (${facet[value] || 0})`, value })),
   ]
 }

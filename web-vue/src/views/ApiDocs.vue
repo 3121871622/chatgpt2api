@@ -18,7 +18,7 @@
             size="sm"
             variant="outline"
             :disabled="loading"
-            @click="load()"
+            @click="load(true)"
           >
             <Icon icon="lucide:refresh-cw" class="apidocs-btn-icon" />
             {{ loading ? '刷新中…' : '刷新文档' }}
@@ -31,7 +31,7 @@
           <p class="apidocs-error-title">API 文档加载失败</p>
           <p class="apidocs-error-text">{{ error }}</p>
         </div>
-        <Button size="xs" variant="outline" :disabled="loading" @click="load()">重试</Button>
+        <Button size="xs" variant="outline" :disabled="loading" @click="load(true)">重试</Button>
       </div>
 
       <div v-if="!reference" class="apidocs-loading" aria-live="polite">
@@ -571,11 +571,14 @@ function pickInitialEndpoint() {
   selectedId.value = requested?.id || publicDefault?.id || endpoints[0].id
 }
 
-async function load() {
+async function load(force = false) {
   loading.value = true
   error.value = ''
   try {
-    reference.value = await fetchApiReference()
+    // The response is ~257KB; share it between mount cycles instead of
+    // re-downloading on every visit. The explicit refresh button forces a
+    // fresh copy.
+    reference.value = await fetchApiReference({ force })
     pickInitialEndpoint()
   } catch (err) {
     error.value = errorMessage(err)

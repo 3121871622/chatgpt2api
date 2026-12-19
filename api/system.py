@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import os
 import threading
 import time
@@ -224,6 +225,29 @@ class DatabaseMaintenanceRequest(BaseModel):
 
 def _clean_text(value: object) -> str:
     return str(value or "").strip()
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Weak comparison for a comma-separated If-None-Match header."""
+    if not if_none_match:
+        return False
+
+    def _opaque(value: str) -> str:
+        value = value.strip()
+        if value[:2].lower() == "w/":
+            value = value[2:].strip()
+        return value
+
+    target = _opaque(etag)
+    for candidate in if_none_match.split(","):
+        value = candidate.strip()
+        if not value:
+            continue
+        if value == "*":
+            return True
+        if _opaque(value) == target:
+            return True
+    return False
 
 
 def _settings_write_error_message(exc: OSError) -> str:
@@ -562,12 +586,21 @@ def create_router(app_version: str) -> APIRouter:
 
     @router.get("/api/system/changelog")
     async def get_changelog(
+        request: Request,
         limit: int = Query(default=10, ge=1, le=50),
         authorization: str | None = Header(default=None),
     ):
-        """Local changelog projection (reads CHANGELOG.md, never the network)."""
+        """Local changelog projection (reads CHANGELOG.md, never the network).
+
+        The body is cached by content hash (CHANGELOG + VERSION + limit);
+        revalidating clients get a tiny 304 when nothing changed.
+        """
         require_admin(authorization)
-        return await run_in_threadpool(changelog_service.view, limit)
+        body, etag = await run_in_threadpool(changelog_service.view_payload, limit)
+        headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
+        if _etag_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=headers)
+        return Response(content=body, media_type="application/json", headers=headers)
 
     @router.get("/api/system/update/check")
     async def check_update(
@@ -1306,10 +1339,19 @@ def create_router(app_version: str) -> APIRouter:
         search: str = "",
         limit: int = Query(default=200, ge=1, le=20000),
         offset: int = Query(default=0, ge=0),
+        include_facets: bool = True,
+        facet_limit: int = Query(default=200, ge=0, le=20000),
         authorization: str | None = Header(default=None),
     ):
+        """Paged console logs.
+
+        ``facet_limit`` caps each facet to its most common values (0 = the
+        previous unlimited behaviour); ``include_facets=false`` skips the
+        endpoint/model/account aggregations and returns empty facet objects.
+        The response shape and ``stats`` are unchanged in both modes.
+        """
         require_admin(authorization)
-        return await run_in_threadpool(
+        payload = await run_in_threadpool(
             log_service.list_page,
             type=type.strip(),
             start_date=start_date.strip(),
@@ -1322,7 +1364,20 @@ def create_router(app_version: str) -> APIRouter:
             search=search.strip(),
             limit=limit,
             offset=offset,
+            include_facets=include_facets,
+            facet_limit=facet_limit,
         )
+        # The payload already matches CallSummaryPage; serialize it in the
+        # worker thread instead of re-validating 200 summaries with Pydantic
+        # on the event loop for every poll.
+        body = await run_in_threadpool(
+            json.dumps,
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return Response(content=body, media_type="application/json")
 
     @router.get("/api/logs/{log_id}", response_model=CallDetail)
     async def get_log_detail(log_id: str, authorization: str | None = Header(default=None)):

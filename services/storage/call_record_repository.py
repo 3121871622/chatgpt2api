@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import JSON, Column, DateTime, Index, Integer, String, Text, delete, func, select, text
+from sqlalchemy import JSON, Column, DateTime, Index, Integer, String, Text, case, delete, func, select, text
 from sqlalchemy.orm import sessionmaker
 
 from services.application_database import (
@@ -212,48 +212,119 @@ class CallRecordRepository:
         return filters
 
     @staticmethod
-    def _counts(session, column, filters: Sequence[Any]) -> dict[str, int]:
-        rows = session.execute(
-            select(column, func.count(CallRecordModel.sequence))
-            .where(*filters)
-            .group_by(column)
-        ).all()
-        return {str(key): int(count) for key, count in rows if str(key or "").strip()}
+    def _counts(
+        session,
+        column,
+        filters: Sequence[Any],
+        *,
+        limit: int | None = None,
+    ) -> dict[str, int]:
+        """Group one facet column.
 
-    def list_page(self, query: CallRecordQuery, *, limit: int, offset: int) -> CallRecordPage:
+        ``limit`` (``None``/``0`` = unlimited) keeps only the most common
+        values.  A facet such as ``accounts`` can hold thousands of one-off
+        entries; shipping all of them made the console payload ~160KB larger
+        on every poll.  Ties are ordered by value so the result is stable.
+        """
+        count = func.count(CallRecordModel.sequence)
+        statement = (
+            select(column, count)
+            .where(*filters, func.trim(column) != "")
+            .group_by(column)
+            .order_by(count.desc(), column.asc())
+        )
+        if limit is not None and limit > 0:
+            statement = statement.limit(int(limit))
+        rows = session.execute(statement).all()
+        return {str(key): int(value) for key, value in rows}
+
+    @staticmethod
+    def _limit_facet_counts(counts: dict[str, int], limit: int | None) -> dict[str, int]:
+        if limit is None or limit <= 0:
+            return counts
+        ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+        return dict(ordered[:limit])
+
+    def list_page(
+        self,
+        query: CallRecordQuery,
+        *,
+        limit: int,
+        offset: int,
+        include_facets: bool = True,
+        facet_limit: int | None = None,
+    ) -> CallRecordPage:
         filters = self._filters(query)
         session = self.Session()
         try:
-            total = int(session.scalar(
-                select(func.count(CallRecordModel.sequence)).where(*filters)
-            ) or 0)
-            rows = session.scalars(
-                select(CallRecordModel)
+            # One grouped scan feeds total, image_count and the outcome stats.
+            # Previously this ran three count(*) queries and two identical
+            # outcome GROUP BYs for every page request.
+            outcome_count = func.count(CallRecordModel.sequence)
+            image_total = func.coalesce(
+                func.sum(case(
+                    (
+                        CallRecordModel.business_kind.in_((
+                            "image_generation",
+                            "image_edit",
+                            "image_chat",
+                        )),
+                        1,
+                    ),
+                    else_=0,
+                )),
+                0,
+            )
+            outcome_rows = session.execute(
+                select(CallRecordModel.outcome, outcome_count, image_total)
+                .where(*filters)
+                .group_by(CallRecordModel.outcome)
+                .order_by(outcome_count.desc(), CallRecordModel.outcome.asc())
+            ).all()
+            total = 0
+            image_count = 0
+            outcomes: dict[str, int] = {}
+            for outcome, outcome_total, outcome_images in outcome_rows:
+                count_value = int(outcome_total or 0)
+                total += count_value
+                image_count += int(outcome_images or 0)
+                key = str(outcome or "")
+                if key.strip():
+                    outcomes[key] = count_value
+
+            # Only the JSON payload is needed for the page.  Selecting the
+            # column directly avoids hydrating 200 ORM rows and deep-copying
+            # ~3MB of payload; the decoded dict is owned by this page and
+            # build_call_summary never mutates it.
+            payloads = session.scalars(
+                select(CallRecordModel.payload)
                 .where(*filters)
                 .order_by(CallRecordModel.sequence.desc())
                 .offset(max(0, int(offset)))
                 .limit(max(1, int(limit)))
             ).all()
-            image_count = int(session.scalar(
-                select(func.count(CallRecordModel.sequence)).where(
-                    *filters,
-                    CallRecordModel.business_kind.in_((
-                        "image_generation",
-                        "image_edit",
-                        "image_chat",
-                    )),
-                )
-            ) or 0)
+            items = [value if isinstance(value, dict) else {} for value in payloads]
+
+            if include_facets:
+                facets = {
+                    "statuses": self._limit_facet_counts(outcomes, facet_limit),
+                    "endpoints": self._counts(
+                        session, CallRecordModel.endpoint, filters, limit=facet_limit
+                    ),
+                    "models": self._counts(
+                        session, CallRecordModel.model, filters, limit=facet_limit
+                    ),
+                    "accounts": self._counts(
+                        session, CallRecordModel.account_email, filters, limit=facet_limit
+                    ),
+                }
+            else:
+                facets = {"statuses": {}, "endpoints": {}, "models": {}, "accounts": {}}
             return CallRecordPage(
-                items=[self._row_payload(row) for row in rows],
+                items=items,
                 total=total,
-                facets={
-                    "statuses": self._counts(session, CallRecordModel.outcome, filters),
-                    "endpoints": self._counts(session, CallRecordModel.endpoint, filters),
-                    "models": self._counts(session, CallRecordModel.model, filters),
-                    "accounts": self._counts(session, CallRecordModel.account_email, filters),
-                },
-                outcomes=self._counts(session, CallRecordModel.outcome, filters),
+                facets=facets,
+                outcomes=outcomes,
                 image_count=image_count,
             )
         finally:
@@ -266,6 +337,28 @@ class CallRecordRepository:
                 select(CallRecordModel).where(CallRecordModel.id == self._clean(record_id))
             )
             return self._row_payload(row) if row is not None else None
+        finally:
+            session.close()
+
+    def state_fingerprint(self) -> tuple[int, int, str]:
+        """Cheap (count, max sequence, cursor generation) token for read caches.
+
+        Appends increase ``max(sequence)``; deletes and retention cleanup
+        change the row count.  Both are cheap to read, so a cached page can be
+        reused without a TTL while new/deleted logs stay visible immediately.
+        """
+        session = self.Session()
+        try:
+            row = session.execute(
+                select(
+                    func.count(CallRecordModel.sequence),
+                    func.max(CallRecordModel.sequence),
+                    select(CallRecordStateModel.generation)
+                    .where(CallRecordStateModel.id == 1)
+                    .scalar_subquery(),
+                )
+            ).one()
+            return int(row[0] or 0), int(row[1] or 0), str(row[2] or "")
         finally:
             session.close()
 

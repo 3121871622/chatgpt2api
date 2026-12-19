@@ -49,7 +49,7 @@ export function useGalleryQueryRuntime(options: GalleryQueryRuntimeOptions) {
     error: galleryLoadError,
     errorMessage: '加载图片管理失败',
     isEmpty: () => files.value.length === 0,
-    fetch: ({ page, pageSize: size }) => galleryApi.getFiles({
+    fetch: ({ page, pageSize: size, signal }) => galleryApi.getFiles({
       page,
       page_size: Number(size),
       media_type: 'all',
@@ -57,7 +57,7 @@ export function useGalleryQueryRuntime(options: GalleryQueryRuntimeOptions) {
       search: searchQuery.value,
       start_date: startDate.value,
       end_date: endDate.value,
-    }),
+    }, { signal }),
     resolvePage: (data) => data.page,
     resolvePageCount: (data) => data.page_count,
     resolveTotal: (data) => data.total,
