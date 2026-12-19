@@ -759,7 +759,7 @@ class SettingsManagementService:
                     image_storage.get("imagebed_upload_concurrency"),
                     int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
                     1,
-                    16,
+                    32,
                 ),
             ),
             genbox_push=GenBoxPushSettings(

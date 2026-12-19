@@ -7,6 +7,20 @@
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 
+## [1.9.84] 2026-12-19 15:25
+
+### Fixed — 补齐 `imagebed_upload_concurrency=32` 的两处运行时 clamp（1.9.83 后续）
+- 1.9.83 放宽了契约/配置归一化/设置字段元数据到 32，但上线验证发现仍有两处硬编码 16：`services/settings_management_service.py` `_build_view` 的 `_clamped_int(..., 1, 16)`（API 返回 `imagebed_upload_concurrency=16`、`changed_fields=[]`，尽管 raw `config.get()` 已写入 32）与 `services/image_storage_service.py` `_imagebed_upload_concurrency()` 的 `_setting_int(..., 1, 16)`（容器内 verifier 显示 `config=32 / normalized=32 / service=16`）。两处均改为 32。
+- 当前生产 raw config 已在 1.9.83 PATCH 中保存为 32；1.9.84 重启后 `_imagebed_upload_concurrency()` 应读到 32，`_build_view` 也会正确显示 32，16 个新增上传 worker 才真正可用（与 Go 侧 1.9.82 自适应闸门 8..32 配合）。
+- 新增 Python 回归：`test_async_upload_concurrency_accepts_32`（`async_service._imagebed_upload_concurrency()==32`）。
+
+### Verification
+- Python 定向：`tests/test_image_storage_imagebed.py -k 'config or contract or settings or accepts_32'` 18 passed；全量 `pytest -q` → **1076 passed, 1 skipped**（新增 `test_async_upload_concurrency_accepts_32`）。
+- 线上：1.9.84 部署后 `/api/settings` 显示 32、容器内 `_imagebed_upload_concurrency()==32`、上传 worker 数 32 生效；再观察 URL 模式 local 链接/`skip_backlog`（回填）。
+
+### Compatibility
+- 仅修复 clamp；默认仍 4，旧值不变；1.9.83 的 Go 滞回/契约调整保留。无数据库迁移。
+
 ## [1.9.83] 2026-12-19 15:10
 
 ### Fixed — 自适应上传扩容滞回 + Python 上传 worker 上限 16→32

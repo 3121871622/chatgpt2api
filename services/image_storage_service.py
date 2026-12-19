@@ -2845,14 +2845,14 @@ class ImageStorageService:
     # Async image-bed upload worker (mode == "imagebed")
     # ------------------------------------------------------------------
     def _imagebed_upload_concurrency(self) -> int:
-        """Configured number of concurrent image-bed upload workers (1..16)."""
+        """Configured number of concurrent image-bed upload workers (1..32)."""
         settings = self.settings()
         return _setting_int(
             settings,
             "imagebed_upload_concurrency",
             int(DEFAULT_IMAGE_STORAGE["imagebed_upload_concurrency"]),
             1,
-            16,
+            32,
         )
 
     def _start_missing_imagebed_upload_workers_locked(self) -> list[Thread]:

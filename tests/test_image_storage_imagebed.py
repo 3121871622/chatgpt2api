@@ -1270,6 +1270,11 @@ def test_async_upload_concurrency_config_is_read(async_service, async_imagebed_s
     assert not any(thread.is_alive() for thread in scaled)
 
 
+def test_async_upload_concurrency_accepts_32(async_service, async_imagebed_store) -> None:
+    async_imagebed_store["imagebed_upload_concurrency"] = 32
+    assert async_service._imagebed_upload_concurrency() == 32
+
+
 def test_async_parallel_uploads_use_multiple_workers(
     async_service,
     async_imagebed_store,
