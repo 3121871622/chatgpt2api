@@ -18,7 +18,7 @@
 ### Verification
 - `tests/test_image_storage_imagebed.py`：**100 passed**（30.09s）；新建 `tests/test_remote_storage_strict.py`：**10 passed**（6.56s），覆盖 pending 不回本地、retry 中继续等到远端、重试预算耗尽的 `imagebed_failed` 才回本地、oversized give_up 才回本地、非 URL 模式后台上传保持、R2 全失败回本地/成功只回远端、conversation 仅 URL 模式设置 `wait_for_remote`。
 - 定向 `pytest tests -q -k 'image or imagebed or gallery'`：**336 passed, 800 deselected**；全量 `pytest -q`：**1135 passed, 1 skipped**（135.27s，skip 为既有无 console assets 测试）。
-- 线上：1.9.86 部署后待验证（版本/健康、线上 `imagebed_url_wait_failed` 事件与 URL 模式远端链接；部署时回填）。
+- 线上（2026-12-20 02:46 部署，commit `42a5a3a`，Actions run `50525082946` success）：`/version=1.9.86`、healthy、restarts 0；生产实际配置 `mode=imagebed`、`imagebed_async_upload=True`、`imagebed_upload_concurrency=32`、`imagebed_delivery_max_edge=0`、`imagebed_timeout_seconds=60`，部署后 6m 无 ERROR/Traceback、容器无 IMAGEBED_URL_WAIT* env；`services/image_storage_service.py` 含 `IMAGEBED_URL_WAIT_SECS = 0.0` 与 `imagebed_url_wait_failed` 标记；`/api/system/load` adaptive `limit=16, in_use=0, waiting=0, latency_ewma_ms=2747`；最新 8 张图全部 `storage=imagebed`、`imagebed_pending=False`，无本地链接，今日 455 笔 / 失败 0，changelog 最新/当前均 1.9.86。
 
 ### Compatibility / Migration
 - 破坏性行为变更（按用户 2026-12-20 明确要求）：启用 imagebed/R2 后，URL 模式不再因短超时或积压而返回 `free.317ak.cc` 本地链接；只有上传明确失败才回退本地。无配置/数据库迁移；旧 `IMAGEBED_URL_WAIT_BACKLOG_*` 常量仅保留导入兼容，不再短路等待。`IMAGEBED_URL_WAIT_SECONDS=0` 从“立即回本地”改为“无上限”，如需旧行为设正数 cap 或本地模式。
