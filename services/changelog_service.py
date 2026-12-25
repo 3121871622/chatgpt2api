@@ -28,7 +28,11 @@ VERSION_FILE = _ROOT / "VERSION"
 _RELEASE_PATTERN = re.compile(
     r"^##\s+(?:\[(?P<bracket>[^\]]+)\]|(?P<plain>\S+))"
     r"\s*(?:[-–—]\s*)?(?P<date>\d{4}-\d{2}-\d{2})?"
-    r"(?:\s+(?P<time>\d{2}:\d{2}))?\s*$"
+    r"(?:\s+(?P<time>\d{2}:\d{2}))?"
+    # Release headings may carry a short title after the date, e.g.
+    # ``## [2.2.0] 2026-12-26 04:00 — 三独立创作菜单``.  It is display-only;
+    # the version comes from the leading bracket/plain token.
+    r"(?:\s+.*)?\s*$"
 )
 _SECTION_PATTERN = re.compile(r"^###\s+(?P<title>.+?)\s*$")
 _ITEM_PATTERN = re.compile(r"^[+*-]\s+\[(?P<type>[^\]]+)\]\s+(?P<text>.+)$")

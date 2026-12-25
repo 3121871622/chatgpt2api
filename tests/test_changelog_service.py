@@ -72,6 +72,21 @@ def test_archive_releases_are_separated(tmp_path: Path) -> None:
     assert view["totals"] == {"releases": 2, "archive": 1}
 
 
+def test_release_heading_with_title_suffix_is_parsed(tmp_path: Path) -> None:
+    text = (
+        "# 更新日志\n\n"
+        "## [2.5.5] 2026-12-26 05:19 — 无限画布平移 / Ctrl 滚轮缩放\n\n"
+        "### Added — 画布基础操作\n"
+        "- 支持平移\n"
+    )
+    service = ChangelogService(_write(tmp_path, text))
+    view = service.view(limit=10)
+    assert [release["version"] for release in view["releases"]] == ["2.5.5"]
+    assert view["releases"][0]["date"] == "2026-12-26"
+    assert view["releases"][0]["time"] == "05:19"
+    assert "支持平移" in view["releases"][0]["sections"][0]["items"][0]["text"]
+
+
 def test_limit_is_applied(tmp_path: Path) -> None:
     service = ChangelogService(_write(tmp_path, SAMPLE))
     assert len(service.view(limit=1)["releases"]) == 1
