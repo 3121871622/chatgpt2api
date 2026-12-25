@@ -86,6 +86,8 @@
           <button type="button" class="up-btn up-btn--sm" aria-label="放大画布" @click="setZoom(zoom + 0.25)">＋</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!canUndo" @click="undo">撤销</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redo">重做</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" @click="toggleSelectAll">{{ allSelected ? '取消全选' : '全选' }}</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
@@ -97,9 +99,12 @@
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
             <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
-          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
+          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
-              <span class="up-kicker">PROMPT {{ index + 1 }}</span>
+              <div class="up-canvasnode__headleft">
+                <button type="button" class="up-canvasnode__select" :aria-label="selectedIds.includes(round.id) ? '取消选择节点' : '选择节点'" :aria-pressed="selectedIds.includes(round.id)" @click.stop="toggleSelected(round.id)"><span v-if="selectedIds.includes(round.id)">✓</span></button>
+                <span class="up-kicker">PROMPT {{ index + 1 }}</span>
+              </div>
               <button type="button" class="up-canvasnode__del" aria-label="删除这个节点" title="删除节点" @click.stop="removeRound(round.id)"><UiIcon name="x" :size="14" /></button>
             </header>
             <div v-if="round.refUrl" class="up-canvasnode__ref">
@@ -219,6 +224,8 @@ const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
 const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
+const selectedIds = ref<string[]>([])
+const allSelected = computed(() => rounds.value.length > 0 && rounds.value.every((r) => selectedIds.value.includes(r.id)))
 const undoStack = ref<string[]>([])
 const redoStack = ref<string[]>([])
 const canUndo = computed(() => undoStack.value.length > 1)
@@ -501,6 +508,23 @@ function clearReference(): void {
   referenceSourceId.value = ''
 }
 
+function toggleSelected(idValue: string): void {
+  selectedIds.value = selectedIds.value.includes(idValue)
+    ? selectedIds.value.filter((id) => id !== idValue)
+    : [...selectedIds.value, idValue]
+}
+function toggleSelectAll(): void {
+  selectedIds.value = allSelected.value ? [] : rounds.value.map((round) => round.id)
+}
+function removeSelected(): void {
+  if (!selectedIds.value.length) return
+  if (!window.confirm(`删除选中的 ${selectedIds.value.length} 个节点吗？`)) return
+  const ids = new Set(selectedIds.value)
+  rounds.value = rounds.value.filter((round) => !ids.has(round.id))
+  selectedIds.value = []
+  saveState()
+}
+
 async function useAsReference(url: string, sourceRoundId = ''): Promise<void> {
   referenceUrl.value = absoluteUrl(url)
   referenceSourceId.value = sourceRoundId
@@ -611,6 +635,10 @@ function clearChat(): void {
 
 watch([rounds, chat], saveState, { deep: true })
 watch(rounds, scheduleHistory, { deep: true })
+watch(rounds, () => {
+  const ids = new Set(rounds.value.map((round) => round.id))
+  if (selectedIds.value.some((id) => !ids.has(id))) selectedIds.value = selectedIds.value.filter((id) => ids.has(id))
+}, { deep: true })
 onMounted(async () => {
   restoreState()
   initHistory()
@@ -664,6 +692,10 @@ onBeforeUnmount(() => {
 .up-canvasnode.is-error { border-color: hsl(var(--tone-warning-strong, 35 90% 45%) / 0.5); }
 .up-canvasnode__head { display: flex; justify-content: space-between; align-items: center; cursor: grab; user-select: none; touch-action: none; }
 .up-canvasnode__head:active { cursor: grabbing; }
+.up-canvasnode__headleft { display: flex; align-items: center; gap: 6px; }
+.up-canvasnode__select { width: 17px; height: 17px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: transparent; color: hsl(var(--primary-foreground)); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+.up-canvasnode.is-selected { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.up-canvasnode.is-selected .up-canvasnode__select { background: hsl(var(--primary)); border-color: hsl(var(--primary)); }
 .up-canvasnode__del { border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
 .up-canvasnode__prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; max-height: 158px; overflow: auto; }
 .up-canvasnode__meta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
