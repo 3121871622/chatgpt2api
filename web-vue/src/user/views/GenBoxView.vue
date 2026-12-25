@@ -2,6 +2,7 @@
   <div class="up-view up-genbox">
     <PageHead eyebrow="GENBOX · MULTI-MODEL COMPARE" title="GenBox 创作台">
       <template #actions>
+        <RouterLink to="/genbox/library" class="up-btn">媒体库</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn"><UiIcon name="image" :size="15" />精准改图</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
@@ -68,7 +69,10 @@
           </div>
           <footer class="up-genboxcard__foot">
             <span class="up-field__hint">{{ run.status === 'done' ? `用时 ${(run.ms / 1000).toFixed(1)}s` : run.status === 'running' ? '等待结果' : '本次失败' }}</span>
-            <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="rerun(run)">重新生成</button>
+            <span class="up-genboxcard__actions">
+              <button type="button" class="up-btn up-btn--sm" :disabled="run.status !== 'done'" @click="saveRun(run)">存入媒体库</button>
+              <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="rerun(run)">重新生成</button>
+            </span>
           </footer>
         </article>
       </div>
@@ -83,9 +87,11 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
 import { formatMoney } from '../format'
+import { addGenBoxLibrary } from '../genboxLibrary'
+import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
-type CompareRun = { model: string; status: 'running' | 'done' | 'error'; images: string[]; error: string; ms: number }
+type CompareRun = { model: string; prompt: string; status: 'running' | 'done' | 'error'; images: string[]; error: string; ms: number }
 const MAX_COMPARE = 4
 const prompt = ref('')
 const size = ref('')
@@ -114,6 +120,7 @@ async function runOne(run: CompareRun, text: string): Promise<void> {
   run.status = 'running'
   run.error = ''
   run.images = []
+  run.prompt = text
   const started = performance.now()
   try {
     const result = await workshopApi.generate({ prompt: text, model: run.model, n: count.value, size: size.value || null, quality: quality.value })
@@ -136,13 +143,22 @@ async function runCompare(): Promise<void> {
   if (!text) { error.value = '请输入提示词'; return }
   if (!selected.value.length) { error.value = '请至少选择一个模型'; return }
   error.value = ''
-  runs.value = selected.value.map((model) => ({ model, status: 'running', images: [], error: '', ms: 0 }))
+  runs.value = selected.value.map((model) => ({ model, prompt: text, status: 'running', images: [], error: '', ms: 0 }))
   await Promise.all(runs.value.map((run) => runOne(run, text)))
 }
 
 async function rerun(run: CompareRun): Promise<void> {
   if (running.value || !prompt.value.trim()) return
   await runOne(run, prompt.value.trim())
+}
+
+function saveRun(run: CompareRun): void {
+  let added = 0
+  for (const url of run.images) {
+    if (addGenBoxLibrary({ url, prompt: run.prompt, model: run.model, source: 'compare' }) === 'added') added += 1
+  }
+  if (added) toastSuccess(`已存入媒体库 ${added} 张`)
+  else if (run.images.length) toastSuccess('这些图片已在媒体库中')
 }
 
 onMounted(async () => {
@@ -184,5 +200,6 @@ onMounted(async () => {
 .up-genboxcard__images img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 7px; background: hsl(var(--muted)); }
 .up-genboxcard__images figcaption { margin-top: 2px; font-size: 11px; text-align: right; }
 .up-genboxcard__foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.up-genboxcard__actions { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
 @media (max-width: 640px) { .up-genbox__advgrid { grid-template-columns: 1fr; } .up-genbox__foot { align-items: flex-start; flex-direction: column; } }
 </style>

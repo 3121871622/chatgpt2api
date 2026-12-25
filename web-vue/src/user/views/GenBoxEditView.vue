@@ -2,6 +2,7 @@
   <div class="up-view up-genboxedit">
     <PageHead eyebrow="GENBOX · PRECISION EDIT" title="GenBox 精准改图">
       <template #actions>
+        <RouterLink to="/genbox/library" class="up-btn">媒体库</RouterLink>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/workshop" class="up-btn">创意工坊</RouterLink>
       </template>
@@ -52,6 +53,7 @@
           <p class="up-genboxedit__lastprompt">{{ latest.prompt }}</p>
           <div class="up-genboxedit__versionactions">
             <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="useAsSource(latest.after)">以此结果继续改图</button>
+            <button type="button" class="up-btn up-btn--sm" @click="saveLatest">存入媒体库</button>
             <a :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
           </div>
           <details v-if="versions.length > 1" class="up-genboxedit__history">
@@ -73,6 +75,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
+import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -158,6 +161,13 @@ async function generate(): Promise<void> {
   } finally {
     running.value = false
   }
+}
+
+function saveLatest(): void {
+  const version = latest.value
+  if (!version) return
+  const result = addGenBoxLibrary({ url: version.after, prompt: version.prompt, model: version.model, source: 'edit' })
+  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
 }
 
 onMounted(async () => {

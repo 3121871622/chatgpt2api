@@ -1,0 +1,91 @@
+<template>
+  <div class="up-view up-genboxlibrary">
+    <PageHead eyebrow="GENBOX · LOCAL MEDIA LIBRARY" title="GenBox 媒体库">
+      <template #actions>
+        <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
+        <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>
+      </template>
+      GenBox 的结果在这里统一沉淀：图片、提示词、模型、来源与时间。媒体库存浏览器本地，不会额外扣费或写入用户画廊。
+    </PageHead>
+
+    <div class="up-genboxlibrary__tools">
+      <div class="up-search">
+        <UiIcon name="search" :size="16" class="up-search__icon" />
+        <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索提示词或模型" aria-label="搜索媒体库" />
+      </div>
+      <select v-model="sourceFilter" class="up-input up-genboxlibrary__filter" aria-label="按来源筛选">
+        <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option>
+      </select>
+      <span class="up-field__hint">{{ filtered.length }} / {{ items.length }} 张</span>
+    </div>
+
+    <div v-if="!items.length" class="up-genboxlibrary__empty">
+      <UiIcon name="image" :size="34" />
+      <strong>媒体库还是空的</strong>
+      <span>去「多模型对比」或「精准改图」生成结果后，点「存入媒体库」就会出现在这里。</span>
+      <RouterLink to="/genbox" class="up-btn up-btn--primary up-btn--sm">去多模型对比</RouterLink>
+    </div>
+    <div v-else-if="!filtered.length" class="up-genboxlibrary__empty"><span>没有匹配的媒体，换个关键词试试。</span></div>
+    <div v-else class="up-genboxlibrarygrid">
+      <article v-for="item in filtered" :key="item.id" class="up-card up-genboxmedia">
+        <a :href="item.url" target="_blank" rel="noopener noreferrer" class="up-genboxmedia__image"><img :src="item.url" :alt="item.prompt.slice(0, 60)" loading="lazy" /></a>
+        <div class="up-genboxmedia__body">
+          <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : '多模型对比' }}</span><span class="up-mono">{{ item.model }}</span></div>
+          <p class="up-genboxmedia__prompt">{{ item.prompt }}</p>
+          <p class="up-field__hint">{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</p>
+          <footer>
+            <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制提示词</button>
+            <button type="button" class="up-btn up-btn--sm" @click="remove(item)"><UiIcon name="trash" :size="14" />删除</button>
+          </footer>
+        </div>
+      </article>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import PageHead from '../components/PageHead.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { copyText } from '../clipboard'
+import { listGenBoxLibrary, removeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { toastError, toastSuccess } from '../toast'
+
+const items = ref<GenBoxLibraryItem[]>([])
+const query = ref('')
+const sourceFilter = ref('')
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return items.value.filter((item) => {
+    if (sourceFilter.value && item.source !== sourceFilter.value) return false
+    return !q || [item.prompt, item.model].join(' ').toLowerCase().includes(q)
+  })
+})
+function load(): void { items.value = listGenBoxLibrary() }
+function remove(item: GenBoxLibraryItem): void {
+  if (!window.confirm('从 GenBox 媒体库删除这张图片？')) return
+  removeGenBoxLibrary(item.id)
+  load()
+}
+async function copyPrompt(item: GenBoxLibraryItem): Promise<void> {
+  if (await copyText(item.prompt)) toastSuccess('提示词已复制')
+  else toastError('复制失败，请手动选择提示词')
+}
+onMounted(load)
+</script>
+
+<style scoped>
+.up-genboxlibrary__tools { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.up-genboxlibrary__tools .up-search { flex: 1 1 280px; }
+.up-genboxlibrary__filter { width: auto; min-width: 150px; }
+.up-genboxlibrary__empty { display: flex; flex-direction: column; gap: 7px; align-items: center; text-align: center; padding: 45px 14px; color: hsl(var(--muted-foreground)); font-size: 12px; border: 1px dashed hsl(var(--border)); border-radius: 12px; }
+.up-genboxlibrary__empty strong { color: hsl(var(--foreground)); font-size: 15px; }
+.up-genboxlibrarygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 11px; }
+.up-genboxmedia { overflow: hidden; display: flex; flex-direction: column; }
+.up-genboxmedia__image { display: block; background: hsl(var(--muted)); aspect-ratio: 4 / 3; overflow: hidden; }
+.up-genboxmedia__image img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.up-genboxmedia__body { display: flex; flex-direction: column; gap: 5px; padding: 10px; flex: 1; min-width: 0; }
+.up-genboxmedia__meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
+.up-genboxmedia__prompt { margin: 0; font-size: 12px; line-height: 1.55; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.up-genboxmedia__body footer { display: flex; gap: 5px; margin-top: auto; padding-top: 4px; }
+</style>
