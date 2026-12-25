@@ -75,7 +75,7 @@
           <strong>画布还是空的</strong>
           <span>先在上方写一个提示词，点「生成新节点」；结果出来后可以拖动画布节点，也可以用结果图继续编辑。</span>
         </div>
-        <div v-if="rounds.length" class="up-studio__canvastools">
+        <div v-if="rounds.length || canUndo || canRedo" class="up-studio__canvastools">
           <span class="up-field__hint">画布背景</span>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'dots' }" @click="background = 'dots'">点阵</button>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'grid' }" @click="background = 'grid'">网格</button>
@@ -84,6 +84,8 @@
           <button type="button" class="up-btn up-btn--sm" aria-label="缩小画布" @click="setZoom(zoom - 0.25)">−</button>
           <button type="button" class="up-btn up-btn--sm" aria-label="重置缩放" @click="resetView">{{ Math.round(zoom * 100) }}%</button>
           <button type="button" class="up-btn up-btn--sm" aria-label="放大画布" @click="setZoom(zoom + 0.25)">＋</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canUndo" @click="undo">撤销</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redo">重做</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
@@ -211,6 +213,12 @@ const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
 const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+const canUndo = computed(() => undoStack.value.length > 1)
+const canRedo = computed(() => redoStack.value.length > 0)
+let historyTimer: number | null = null
+let historyGuard = false
 const importInput = ref<HTMLInputElement | null>(null)
 
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
@@ -337,6 +345,66 @@ function setZoom(value: number): void {
 function resetView(): void {
   setZoom(1)
   if (canvasEl.value) canvasEl.value.scrollTo({ left: 0, top: 0, behavior: 'smooth' })
+}
+
+function initHistory(): void {
+  undoStack.value = [JSON.stringify(rounds.value)]
+  redoStack.value = []
+}
+
+function scheduleHistory(): void {
+  if (historyGuard) return
+  if (historyTimer !== null) window.clearTimeout(historyTimer)
+  historyTimer = window.setTimeout(() => {
+    historyTimer = null
+    const snapshot = JSON.stringify(rounds.value)
+    if (snapshot === undoStack.value[undoStack.value.length - 1]) return
+    undoStack.value = [...undoStack.value, snapshot].slice(-50)
+    redoStack.value = []
+  }, 350)
+}
+
+async function undo(): Promise<void> {
+  if (!canUndo.value) return
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  const current = JSON.stringify(rounds.value)
+  if (current !== undoStack.value[undoStack.value.length - 1]) undoStack.value = [...undoStack.value, current]
+  const previous = undoStack.value[undoStack.value.length - 2]
+  undoStack.value = undoStack.value.slice(0, -1)
+  redoStack.value = [...redoStack.value, current]
+  historyGuard = true
+  rounds.value = JSON.parse(previous) as CanvasRound[]
+  saveState()
+  await nextTick()
+  historyGuard = false
+}
+
+async function redo(): Promise<void> {
+  if (!canRedo.value) return
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  const next = redoStack.value[redoStack.value.length - 1]
+  redoStack.value = redoStack.value.slice(0, -1)
+  undoStack.value = [...undoStack.value, next]
+  historyGuard = true
+  rounds.value = JSON.parse(next) as CanvasRound[]
+  saveState()
+  await nextTick()
+  historyGuard = false
+}
+
+function onHistoryKey(event: KeyboardEvent): void {
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+  const key = event.key.toLowerCase()
+  if (key === 'z') {
+    event.preventDefault()
+    if (event.shiftKey) void redo()
+    else void undo()
+  } else if (key === 'y') {
+    event.preventDefault()
+    void redo()
+  }
 }
 
 function onWheel(event: WheelEvent): void {
@@ -516,8 +584,11 @@ function clearChat(): void {
 }
 
 watch([rounds, chat], saveState, { deep: true })
+watch(rounds, scheduleHistory, { deep: true })
 onMounted(async () => {
   restoreState()
+  initHistory()
+  window.addEventListener('keydown', onHistoryKey)
   await loadModels()
   await loadFromQuery()
 })
@@ -526,6 +597,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', endDrag)
   window.removeEventListener('pointermove', onPan)
   window.removeEventListener('pointerup', endPan)
+  window.removeEventListener('keydown', onHistoryKey)
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
   saveState()
 })
 </script>
