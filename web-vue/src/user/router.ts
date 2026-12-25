@@ -100,6 +100,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: 'GenBox 扩图' },
       },
       {
+        path: 'genbox/cutout',
+        name: 'genbox-cutout',
+        component: () => import('./views/GenBoxCutoutView.vue'),
+        meta: { title: 'GenBox 抠图' },
+      },
+      {
         path: 'klong',
         name: 'klong',
         component: () => import('./views/KlongView.vue'),
@@ -152,7 +158,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'klong', 'klong-prompts', 'canvas', 'keys', 'usage', 'invite', 'audit', 'profile'])
+const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'genbox-cutout', 'klong', 'klong-prompts', 'canvas', 'keys', 'usage', 'invite', 'audit', 'profile'])
 
 /**
  * Only same-app protected routes may be used as a post-login target.

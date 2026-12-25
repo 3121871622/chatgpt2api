@@ -4,6 +4,7 @@
       <template #actions>
         <RouterLink to="/genbox/library" class="up-btn">媒体库</RouterLink>
         <RouterLink to="/genbox/expand" class="up-btn">扩图</RouterLink>
+        <RouterLink to="/genbox/cutout" class="up-btn">抠图</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn"><UiIcon name="image" :size="15" />精准改图</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
