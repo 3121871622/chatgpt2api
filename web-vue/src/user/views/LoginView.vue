@@ -22,6 +22,7 @@ const captchaRef = ref<InstanceType<typeof CaptchaBox> | null>(null)
 const twoFactorChallenge = ref('')
 const twoFactorCode = ref('')
 const passkeyBusy = ref(false)
+const captchaPending = ref(false)
 
 const blocked = computed(() => auth.config !== null && auth.config.enabled === false)
 const canSubmit = computed(() =>
@@ -59,9 +60,18 @@ async function submit(): Promise<void> {
     return
   }
   if (captchaRef.value?.required && !captchaRef.value.valid) {
-    error.value = '请先完成安全验证'
+    if (auth.config?.captcha?.mode === 'bind') {
+      // GeeTest v4 official "bind" flow: validate the form first, then call
+      // showCaptcha(), and continue the same business action in onSuccess.
+      error.value = ''
+      captchaPending.value = true
+      captchaRef.value.start()
+    } else {
+      error.value = '请先完成安全验证'
+    }
     return
   }
+  captchaPending.value = false
   error.value = ''
   submitting.value = true
   try {
@@ -75,11 +85,18 @@ async function submit(): Promise<void> {
     toastSuccess('登录成功')
     await router.replace(safeUserRedirect(route.query.redirect))
   } catch (err) {
+    captchaPending.value = false
     error.value = errorMessage(err, '登录失败，请检查邮箱和密码')
     captchaRef.value?.reset()
   } finally {
     submitting.value = false
   }
+}
+
+function onCaptchaSolved(): void {
+  if (!captchaPending.value) return
+  captchaPending.value = false
+  void submit()
 }
 
 function resetTwoFactor(): void {
@@ -200,7 +217,7 @@ async function loginByPasskey(): Promise<void> {
         </div>
       </div>
 
-      <CaptchaBox ref="captchaRef" :config="auth.config?.captcha" scene="login" />
+      <CaptchaBox ref="captchaRef" :config="auth.config?.captcha" scene="login" hide-trigger @solved="onCaptchaSolved" />
       </template>
 
       <div v-if="error" class="up-alert up-alert--danger" role="alert">

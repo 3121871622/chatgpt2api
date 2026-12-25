@@ -6,6 +6,7 @@ import type { CaptchaConfig, CaptchaPayload } from '../types'
 const props = defineProps<{
   config?: CaptchaConfig | null
   scene: 'register' | 'login' | 'email_code'
+  hideTrigger?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -266,10 +267,10 @@ defineExpose({ payload, required, valid, reset, start })
       <span v-if="valid" class="up-captcha__ok">已通过</span>
       <span v-else-if="busy" class="up-captcha__status">加载中…</span>
     </div>
-    <p class="up-hint">{{ providerLabel }}：完成后才能继续本次操作。</p>
+    <p class="up-hint">{{ providerLabel }}：{{ hideTrigger ? '点击登录 / 注册等业务按钮时会自动拉起验证，通过后自动继续。' : '完成后才能继续本次操作。' }}</p>
     <div ref="host" class="up-captcha__host"></div>
     <button
-      v-if="showTrigger"
+      v-if="showTrigger && !hideTrigger"
       type="button"
       class="up-btn up-captcha__trigger"
       :disabled="busy || !ready"

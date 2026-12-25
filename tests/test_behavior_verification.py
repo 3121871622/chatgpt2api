@@ -82,6 +82,26 @@ def test_geetest4_verify_requires_payload_and_rejects_fail(tmp_path, monkeypatch
         )
 
 
+def test_geetest4_verify_accepts_provider_bypass_success(tmp_path, monkeypatch):
+    service = _configured_geetest4(tmp_path)
+    monkeypatch.setattr(
+        bv,
+        "_post",
+        lambda url, data, **kwargs: {
+            "status": "success", "result": "success", "reason": "bypass status",
+        },
+    )
+    service.verify(
+        "login",
+        {
+            "lot_number": "lot-number-1",
+            "captcha_output": "opaque-output",
+            "pass_token": "pass-token",
+            "gen_time": "1799999999",
+        },
+    )
+
+
 def test_turnstile_verify_calls_siteverify_and_checks_success(tmp_path, monkeypatch):
     service = BehaviorVerificationService(tmp_path)
     service.update_settings(

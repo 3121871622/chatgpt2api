@@ -278,11 +278,14 @@ class BehaviorVerificationService:
         )
         if not isinstance(message, Mapping):
             raise VerificationError("行为验证服务返回异常，请重试")
-        if (
-            message.get("status") == "success"
-            and message.get("result") == "success"
-            and message.get("reason") != "bypass status"
-        ):
+        if message.get("status") == "success" and message.get("result") == "success":
+            # GeeTest may actively let a challenge through and mark
+            # ``reason=bypass status``.  It is still a server-side success;
+            # the vendor leaves the final risk decision to the business.
+            # Rejecting it made every successful client challenge loop with
+            # "请先完成行为验证" when the GeeTest app was in bypass mode.
+            if message.get("reason") == "bypass status":
+                logger.warning({"event": "geetest4_bypass_allowed"})
             return
         if message.get("status") == "success" and message.get("result") == "fail":
             raise VerificationError("行为验证未通过，请重新验证")

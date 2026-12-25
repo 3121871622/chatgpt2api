@@ -8,6 +8,21 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.0.3] 2026-12-26 02:37
+
+### Fixed — 极验验证成功后登录仍报「请先完成行为验证」
+- 根因：当前极验4配置的二次校验接口对成功票据返回 `{"status":"success","result":"success","reason":"bypass status"}`（极验主动放行）；`_verify_geetest4` 按文档字面把 `reason == "bypass status"` 一律判失败。浏览器侧已通过、payload 已提交，后端仍抛 `captcha_failed`，`LoginView` 的 catch 又调用 `reset()`，于是用户反复验证也无法登录。
+- 修复：`status=success` 且 `result=success` 即按服务端验证通过；`reason=bypass status` 记 warning `geetest4_bypass_allowed`（业务风险策略由站方决定，不再误拒绝登录）。`fail` / `error` / 参数不完整仍拒绝。新增该分支的回归测试（`tests/test_behavior_verification.py` 5 passed）。若要在极验控制台强制人机挑战（不接受主动放行），需在极验后台关闭 bypass/测试状态，不影响此代码。
+
+### Changed — 极验 4 `bind` 模式绑定登录 / 注册按钮
+- 按官方流程（[快捷集成指南](https://docs.geetest.com/gt4/quick_integration_guide) / [Web API showCaptcha](https://docs.geetest.com/gt4/apirefer/api/web)）实现：`product=bind` 时点击「登录」「注册」「发送邮箱验证码」先校验表单，再调用 `captchaObj.showCaptcha()`；`onSuccess` 后 `getValidate()` 取 `lot_number` / `captcha_output` / `pass_token` / `gen_time`，触发 `solved` 自动继续刚才的业务请求。未通过前不先发登录/注册请求。
+- `LoginView.vue` / `RegisterView.vue` 接入 `@solved` 与待执行业务（`captchaPending` / `captchaPendingAction`），并传 `hide-trigger` 隐藏登录注册页里多余的独立「点击完成安全验证」按钮；`float` / `popup` 原模式保持不变。失败后仍 `reset()`，路由离开仍 `destroy()`。
+- 已通过管理员接口将线上「行为验证」方式切为 **bind（按钮触发）**，公开 `/api/user/auth/config` 确认 `provider=geetest4, mode=bind`；后台设置页的「验证方式（product）」仍可随时切回 float / popup。
+
+### Verification — 2.0.3
+- 2026-12-26 02:41 CST 部署 `qingmeng/qingmeng-gpt:2.0.3`（`sha256:9bedd022f324b3a26189f3e93a0fddb014e71fb0c1fec962a091f506d19af69d`），`/version=2.0.3`、healthy；备份 `2.0.2-pre-203-20261225-184108`，DB 快照 `/root/qingmeng_before_203.sql.gz`（82,758,811B）。
+- 线上 `behavior_verification_service.verify("login", payload)` 在 GeeTest 返回 `status=success/result=success/reason=bypass status` 时 **不再抛错**，并在日志输出 `geetest4_bypass_allowed`；再用假票据直接请求 `/api/user/auth/login`（不存在的账号）得到 **401 邮箱或密码错误**（修复前是 400 captcha_failed），证明极验门已放行且进入账号密码校验。
+
 ## [2.0.2] 2026-12-26 02:18
 
 ### Fixed — 创意工坊图片编辑缺少参考图上传

@@ -27,6 +27,7 @@ const inviteParam = route.query.ref ?? route.query.invite
 const inviteCode = ref(typeof inviteParam === 'string' ? inviteParam : '')
 let codeTimer: ReturnType<typeof setInterval> | null = null
 const captchaRef = ref<InstanceType<typeof CaptchaBox> | null>(null)
+const captchaPendingAction = ref<'' | 'register' | 'email'>('')
 
 const minLength = computed(() => auth.passwordMinLength)
 const unavailable = computed(() => auth.config !== null && !auth.registrationEnabled)
@@ -66,9 +67,10 @@ async function sendEmailCode(): Promise<void> {
     return
   }
   if (captchaRef.value?.required && !captchaRef.value.valid) {
-    error.value = '请先完成安全验证'
+    startCaptchaFor('email')
     return
   }
+  captchaPendingAction.value = ''
   sendingCode.value = true
   try {
     const result = await authApi.sendEmailCode(email.value.trim(), captchaRef.value?.payload)
@@ -76,7 +78,9 @@ async function sendEmailCode(): Promise<void> {
     captchaRef.value?.reset()
     toastSuccess('邮箱验证码已发送，请查收邮件')
   } catch (err) {
+    captchaPendingAction.value = ''
     error.value = errorMessage(err, '邮箱验证码发送失败，请稍后重试')
+    captchaRef.value?.reset()
   } finally {
     sendingCode.value = false
   }
@@ -98,9 +102,10 @@ async function submit(): Promise<void> {
   error.value = validate()
   if (error.value) return
   if (captchaRef.value?.required && !captchaRef.value.valid) {
-    error.value = '请先完成安全验证'
+    startCaptchaFor('register')
     return
   }
+  captchaPendingAction.value = ''
   submitting.value = true
   try {
     const payload: { email: string; password: string; display_name?: string; email_code?: string; invite_code?: string; captcha?: Record<string, string> } = {
@@ -120,11 +125,31 @@ async function submit(): Promise<void> {
     toastSuccess('注册成功，已为你登录')
     await router.replace('/overview')
   } catch (err) {
+    captchaPendingAction.value = ''
     error.value = errorMessage(err, '注册失败，请稍后重试')
     captchaRef.value?.reset()
   } finally {
     submitting.value = false
   }
+}
+
+function startCaptchaFor(action: 'register' | 'email'): void {
+  if (auth.config?.captcha?.mode === 'bind') {
+    // GeeTest v4 official bind flow: showCaptcha() from the business button,
+    // then continue that same action from onSuccess -> solved.
+    error.value = ''
+    captchaPendingAction.value = action
+    captchaRef.value?.start()
+  } else {
+    error.value = '请先完成安全验证'
+  }
+}
+
+function onCaptchaSolved(): void {
+  const action = captchaPendingAction.value
+  captchaPendingAction.value = ''
+  if (action === 'email') void sendEmailCode()
+  else if (action === 'register') void submit()
 }
 </script>
 
@@ -282,7 +307,7 @@ async function submit(): Promise<void> {
           <div class="up-alert__body">{{ error }}</div>
         </div>
 
-        <CaptchaBox ref="captchaRef" :config="auth.config?.captcha" scene="register" />
+        <CaptchaBox ref="captchaRef" :config="auth.config?.captcha" scene="register" hide-trigger @solved="onCaptchaSolved" />
 
         <button type="submit" class="up-btn up-btn--primary up-btn--lg up-btn--block" :disabled="!canSubmit">
           {{ submitting ? '正在创建账号…' : '创建账号' }}
