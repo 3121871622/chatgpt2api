@@ -88,6 +88,8 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redo">重做</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" @click="toggleSelectAll">{{ allSelected ? '取消全选' : '全选' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="copySelected">复制选中</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!clipboardCount" @click="pasteCopied">粘贴{{ clipboardCount ? ` (${clipboardCount})` : '' }}</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
@@ -233,6 +235,13 @@ const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
 const selectedIds = ref<string[]>([])
 const allSelected = computed(() => rounds.value.length > 0 && rounds.value.every((r) => selectedIds.value.includes(r.id)))
+const clipboardText = ref('')
+const clipboardCount = computed(() => {
+  try {
+    const parsed = JSON.parse(clipboardText.value || '[]')
+    return Array.isArray(parsed) ? parsed.length : 0
+  } catch { return 0 }
+})
 const undoStack = ref<string[]>([])
 const redoStack = ref<string[]>([])
 const canUndo = computed(() => undoStack.value.length > 1)
@@ -558,6 +567,36 @@ function removeSelected(): void {
   rounds.value = rounds.value.filter((round) => !ids.has(round.id))
   selectedIds.value = []
   saveState()
+}
+function copySelected(): void {
+  const chosen = rounds.value.filter((round) => selectedIds.value.includes(round.id))
+  if (!chosen.length) return
+  clipboardText.value = JSON.stringify(chosen)
+  toastSuccess(`已复制 ${chosen.length} 个节点，点「粘贴」生成副本`)
+}
+function pasteCopied(): void {
+  let source: CanvasRound[] = []
+  try {
+    const parsed = JSON.parse(clipboardText.value || '[]')
+    if (Array.isArray(parsed)) source = parsed as CanvasRound[]
+  } catch { /* invalid clipboard */ }
+  if (!source.length) return
+  const idMap = new Map<string, string>()
+  source.forEach((round) => idMap.set(round.id, id()))
+  const clones = source.map((round, index): CanvasRound => ({
+    ...round,
+    id: idMap.get(round.id) as string,
+    x: (Number(round.x) || 30) + 36 + index * 22,
+    y: (Number(round.y) || 24) + 36 + index * 22,
+    images: Array.isArray(round.images) ? [...round.images] : [],
+    parentId: round.parentId && idMap.has(round.parentId) ? idMap.get(round.parentId) : round.parentId,
+    status: round.status === 'running' ? 'error' : round.status,
+    error: round.status === 'running' ? '复制时该节点正在生成，已标记失败，请重试' : round.error,
+  }))
+  rounds.value.push(...clones)
+  selectedIds.value = clones.map((clone) => clone.id)
+  saveState()
+  toastSuccess(`已粘贴 ${clones.length} 个节点副本`)
 }
 
 async function useAsReference(url: string, sourceRoundId = ''): Promise<void> {
