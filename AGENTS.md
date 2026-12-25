@@ -1,5 +1,17 @@
 # Repository working agreements
 
+## Release / GitHub
+
+- Every version update must be committed and pushed to
+  `origin/main` (`https://github.com/3121871622/chatgpt2api.git`) and must
+  carry a matching `v<VERSION>` tag.
+- `.github/workflows/docker-publish.yml` builds and pushes the GHCR image on
+  every push to `main`, on `v*` tags, and on manual dispatch. Do not call a
+  release finished until the workflow succeeds and the image is pullable
+  (`ghcr.io/3121871622/chatgpt2api:<VERSION>` and `:latest`).
+- Keep `VERSION`, `pyproject.toml`, `web-vue/package.json` and the
+  `CHANGELOG.md` heading on the same version.
+
 ## Changelog
 
 - All new `CHANGELOG.md` entries are **developer-facing**. Follow

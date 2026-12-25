@@ -20,6 +20,12 @@
 - 管理端「用户中心 → 创意工坊」：列表、统计、新增/编辑/删除、草稿/发布/下架、排序、标签/样图/模型/来源配置；可从现有 Prompt Library 一键导入带预览图的条目（限 12，自动跳过已导入）。用户端首次访问且表中无作品时自动初始化 12 条预览作品。
 - 新增管理接口：`GET/POST /api/admin/workshop/items`、`PUT/DELETE /api/admin/workshop/items/{id}`、`POST /api/admin/workshop/import-prompts`；用户接口：`GET /api/user/workshop/items`、`GET /api/user/workshop/items/{id}`、`POST /api/user/workshop/generate`。全部按 P0「管理员策展 → 复制 / 一键创作」路线，未引入 ComfyUI/LibreChat 或任何新工作流引擎。
 
+### Verification & release — 2.0.1
+- 全量 `pytest -q`：**1267 passed, 1 skipped**（195.02s，含 1.2.x→2.0.1 改名前的同一份代码）；`tsc --noEmit` 与双入口 `npm run build` 通过。新增 `tests/test_user_workshop.py`（CRUD、草稿/发布/删除、导入去重、首次访问 seed）与供应商图标宽高比回归断言。
+- 线上部署（2026-12-26 02:04 CST）：镜像 `qingmeng/qingmeng-gpt:2.0.1` = `sha256:7ae9f40ccb8148bfcfa5d3b3487fea466ffa2220062a1386837fd12b11f16a22`；`/version=2.0.1`、healthy、ERROR/Traceback=0；旧镜像备份 `2.0.1-pre-numberfix-20261225-180443`，DB 快照 `/root/qingmeng_before_201.sql.gz`（82,951,867B）；旧 2.0.0 镜像补 `qingmeng/qingmeng-gpt:2.0.0` 别名。
+- 线上烟测：临时注册用户 → 首次 `/api/user/workshop/items` 200 自动 seed **12** 条 Prompt Library 预览作品 → 详情 200 → `POST /api/user/workshop/generate`（`gpt-image-2` 价格 0，22.9s）返回 1 张图 URL，`/api/user/billing/usage` 出现 1 条 `gpt-image-2` 记录（duration_ms 22865）。随后恢复账号设置、清理临时用户/会话/账单/审计。Edge 验收：工坊 12 卡片、详情提示词 359 字符、创作页预填并加载 7 个图像模型；模型广场 9 个图标 naturalWidth 256，OpenAI 256×260 / DeepSeek 256×189，无 JS 异常、无横向溢出。
+- GitHub 同步：上游 main 原停在 1.9.86；已将 1.9.87–2.0.1 的累计工作提交为 `7493dae` 并推送 main，同时创建并推送 tag `v2.0.1`（history 仍保留 origin 的 1.9.54–1.9.86）。推送到 main 与 tag 触发的两次 **Build and Publish Image** GitHub Actions 均成功，`ghcr.io/3121871622/chatgpt2api:2.0.1` 与 `:latest` 可匿名拉取（amd64 manifest `sha256:f05b72dcab5b991b546582d9922e11535cca7ee022d59e90191427f6af52206a`）。`.github/workflows/docker-publish.yml` 现在 `push main` / `v*` tag / 手动都会构建推送 GHCR，并写入 OCI labels。
+
 ## [2.0.0] 2026-12-25 23:56
 
 ### Changed — 用户端整体布局重做（new-api 风格）
