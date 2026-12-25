@@ -1,0 +1,200 @@
+<template>
+  <div class="up-view up-genboxedit">
+    <PageHead eyebrow="GENBOX · PRECISION EDIT" title="GenBox 精准改图">
+      <template #actions>
+        <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
+        <RouterLink to="/workshop" class="up-btn">创意工坊</RouterLink>
+      </template>
+      上传一张底图，描述要怎么改；生成后保留「原图 / 结果」并排版本。批注画笔、扩图、抠图与更多 GenBox 能力继续迁入本菜单。
+    </PageHead>
+
+    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div></div>
+
+    <div class="up-genboxedit__grid">
+      <section class="up-card up-genboxedit__form">
+        <div class="up-sectionhead"><div><p class="up-kicker">SOURCE IMAGE</p><h2>底图与修改要求</h2></div><span class="up-field__hint">单张图片 ≤50MB</span></div>
+        <div class="up-genboxedit__drop">
+          <img v-if="sourcePreview" :src="sourcePreview" alt="待修改的底图" />
+          <div v-if="!sourcePreview" class="up-genboxedit__placeholder"><UiIcon name="image" :size="28" /><span>还没有底图</span></div>
+        </div>
+        <div class="up-genboxedit__pickrow">
+          <label class="up-btn up-btn--sm up-genboxedit__pick" for="genbox-edit-file"><UiIcon name="image" :size="14" />选择底图</label>
+          <input id="genbox-edit-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-genboxedit__file" @change="pickFile" />
+          <span class="up-field__hint">{{ sourceName || (sourceUrl ? '当前底图来自上一张结果' : '支持 PNG / JPG / WebP / GIF') }}</span>
+        </div>
+        <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
+        <textarea id="genbox-edit-prompt" v-model="prompt" class="up-textarea" rows="4" maxlength="50000" placeholder="例如：把背景换成黄昏的海边，保留人物和构图不变"></textarea>
+        <div class="up-genboxedit__controls">
+          <label>模型
+            <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+          </label>
+          <label>质量
+            <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
+          </label>
+        </div>
+        <div class="up-genboxedit__foot">
+          <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !model || (!sourceFile && !sourceUrl)" @click="generate">
+            <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在改图…' : '生成改图' }}
+          </button>
+        </div>
+        <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
+      </section>
+
+      <section class="up-card up-genboxedit__versions" aria-label="改图版本对比">
+        <div class="up-sectionhead"><div><p class="up-kicker">VERSION COMPARE</p><h2>版本对比</h2></div><span v-if="versions.length" class="up-field__hint">共 {{ versions.length }} 个版本</span></div>
+        <div v-if="!versions.length" class="up-genboxedit__empty"><UiIcon name="sparkles" :size="28" /><strong>还没有改图结果</strong><span>选择底图、写清修改要求，点「生成改图」后这里会出现原图 / 结果并排版本。</span></div>
+        <template v-else>
+          <div class="up-genboxedit__compare">
+            <figure><img :src="latest.before" alt="改图前原图" /><figcaption>改图前</figcaption></figure>
+            <figure><img :src="latest.after" alt="改图后结果" /><figcaption>改图后 · {{ latest.model }}</figcaption></figure>
+          </div>
+          <p class="up-genboxedit__lastprompt">{{ latest.prompt }}</p>
+          <div class="up-genboxedit__versionactions">
+            <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="useAsSource(latest.after)">以此结果继续改图</button>
+            <a :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
+          </div>
+          <details v-if="versions.length > 1" class="up-genboxedit__history">
+            <summary>历史版本（{{ versions.length }}）</summary>
+            <div class="up-genboxedit__historylist">
+              <button v-for="(version, index) in versions" :key="version.id" type="button" class="up-genboxedit__historyitem" :class="{ 'is-active': version.id === latest.id }" @click="activeId = version.id">
+                <img :src="version.after" :alt="`版本 ${versions.length - index}`" /><span>V{{ versions.length - index }}</span>
+              </button>
+            </div>
+          </details>
+        </template>
+      </section>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import PageHead from '../components/PageHead.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { billingApi, errorMessage, workshopApi } from '../api'
+import { toastSuccess } from '../toast'
+import type { PriceItem } from '../types'
+
+type EditVersion = { id: string; before: string; after: string; prompt: string; model: string; at: number }
+const imageModels = ref<PriceItem[]>([])
+const modelsError = ref('')
+const model = ref('')
+const prompt = ref('')
+const quality = ref('auto')
+const sourceFile = ref<File | null>(null)
+const sourceUrl = ref('')
+const sourcePreview = ref('')
+const sourceName = ref('')
+const sourceObjectUrl = ref('')
+const createdObjectUrls = new Set<string>()
+const versions = ref<EditVersion[]>([])
+const activeId = ref('')
+const running = ref(false)
+const error = ref('')
+const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
+const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+
+function pickFile(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
+  if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
+  sourceFile.value = file
+  sourceUrl.value = ''
+  sourceName.value = file.name
+  sourceObjectUrl.value = URL.createObjectURL(file)
+  createdObjectUrls.add(sourceObjectUrl.value)
+  sourcePreview.value = sourceObjectUrl.value
+  error.value = ''
+}
+function useAsSource(url: string): void {
+  sourceFile.value = null
+  sourceObjectUrl.value = ''
+  sourceUrl.value = url
+  sourcePreview.value = url
+  sourceName.value = '来自上一个改图结果'
+  prompt.value = ''
+  document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  document.getElementById('genbox-edit-prompt')?.focus()
+}
+function normalizedSource(): string {
+  const url = sourcePreview.value || sourceUrl.value
+  try { return new URL(url, window.location.origin).href } catch { return url }
+}
+async function generate(): Promise<void> {
+  if (running.value) return
+  const text = prompt.value.trim()
+  if (!text) { error.value = '请输入修改要求'; return }
+  if (!model.value) { error.value = '当前没有可用图像模型'; return }
+  if (!sourceFile.value && !sourceUrl.value) { error.value = '请先选择底图'; return }
+  const before = sourceFile.value ? (sourceObjectUrl.value || normalizedSource()) : normalizedSource()
+  running.value = true
+  error.value = ''
+  try {
+    let result
+    if (sourceFile.value) {
+      const form = new FormData()
+      form.append('prompt', text)
+      form.append('model', model.value)
+      form.append('n', '1')
+      form.append('quality', quality.value)
+      form.append('response_format', 'url')
+      form.append('images', sourceFile.value, sourceFile.value.name)
+      result = await workshopApi.edit(form)
+    } else {
+      result = await workshopApi.editByUrl({ prompt: text, model: model.value, n: 1, size: null, quality: quality.value, image_url: normalizedSource() })
+    }
+    const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    const version: EditVersion = { id: uid(), before, after: images[0], prompt: text, model: model.value, at: Date.now() }
+    versions.value.unshift(version)
+    activeId.value = version.id
+    toastSuccess('已生成新版本')
+  } catch (err) {
+    error.value = errorMessage(err, '改图失败，请稍后重试')
+  } finally {
+    running.value = false
+  }
+}
+
+onMounted(async () => {
+  try {
+    const result = await billingApi.pricing()
+    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
+    model.value = imageModels.value[0]?.model || ''
+  } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
+})
+onBeforeUnmount(() => { for (const url of createdObjectUrls) URL.revokeObjectURL(url); createdObjectUrls.clear() })
+</script>
+
+<style scoped>
+.up-genboxedit__grid { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: 14px; align-items: start; }
+.up-genboxedit__form, .up-genboxedit__versions { padding: 17px; display: flex; flex-direction: column; gap: 9px; }
+.up-genboxedit__drop { min-height: 200px; border-radius: 10px; border: 1px dashed hsl(var(--border)); background: hsl(var(--muted) / .35); display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.up-genboxedit__drop img { max-width: 100%; max-height: 330px; display: block; object-fit: contain; }
+.up-genboxedit__placeholder { display: flex; flex-direction: column; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-genboxedit__pickrow { display: flex; align-items: center; gap: 8px; }
+.up-genboxedit__file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+.up-genboxedit__pick { cursor: pointer; }
+.up-genboxedit__controls { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.up-genboxedit__controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.up-genboxedit__empty { display: flex; flex-direction: column; gap: 6px; align-items: center; text-align: center; color: hsl(var(--muted-foreground)); padding: 32px 12px; font-size: 12px; }
+.up-genboxedit__empty strong { color: hsl(var(--foreground)); }
+.up-genboxedit__compare { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.up-genboxedit__compare figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
+.up-genboxedit__compare img { width: 100%; max-height: 390px; object-fit: contain; border-radius: 8px; background: hsl(var(--muted)); }
+.up-genboxedit__compare figcaption { text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__lastprompt { margin: 0; font-size: 12px; line-height: 1.55; color: hsl(var(--muted-foreground)); white-space: pre-wrap; overflow-wrap: anywhere; }
+.up-genboxedit__versionactions { display: flex; gap: 6px; flex-wrap: wrap; }
+.up-genboxedit__history summary { cursor: pointer; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__historylist { display: flex; gap: 5px; overflow: auto; padding-top: 6px; }
+.up-genboxedit__historyitem { flex: none; border: 2px solid transparent; border-radius: 7px; background: transparent; padding: 0; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }
+.up-genboxedit__historyitem.is-active { border-color: hsl(var(--primary)); }
+.up-genboxedit__historyitem img { width: 55px; height: 55px; object-fit: cover; border-radius: 5px; }
+.up-genboxedit__historyitem span { font-size: 10px; color: hsl(var(--muted-foreground)); }
+@media (max-width: 1000px) { .up-genboxedit__grid { grid-template-columns: 1fr; } }
+</style>

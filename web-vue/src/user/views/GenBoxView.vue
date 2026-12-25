@@ -2,6 +2,7 @@
   <div class="up-view up-genbox">
     <PageHead eyebrow="GENBOX · MULTI-MODEL COMPARE" title="GenBox 创作台">
       <template #actions>
+        <RouterLink to="/genbox/edit" class="up-btn"><UiIcon name="image" :size="15" />精准改图</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
       同一段提示词并排比较多个模型。GenBox 的独立菜单先迁移“多模型对比”；精准改图、扩图、版本对比、素材库等按功能矩阵继续迁入本菜单。
