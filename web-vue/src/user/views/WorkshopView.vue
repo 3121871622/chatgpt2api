@@ -71,7 +71,7 @@
         <button type="button" class="up-btn up-btn--sm" @click="clearFilters">清空筛选</button>
       </StateBox>
       <div v-else class="up-wshopgrid">
-        <article v-for="item in filtered" :key="item.id" class="up-wshopcard">
+        <article v-for="item in displayed" :key="item.id" class="up-wshopcard">
           <button type="button" class="up-wshopcard__cover" :aria-label="`查看作品：${item.title}`" @click="openDetail(item)">
             <img v-if="item.cover_url && !brokenCovers[item.id]" :src="item.cover_url" :alt="item.title" loading="lazy" @error="markCoverBroken(item)" />
             <span v-else class="up-wshopcard__placeholder"><UiIcon :name="item.type === 'video' ? 'video' : 'image'" :size="28" /></span>
@@ -98,6 +98,11 @@
             </div>
           </div>
         </article>
+      </div>
+      <div v-if="filtered.length > visibleLimit" class="up-wshopmore">
+        <button type="button" class="up-btn" @click="visibleLimit += 24">
+          加载更多 <span class="up-field__hint">已显示 {{ displayed.length }} / {{ filtered.length }}</span>
+        </button>
       </div>
     </template>
 
@@ -139,7 +144,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import AppDialog from '../components/AppDialog.vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
@@ -161,6 +166,7 @@ const detailOpen = ref(false)
 const detailItem = ref<WorkshopItem | null>(null)
 const brokenCovers = ref<Record<number, boolean>>({})
 const vendorByModel = ref<Record<string, { icon: string; name: string }>>({})
+const visibleLimit = ref(24)
 
 function modeLabel(item: WorkshopItem): string {
   if (item.type === 'video') return '视频作品'
@@ -191,22 +197,26 @@ const filtered = computed(() => {
       .join('\n').toLowerCase().includes(q)
   })
 })
+const displayed = computed(() => filtered.value.slice(0, visibleLimit.value))
+
+watch([query, typeFilter, tagFilter], () => { visibleLimit.value = 24 })
 
 async function load(): Promise<void> {
   loading.value = true
   try {
+    // Fetch model→vendor metadata alongside the items so provider icons are
+    // already known when the first card renders (no temporary initial badge).
+    const pricingPromise = billingApi.pricing().catch(() => null)
     const result = await workshopApi.items()
+    const pricing = await pricingPromise
     items.value = result.items || []
     error.value = ''
-    try {
-      const pricing = await billingApi.pricing()
+    if (pricing) {
       const map: Record<string, { icon: string; name: string }> = {}
       for (const price of pricing.items || []) {
         map[price.model] = { icon: price.vendor_icon || '', name: price.vendor || price.display_name || price.model }
       }
       vendorByModel.value = map
-    } catch {
-      // Icons are progressive enhancement; the cards still show the model name.
     }
   } catch (err) {
     error.value = errorMessage(err, '创意工坊加载失败')
@@ -261,6 +271,7 @@ onMounted(() => { void load() })
 .up-wshoptag:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / 0.35); }
 .up-wshoptag.is-active { border-color: hsl(var(--primary) / 0.4); background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); }
 .up-wshopgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.up-wshopmore { display: flex; justify-content: center; padding: 18px 0 4px; }
 .up-wshopcard { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); transition: border-color 0.15s ease, transform 0.15s ease; }
 .up-wshopcard:hover { border-color: hsl(var(--primary) / 0.35); transform: translateY(-1px); }
 .up-wshopcard__cover { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; overflow: hidden; border: 0; background: hsl(var(--muted)); cursor: pointer; }

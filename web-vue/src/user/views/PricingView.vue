@@ -42,11 +42,6 @@ function kindOf(item: PriceItem): 'chat' | 'image' | 'video' {
   return item.unit === 'token' ? 'chat' : 'image'
 }
 
-function iconFor(item: PriceItem): 'sparkles' | 'image' | 'video' {
-  const kind = kindOf(item)
-  return kind === 'image' ? 'image' : kind === 'video' ? 'video' : 'sparkles'
-}
-
 const filtered = computed(() => {
   const keyword = query.value.trim().toLowerCase()
   const list = items.value.filter((item) => {
@@ -412,7 +407,7 @@ watch(selectedGroupId, () => { void loadPricing() })
         >
           <header class="up-pricecard__head">
             <span class="up-pricecard__glyph" aria-hidden="true">
-              <UiIcon :name="iconFor(item)" :size="18" />
+              <ProviderIcon :icon="item.vendor_icon" :name="item.vendor || item.model" :size="32" />
             </span>
             <div class="up-pricecard__heading">
               <div class="up-modelname">
@@ -497,7 +492,7 @@ watch(selectedGroupId, () => { void loadPricing() })
             <tr v-for="item in filtered" :key="item.model" @click="openDetail(item)">
               <td>
                 <div class="up-pricetable__model">
-                  <span class="up-pricetable__glyph"><UiIcon :name="iconFor(item)" :size="15" /></span>
+                  <span class="up-pricetable__glyph"><ProviderIcon :icon="item.vendor_icon" :name="item.vendor || item.model" :size="26" /></span>
                   <div class="min-w-0">
                     <div class="up-modelname">
                       <p class="up-pricetable__name up-mono">{{ item.model }}</p>
@@ -540,7 +535,7 @@ watch(selectedGroupId, () => { void loadPricing() })
       <div v-if="detailItem" class="up-modeldetail">
         <div class="up-modeldetail__top">
           <span class="up-pricecard__glyph" aria-hidden="true">
-            <UiIcon :name="iconFor(detailItem)" :size="20" />
+            <ProviderIcon :icon="detailItem.vendor_icon" :name="detailItem.vendor || detailItem.model" :size="32" />
           </span>
           <div>
             <p class="up-modeldetail__vendor"><ProviderIcon :icon="detailItem.vendor_icon" :name="detailItem.vendor || '站点模型'" :size="18" /><span>{{ detailItem.vendor || '站点模型' }}</span></p>

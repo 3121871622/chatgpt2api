@@ -1,14 +1,17 @@
 """Creative workshop API: curated showcase + simple create flow (2.0.1)."""
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_admin, resolve_image_base_url
+from services.application_database import DEFAULT_DATA_DIR
 from services.content_filter import check_request
 from services.log_service import LoggedCall
 from services.protocol import openai_v1_image_edit, openai_v1_image_generations
@@ -55,8 +58,38 @@ class WorkshopGeneratePayload(BaseModel):
     quality: str = Field(default="auto", max_length=16)
 
 
+_COVER_NAME = re.compile(r"^[a-f0-9]{32}\.(?:jpg|jpeg|png|webp|gif)$")
+_COVER_MEDIA_TYPES = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
+
+    @router.get("/api/user/workshop/covers/{name}")
+    def user_workshop_cover(name: str, user: dict[str, Any] = Depends(require_portal_user)):
+        """Serve a localized workshop cover from the persistent data dir.
+
+        Covers live outside the image index/gallery: importing 2000+ showcase
+        images must not flood the user's generation gallery or rewrite
+        image_index.json for every preview.
+        """
+        if not _COVER_NAME.fullmatch(name):
+            raise HTTPException(status_code=404, detail={"error": "封面不存在"})
+        path = DEFAULT_DATA_DIR / "workshop_covers" / name
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail={"error": "封面不存在"})
+        ext = name.rsplit(".", 1)[-1].lower()
+        return FileResponse(
+            path,
+            media_type=_COVER_MEDIA_TYPES.get(ext, "application/octet-stream"),
+            headers={"Cache-Control": "private, max-age=86400"},
+        )
 
     @router.get("/api/user/workshop/items")
     def user_workshop_items(user: dict[str, Any] = Depends(require_portal_user)):

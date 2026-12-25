@@ -8,6 +8,24 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.0.4] 2026-12-26 02:55
+
+### Added — 创意工坊扩充至 2500+ 且封面全部本地可显示
+- 重建 `portal_workshop_items`：从 `yukkcat/image-prompts` 聚合源（7 个来源，1747 条）与 `jau123/nanobanana-trending-prompts`（1446 条）合并，按 normalized prompt 去重、逐张 HTTP 下载并校验为图片后，将 **2536 条**有效作品写入并替换旧的 276 条（旧坏图/重复/仅占位项一并删除）。
+- 所有 2536 个封面下载到持久目录 `/data/workshop_covers/<sha256[:32]>.<jpg|png|webp|gif>`，封面 URL 统一改用站内 `GET /api/user/workshop/covers/{name}`（cookie 鉴权 + `^[a-f0-9]{32}\.(jpg|jpeg|png|webp|gif)$` 文件名白名单 + `Cache-Control`），**0 条外链封面**；不写入 image_index / 用户画廊索引，避免 2536 条样图污染生成结果。
+- 旧 `images/...` 的 57 条图与旧隐藏 207 条并不保留：统一从新聚合源重建，来源/作者/标签/提示词/参考图/credit 链接都随条目保存（nbtp 额外保存 rank/likes/source_url 元数据在 params）。
+
+### Changed — 加载性能与模型供应商图标时序
+- `WorkshopView` 新增每页 24 条 + 「加载更多」，筛选变化自动归 24 条，避免 2500+ 卡片一次性渲染；卡片 `<img loading=lazy>` 保留，加载报错仍走 `@error` 占位。
+- 模型供应商图标改为 `/api/user/pricing` 与 `/api/user/workshop/items` 同批 `Promise.all` 获取后再渲染卡片，不再先显示空头像/首字母再补图标；`WorkshopCreateView` 的 7 个模型按钮继续用同一 `vendor_icon`（模型→供应商→本地图标）。
+- 修正模型广场“模型图标”未与供应商同步：原先卡片左上角、表格行与详情弹窗的大图标仍由 `iconFor(kind)` 按模型类型画通用图标（对话=sparkles / 图片=image / 视频=video）；现三处全部改为 `ProviderIcon(:icon="item.vendor_icon")`，显示供应商管理中为模型所属供应商配置的图标（当前启用9个模型→OpenAI 供应商图标）。供应商筛选、供应商行的小图标保持一致。
+- Edge 实测（2.0.4 最终）：页面 `2536` 条，首屏渲染 24 卡、20 个本地封面已加载、24 个 `.up-wshopcard__model` 供应商图标；点「加载更多」变 48 卡；详情 1202 字符提示词 → 创作页自动预填 1202 字符、7 个模型按钮 + 7 个供应商图标；模型广场9张卡片、卡片左上/供应商行/详情/表格均显示 OpenAI 供应商图标（naturalWidth=256），无 JS 异常、无横向溢出。
+
+### Verification — 2.0.4
+- 本地化导入日志：`candidates_deduped` 2818 → `valid_localized` **2536**（15.4s）→ `replaced_old 276 inserted 2536`；`/data/workshop_covers` 文件数 2536。导入前备份 DB `/root/qingmeng_before_workshop2500.sql.gz`（82,697,780B）。
+- `tests`：`npx tsc --noEmit`、`npm run build` 双入口通过；本版新增分页/图标时序/封面路由由实际浏览器与线上封面请求验证；此前全量 `pytest -q` 1268 passed/1 skipped，极验修复用例 5 passed。
+- 2026-12-26 03:05 CST 最终部署 `qingmeng/qingmeng-gpt:2.0.4` = `sha256:d9872fb9502f1bead76451ea2c8a8e2063e2d5990df000e742e2016c2c841031`；`/version=2.0.4`、healthy、ERROR/Traceback=0；备份 tag `2.0.3-pre-204-20261225-190547`，DB 快照 `/root/qingmeng_before_204.sql.gz`（84,147,836B）；已恢复 `email_verification_required=true`、邀请关闭，临时验收用户/会话/审计已清理。
+
 ## [2.0.3] 2026-12-26 02:37
 
 ### Fixed — 极验验证成功后登录仍报「请先完成行为验证」
