@@ -80,12 +80,17 @@
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'dots' }" @click="background = 'dots'">点阵</button>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'grid' }" @click="background = 'grid'">网格</button>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'plain' }" @click="background = 'plain'">空白</button>
+          <span class="up-field__hint">缩放</span>
+          <button type="button" class="up-btn up-btn--sm" aria-label="缩小画布" @click="setZoom(zoom - 0.25)">−</button>
+          <button type="button" class="up-btn up-btn--sm" aria-label="重置缩放" @click="setZoom(1)">{{ Math.round(zoom * 100) }}%</button>
+          <button type="button" class="up-btn up-btn--sm" aria-label="放大画布" @click="setZoom(zoom + 0.25)">＋</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
         </div>
-        <div v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ minHeight: `${canvasHeight}px` }" aria-label="提示词节点画布">
+        <div v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布">
+          <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <span class="up-kicker">PROMPT {{ index + 1 }}</span>
@@ -115,6 +120,7 @@
               <button type="button" class="up-btn up-btn--sm" @click="prepareAssistant(round.prompt)">让助手改写</button>
             </div>
           </article>
+          </div>
         </div>
       </section>
 
@@ -203,11 +209,13 @@ const assistantBusy = ref(false)
 const chatModel = ref('')
 const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
+const zoom = ref(1)
 const importInput = ref<HTMLInputElement | null>(null)
 
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 
 const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
+const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390)))
 function id(): string { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
 function loadArray<T>(key: string): T[] {
   try {
@@ -320,6 +328,10 @@ function newCanvas(): void {
   saveState()
 }
 
+function setZoom(value: number): void {
+  zoom.value = Math.min(2, Math.max(0.5, Math.round(value * 100) / 100))
+}
+
 function exportCanvas(): void {
   const payload = {
     format: 'qingmeng-workshop-canvas',
@@ -403,8 +415,8 @@ function onDrag(event: PointerEvent): void {
   if (!drag) return
   const round = rounds.value.find((r) => r.id === drag?.id)
   if (!round) return
-  round.x = Math.max(2, drag.ox + event.clientX - drag.sx)
-  round.y = Math.max(2, drag.oy + event.clientY - drag.sy)
+  round.x = Math.max(2, drag.ox + (event.clientX - drag.sx) / zoom.value)
+  round.y = Math.max(2, drag.oy + (event.clientY - drag.sy) / zoom.value)
 }
 function endDrag(): void {
   window.removeEventListener('pointermove', onDrag)
@@ -506,6 +518,7 @@ onBeforeUnmount(() => {
 .up-studio__toolspacer { flex: 1 1 auto; }
 .up-studio__file { display: none; }
 .up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
+.up-studiocanvas__inner { position: relative; transform-origin: top left; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }
 .up-canvasnode { position: absolute; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
