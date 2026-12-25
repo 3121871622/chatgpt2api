@@ -75,7 +75,17 @@
           <strong>画布还是空的</strong>
           <span>先在上方写一个提示词，点「生成新节点」；结果出来后可以拖动画布节点，也可以用结果图继续编辑。</span>
         </div>
-        <div v-else class="up-studiocanvas" :style="{ minHeight: `${canvasHeight}px` }" aria-label="提示词节点画布">
+        <div v-if="rounds.length" class="up-studio__canvastools">
+          <span class="up-field__hint">画布背景</span>
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'dots' }" @click="background = 'dots'">点阵</button>
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'grid' }" @click="background = 'grid'">网格</button>
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'plain' }" @click="background = 'plain'">空白</button>
+          <span class="up-studio__toolspacer"></span>
+          <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
+          <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
+          <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
+        </div>
+        <div v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ minHeight: `${canvasHeight}px` }" aria-label="提示词节点画布">
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <span class="up-kicker">PROMPT {{ index + 1 }}</span>
@@ -172,6 +182,7 @@ type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; promp
 
 const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
 const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
+const BG_KEY = 'qm_workshop_canvas_bg_v1'
 const route = useRoute()
 const pageError = ref('')
 const rounds = ref<CanvasRound[]>([])
@@ -191,6 +202,8 @@ const assistantError = ref('')
 const assistantBusy = ref(false)
 const chatModel = ref('')
 const draggedId = ref('')
+const background = ref<'dots' | 'grid' | 'plain'>('dots')
+const importInput = ref<HTMLInputElement | null>(null)
 
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 
@@ -206,6 +219,7 @@ function saveState(): void {
   try {
     localStorage.setItem(ROUNDS_KEY, JSON.stringify(rounds.value))
     localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)))
+    localStorage.setItem(BG_KEY, background.value)
   } catch { /* storage can be unavailable in private windows */ }
 }
 
@@ -214,6 +228,10 @@ function restoreState(): void {
     .filter((r) => r && typeof r.prompt === 'string')
     .map((r) => ({ ...r, images: Array.isArray(r.images) ? r.images : [], status: r.status === 'running' ? 'error' : r.status || 'error', error: r.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (r.error || ''), n: Number(r.n) || 1, x: Number(r.x) || 30, y: Number(r.y) || 30 }))
   chat.value = loadArray<ChatItem>(CHAT_KEY).filter((m) => m && (m.role === 'user' || m.role === 'assistant')).slice(-24)
+  try {
+    const bg = localStorage.getItem(BG_KEY)
+    if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
+  } catch { /* noop */ }
   if (rounds.value.some((r) => r.status === 'error')) saveState()
 }
 
@@ -300,6 +318,65 @@ function newCanvas(): void {
   assistantText.value = ''
   assistantError.value = ''
   saveState()
+}
+
+function exportCanvas(): void {
+  const payload = {
+    format: 'qingmeng-workshop-canvas',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    rounds: rounds.value,
+    chat: chat.value.slice(-24),
+  }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `qingmeng-canvas-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+
+async function importCanvas(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const parsed = JSON.parse(await file.text())
+    const rawRounds = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rounds) ? parsed.rounds : null)
+    if (!rawRounds) throw new Error('缺少 rounds 数组')
+    if ((rounds.value.length || chat.value.length) && !window.confirm('导入会替换当前画布节点和助手对话，继续吗？')) return
+    rounds.value = rawRounds
+      .filter((r: Partial<CanvasRound>) => r && typeof r.prompt === 'string')
+      .slice(0, 60)
+      .map((r: Partial<CanvasRound>) => ({
+        id: typeof r.id === 'string' && r.id ? r.id : id(),
+        prompt: String(r.prompt || ''),
+        model: String(r.model || 'gpt-image-2'),
+        n: Number(r.n) || 1,
+        size: String(r.size || ''),
+        quality: String(r.quality || 'auto'),
+        refUrl: String(r.refUrl || ''),
+        images: Array.isArray(r.images) ? r.images.filter((x: unknown) => typeof x === 'string') : [],
+        status: r.status === 'running' ? 'error' : (r.status === 'done' || r.status === 'error' ? r.status : 'error'),
+        error: r.status === 'running' ? '导入时这个节点正在生成，请点重试' : String(r.error || ''),
+        x: Number(r.x) || 30,
+        y: Number(r.y) || 30,
+      }))
+    const rawChat = Array.isArray(parsed?.chat) ? parsed.chat : []
+    chat.value = rawChat
+      .filter((m: ChatItem) => m && (m.role === 'user' || m.role === 'assistant'))
+      .slice(-24)
+      .map((m: ChatItem) => ({ id: typeof m.id === 'string' ? m.id : id(), role: m.role, content: String(m.content || ''), prompt: String(m.prompt || '') }))
+    newPrompt.value = ''
+    referenceUrl.value = ''
+    assistantError.value = ''
+    saveState()
+    toastSuccess(`已导入 ${rounds.value.length} 个节点`)
+  } catch (err) {
+    toastError(errorMessage(err, '画布文件无法解析'))
+  }
 }
 
 function absoluteUrl(url: string): string {
@@ -425,7 +502,12 @@ onBeforeUnmount(() => {
 .up-studiorref strong { color: hsl(var(--foreground)); }
 .up-studio__empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 44px 20px; color: hsl(var(--muted-foreground)); text-align: center; border: 1px dashed hsl(var(--border)); border-radius: 12px; margin-top: 14px; }
 .up-studio__empty strong { color: hsl(var(--foreground)); }
+.up-studio__canvastools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
+.up-studio__toolspacer { flex: 1 1 auto; }
+.up-studio__file { display: none; }
 .up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
+.up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
+.up-studiocanvas.is-bg-plain { background-image: none; }
 .up-canvasnode { position: absolute; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
 .up-canvasnode.is-running { border-color: hsl(var(--primary) / 0.5); }
 .up-canvasnode.is-error { border-color: hsl(var(--tone-warning-strong, 35 90% 45%) / 0.5); }

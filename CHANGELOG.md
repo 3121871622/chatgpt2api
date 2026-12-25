@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.5.3] 2026-12-26 05:03 — 无限画布导出/导入/背景（迁移继续）
+
+### Added — 无限画布基础能力补齐
+- 画布节点 ≥1 时显示工具条：背景切「点阵 / 网格 / 空白」；导出画布 JSON（format/version/exportedAt/rounds/chat）；导入画布 JSON。
+- 导入会校验 rounds 数组、过滤非字符串图片、最多 60 节点、恢复 chat；运行中的节点导入后标成可重试的 error；导入前确认会替换当前节点/对话。
+- 背景选择存 `localStorage` (`qm_workshop_canvas_bg_v1`)；导出文件下载为 `qingmeng-canvas-YYYY-MM-DDTHH-MM-SS.json`。
+- 无限画布仍缺：缩放/拖动画布/小地图、节点连线、撤销重做、框选多选、音频/视频节点、插件市场、素材资产库等；继续按 M4。
+
+### Verification — 2.5.3
+- Edge 实测 `/user/#/canvas`：种子 1 个节点后工具条显示点阵/网格/空白/导出画布/导入画布；点「网格」class 变 `is-bg-grid`；导出 blob 420 字节、`format=qingmeng-workshop-canvas`、rounds=1、文件名 `qingmeng-canvas-2026-12-25T21-06-12.json`；用另一个 JSON 导入后节点 prompt 变 `imported canvas prompt`、localStorage 同步、背景 `grid` 保留；无 JS 异常/控制台错误。
+- 部署：2026-12-26 05:05 CST `qingmeng-gpt:2.5.3`（`sha256:4627b23b7f86f71d7ccc57aa6183a52715a31803e4aa5a0ec2bc10227ab4f775`），`/version=2.5.3`、healthy；DB 快照 `/root/qingmeng_before_253.sql.gz`（84,023,045B）；备份 tag `qingmeng/qingmeng-gpt:2.5.3-pre-210-20261225-210520`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.5.2] 2026-12-26 04:52 — GenBox 编号批注 v1（迁移继续）
 
 ### Added — GenBox 精准改图可点图加编号批注
