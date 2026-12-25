@@ -1,0 +1,187 @@
+<template>
+  <div class="up-view up-genbox">
+    <PageHead eyebrow="GENBOX · MULTI-MODEL COMPARE" title="GenBox 创作台">
+      <template #actions>
+        <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
+      </template>
+      同一段提示词并排比较多个模型。GenBox 的独立菜单先迁移“多模型对比”；精准改图、扩图、版本对比、素材库等按功能矩阵继续迁入本菜单。
+    </PageHead>
+
+    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert">
+      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div>
+    </div>
+
+    <section class="up-card up-genbox__setup">
+      <div class="up-sectionhead">
+        <div><p class="up-kicker">ONE PROMPT · MANY MODELS</p><h2>提示词与对比模型</h2></div>
+        <span class="up-field__hint">使用当前账号余额计费，失败不扣费</span>
+      </div>
+      <label for="genbox-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
+      <textarea id="genbox-prompt" v-model="prompt" class="up-textarea up-genbox__prompt" rows="4" maxlength="50000" placeholder="输入同一段提示词，例如：清晨海边的玻璃小屋，暖色阳光，电影感，超清细节"></textarea>
+      <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 最多同时对比 4 个模型</p>
+      <div class="up-genbox__models" role="group" aria-label="选择对比模型">
+        <button v-for="m in imageModels" :key="m.model" type="button" class="up-genbox__model" :class="{ 'is-active': isSelected(m.model) }" :aria-pressed="isSelected(m.model)" :disabled="running" @click="toggleModel(m.model)">
+          <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
+          <span>{{ m.display_name || m.model }}</span>
+          <small>{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</small>
+          <UiIcon v-if="isSelected(m.model)" name="check" :size="15" />
+        </button>
+      </div>
+      <p v-if="!modelsLoaded" class="up-field__hint">正在读取可用图像模型…</p>
+      <p v-else-if="!imageModels.length" class="up-field__hint">当前分组暂无可用图像模型。</p>
+      <details class="up-genbox__advanced">
+        <summary>更多设置</summary>
+        <div class="up-genbox__advgrid">
+          <label>尺寸
+            <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select>
+          </label>
+          <label>每模型张数
+            <select v-model.number="count" class="up-input"><option :value="1">1 张</option><option :value="2">2 张</option></select>
+          </label>
+          <label>质量
+            <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
+          </label>
+        </div>
+      </details>
+      <div class="up-genbox__foot">
+        <span class="up-field__hint">已选 {{ selected.length }} 个模型</span>
+        <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !selected.length" @click="runCompare">
+          <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在并排对比…' : '开始并排对比' }}
+        </button>
+      </div>
+      <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
+    </section>
+
+    <section v-if="runs.length" class="up-genbox__results" aria-label="多模型对比结果">
+      <div class="up-genbox__resulthead"><p class="up-kicker">COMPARE RESULTS</p><h2>并排对比</h2></div>
+      <div class="up-genboxgrid">
+        <article v-for="run in runs" :key="run.model" class="up-card up-genboxcard" :class="`is-${run.status}`">
+          <header class="up-genboxcard__head">
+            <ProviderIcon :icon="vendorFor(run.model).icon" :name="run.model" :size="22" />
+            <div><strong>{{ vendorFor(run.model).name }}</strong><span class="up-mono">{{ run.model }}</span></div>
+          </header>
+          <div v-if="run.status === 'running'" class="up-genboxcard__wait"><UiIcon name="loader" :size="20" /><span>生成中…</span></div>
+          <div v-else-if="run.status === 'error'" class="up-genboxcard__error">{{ run.error }}</div>
+          <div v-else class="up-genboxcard__images">
+            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a></figcaption></figure>
+          </div>
+          <footer class="up-genboxcard__foot">
+            <span class="up-field__hint">{{ run.status === 'done' ? `用时 ${(run.ms / 1000).toFixed(1)}s` : run.status === 'running' ? '等待结果' : '本次失败' }}</span>
+            <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="rerun(run)">重新生成</button>
+          </footer>
+        </article>
+      </div>
+    </section>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import PageHead from '../components/PageHead.vue'
+import ProviderIcon from '../components/ProviderIcon.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { billingApi, errorMessage, workshopApi } from '../api'
+import { formatMoney } from '../format'
+import type { PriceItem } from '../types'
+
+type CompareRun = { model: string; status: 'running' | 'done' | 'error'; images: string[]; error: string; ms: number }
+const MAX_COMPARE = 4
+const prompt = ref('')
+const size = ref('')
+const count = ref(1)
+const quality = ref('auto')
+const imageModels = ref<PriceItem[]>([])
+const selected = ref<string[]>([])
+const modelsLoaded = ref(false)
+const modelsError = ref('')
+const error = ref('')
+const runs = ref<CompareRun[]>([])
+const running = computed(() => runs.value.some((run) => run.status === 'running'))
+const byModel = computed(() => Object.fromEntries(imageModels.value.map((item) => [item.model, item])))
+
+function isSelected(model: string): boolean { return selected.value.includes(model) }
+function toggleModel(model: string): void {
+  if (isSelected(model)) selected.value = selected.value.filter((item) => item !== model)
+  else if (selected.value.length < MAX_COMPARE) selected.value = [...selected.value, model]
+  else error.value = `最多同时对比 ${MAX_COMPARE} 个模型，请先取消一个`
+}
+function vendorFor(model: string): { icon: string; name: string } {
+  const item = byModel.value[model]
+  return { icon: item?.vendor_icon || '', name: item?.vendor || item?.display_name || model }
+}
+async function runOne(run: CompareRun, text: string): Promise<void> {
+  run.status = 'running'
+  run.error = ''
+  run.images = []
+  const started = performance.now()
+  try {
+    const result = await workshopApi.generate({ prompt: text, model: run.model, n: count.value, size: size.value || null, quality: quality.value })
+    run.images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!run.images.length) {
+      run.status = 'error'
+      run.error = result.message || '生成完成，但没有返回图片'
+    } else run.status = 'done'
+  } catch (err) {
+    run.status = 'error'
+    run.error = errorMessage(err, '生成失败，请稍后重试')
+  } finally {
+    run.ms = Math.round(performance.now() - started)
+  }
+}
+
+async function runCompare(): Promise<void> {
+  if (running.value) return
+  const text = prompt.value.trim()
+  if (!text) { error.value = '请输入提示词'; return }
+  if (!selected.value.length) { error.value = '请至少选择一个模型'; return }
+  error.value = ''
+  runs.value = selected.value.map((model) => ({ model, status: 'running', images: [], error: '', ms: 0 }))
+  await Promise.all(runs.value.map((run) => runOne(run, text)))
+}
+
+async function rerun(run: CompareRun): Promise<void> {
+  if (running.value || !prompt.value.trim()) return
+  await runOne(run, prompt.value.trim())
+}
+
+onMounted(async () => {
+  try {
+    const result = await billingApi.pricing()
+    imageModels.value = (result.items || []).filter((item) => item.kind === 'image')
+    if (imageModels.value.length) selected.value = imageModels.value.slice(0, Math.min(2, imageModels.value.length)).map((item) => item.model)
+    modelsLoaded.value = true
+  } catch (err) {
+    modelsError.value = errorMessage(err, '模型列表加载失败，请稍后重试')
+  }
+})
+</script>
+
+<style scoped>
+.up-genbox__setup { padding: 18px; display: flex; flex-direction: column; gap: 9px; }
+.up-genbox__prompt { resize: vertical; }
+.up-genbox__models { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
+.up-genbox__model { display: flex; align-items: center; gap: 7px; text-align: left; border: 1px solid hsl(var(--border)); border-radius: 9px; background: transparent; color: hsl(var(--foreground)); padding: 8px 9px; cursor: pointer; font-size: 12px; }
+.up-genbox__model small { color: hsl(var(--muted-foreground)); margin-left: auto; white-space: nowrap; }
+.up-genbox__model.is-active { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.08); }
+.up-genbox__model:disabled { cursor: not-allowed; opacity: .65; }
+.up-genbox__advanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-genbox__advgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.up-genbox__advgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-genbox__foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.up-genbox__results { margin-top: 16px; }
+.up-genbox__resulthead { margin-bottom: 8px; }
+.up-genbox__resulthead h2 { margin: 2px 0 0; }
+.up-genboxgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; align-items: start; }
+.up-genboxcard { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+.up-genboxcard__head { display: flex; align-items: center; gap: 8px; }
+.up-genboxcard__head div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.up-genboxcard__head strong { font-size: 13px; }
+.up-genboxcard__head span { font-size: 11px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
+.up-genboxcard__wait { display: flex; align-items: center; justify-content: center; gap: 8px; min-height: 190px; color: hsl(var(--primary)); }
+.up-genboxcard__error { padding: 20px 0; color: hsl(var(--tone-error-strong, 0 70% 45%)); font-size: 12px; overflow-wrap: anywhere; }
+.up-genboxcard__images { display: grid; gap: 6px; }
+.up-genboxcard__images img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 7px; background: hsl(var(--muted)); }
+.up-genboxcard__images figcaption { margin-top: 2px; font-size: 11px; text-align: right; }
+.up-genboxcard__foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+@media (max-width: 640px) { .up-genbox__advgrid { grid-template-columns: 1fr; } .up-genbox__foot { align-items: flex-start; flex-direction: column; } }
+</style>

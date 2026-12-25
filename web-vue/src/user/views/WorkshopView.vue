@@ -15,8 +15,8 @@
         <RouterLink to="/workshop/create" class="up-btn up-btn--primary">
           <UiIcon name="sparkles" :size="15" />自由创作
         </RouterLink>
-        <RouterLink to="/workshop/studio" class="up-btn">
-          <UiIcon name="dashboard" :size="15" />画布 · 助手
+        <RouterLink to="/canvas" class="up-btn">
+          <UiIcon name="dashboard" :size="15" />无限画布
         </RouterLink>
       </template>
       从喜欢的作品开始，一键复制提示词或带入模型参数开始创作；工坊作品由管理员策展。

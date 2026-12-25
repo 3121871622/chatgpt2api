@@ -4,7 +4,7 @@
       <template #actions>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
       </template>
-      简单模式：提示词已为你填好；图片编辑作品需先上传参考图，选模型后点「生成」。想连续编辑或让助手优化提示词，请到「画布 · 助手」。
+      简单模式：提示词已为你填好；图片编辑作品需先上传参考图，选模型后点「生成」。想连续编辑请到「无限画布」，对话创作请到「Klong 智能体工作台」。
     </PageHead>
 
     <div v-if="fromError" class="up-alert up-alert--warning up-mb16" role="status">

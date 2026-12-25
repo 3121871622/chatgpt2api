@@ -1,0 +1,208 @@
+<template>
+  <div class="up-view up-klong">
+    <PageHead eyebrow="KLONG · AGENT STUDIO" title="Klong 智能体工作台">
+      <template #actions>
+        <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
+      </template>
+      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。独立菜单先迁移 Agent 对话→绘画；图像全套、视频、提示词画廊和 Agent Skills 继续迁入本菜单。
+    </PageHead>
+
+    <div class="up-klong__grid">
+      <section class="up-card up-klong__chat">
+        <div class="up-klong__chattop">
+          <div><p class="up-kicker">AGENT CHAT · IMAGE</p><h2>对话绘画</h2></div>
+          <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
+        </div>
+        <div v-if="!messages.length" class="up-klong__empty">
+          <UiIcon name="sparkles" :size="30" />
+          <strong>告诉 Agent 你想画什么</strong>
+          <p>例如「雨夜霓虹街头的橘猫，电影感竖版」；也可以让它把上一轮画面改成另一种风格。</p>
+          <div class="up-klong__ideas">
+            <button v-for="idea in ideas" :key="idea" type="button" class="up-btn up-btn--sm" @click="draft = idea">{{ idea }}</button>
+          </div>
+        </div>
+        <div v-else class="up-klong__log">
+          <article v-for="message in messages" :key="message.id" class="up-klongmsg" :class="`is-${message.role}`">
+            <span class="up-klongmsg__role">{{ message.role === 'user' ? '你' : 'Klong Agent' }}</span>
+            <p class="up-klongmsg__text">{{ message.content }}</p>
+            <pre v-if="message.prompt" class="up-klongmsg__prompt">{{ message.prompt }}</pre>
+            <div v-if="message.role === 'assistant' && message.prompt" class="up-klongmsg__actions">
+              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="message.generating || !imageModel || message.status === 'running'" @click="generate(message)">
+                <UiIcon :name="message.generating ? 'loader' : 'image'" :size="14" />{{ message.generating ? '生成中…' : (message.images?.length ? '再生成一张' : '生成图片') }}
+              </button>
+              <button type="button" class="up-btn up-btn--sm" @click="askChange(message)">让 Agent 修改</button>
+            </div>
+            <div v-if="message.generating" class="up-klongmsg__wait"><UiIcon name="loader" :size="18" /><span>正在生成图片，通常需要几十秒…</span></div>
+            <div v-else-if="message.error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ message.error }}</div></div>
+            <div v-else-if="message.images?.length" class="up-klongmsg__images">
+              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a></figcaption></figure>
+            </div>
+          </article>
+        </div>
+        <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
+        <form class="up-klong__form" @submit.prevent="send">
+          <label for="klong-input">和 Agent 说你想画什么</label>
+          <textarea id="klong-input" v-model="draft" class="up-textarea" rows="3" maxlength="4000" placeholder="描述想法，或说怎么修改上一张画面" @keydown.enter.exact.prevent="send"></textarea>
+          <div class="up-klong__sendrow">
+            <span class="up-field__hint">Enter 发送 · Shift+Enter 换行 · 点「生成图片」才扣费</span>
+            <button type="submit" class="up-btn up-btn--primary" :disabled="busy || !draft.trim() || !chatModel"><UiIcon :name="busy ? 'loader' : 'sparkles'" :size="15" />{{ busy ? 'Agent 正在思考…' : '发送' }}</button>
+          </div>
+        </form>
+      </section>
+
+      <aside class="up-card up-klong__settings" aria-label="Klong 模型设置">
+        <p class="up-kicker">MODEL SETTINGS</p>
+        <h2>生成设置</h2>
+        <label>Agent 文本模型
+          <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+        </label>
+        <label>绘画模型
+          <select v-model="imageModel" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+        </label>
+        <div class="up-klong__options">
+          <label>尺寸 <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select></label>
+          <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
+        </div>
+        <p class="up-field__hint">Agent 只负责理解和改写提示词；点击「生成图片」后才会调用图像模型并按当前账号钱包计费。</p>
+        <p v-if="modelsError" class="up-klong__err">{{ modelsError }}</p>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import PageHead from '../components/PageHead.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { billingApi, errorMessage, workshopApi } from '../api'
+import { toastSuccess } from '../toast'
+import type { PriceItem } from '../types'
+
+type KlongMessage = {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  prompt: string
+  images: string[]
+  error: string
+  generating: boolean
+  status?: 'running' | 'error'
+}
+
+const KEY = 'qm_klong_agent_chat_v1'
+const ideas = ['雨夜霓虹街头的橘猫，电影感竖版', '用等距视角画一台透明外壳的复古相机', '给上一轮画面换成水彩插画风格，保留构图']
+const messages = ref<KlongMessage[]>([])
+const draft = ref('')
+const error = ref('')
+const modelsError = ref('')
+const busy = ref(false)
+const imageModels = ref<PriceItem[]>([])
+const chatModels = ref<PriceItem[]>([])
+const imageModel = ref('')
+const chatModel = ref('')
+const size = ref('')
+const quality = ref('auto')
+const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }
+function restore(): void {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(KEY) || '[]')
+    messages.value = Array.isArray(parsed)
+      ? parsed.filter((m) => m && (m.role === 'user' || m.role === 'assistant')).map((m) => ({ ...m, images: Array.isArray(m.images) ? m.images : [], prompt: m.prompt || '', content: m.content || '', error: '', generating: false }))
+      : []
+  } catch { messages.value = [] }
+}
+
+async function loadModels(): Promise<void> {
+  try {
+    const result = await billingApi.pricing()
+    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
+    chatModels.value = (result.items || []).filter((m) => m.kind !== 'image' && m.kind !== 'video')
+    imageModel.value = imageModels.value[0]?.model || ''
+    chatModel.value = chatModels.value.find((m) => m.model !== 'auto')?.model || chatModels.value[0]?.model || 'gpt-6'
+  } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
+}
+
+async function send(): Promise<void> {
+  const text = draft.value.trim()
+  if (!text || busy.value || !chatModel.value) return
+  const history = messages.value.slice(-8).map((m) => ({ role: m.role, content: m.role === 'assistant' && m.prompt ? `${m.content}\n\n【上一轮提示词】\n${m.prompt}` : m.content }))
+  const user: KlongMessage = { id: id(), role: 'user', content: text, prompt: '', images: [], error: '', generating: false }
+  messages.value.push(user)
+  draft.value = ''
+  error.value = ''
+  busy.value = true
+  try {
+    const result = await workshopApi.assistant({ message: text, model: chatModel.value, history })
+    messages.value.push({ id: id(), role: 'assistant', content: result.reply || '已整理完成。', prompt: result.prompt || '', images: [], error: '', generating: false })
+    if (!result.prompt) error.value = 'Agent 这次没有给出绘画提示词，可以继续让它「整理成提示词」。'
+  } catch (err) {
+    messages.value = messages.value.filter((m) => m.id !== user.id)
+    draft.value = text
+    error.value = errorMessage(err, 'Agent 暂时不可用，请稍后重试')
+  } finally { busy.value = false; save() }
+}
+
+async function generate(message: KlongMessage): Promise<void> {
+  if (message.generating || !imageModel.value || !message.prompt) return
+  message.generating = true
+  message.error = ''
+  try {
+    const result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: 1, size: size.value || null, quality: quality.value })
+    message.images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!message.images.length) message.error = result.message || '生成完成，但没有返回图片'
+    else toastSuccess('Agent 已生成图片')
+  } catch (err) { message.error = errorMessage(err, '生成失败，请稍后重试') }
+  finally { message.generating = false; save() }
+}
+
+function askChange(message: KlongMessage): void {
+  draft.value = `请帮我修改上一轮画面：${message.prompt || message.content}\n\n我的修改要求：`
+  document.getElementById('klong-input')?.focus()
+}
+
+function clearChat(): void {
+  if (messages.value.length && !window.confirm('清空 Klong Agent 对话吗？')) return
+  messages.value = []
+  error.value = ''
+  save()
+}
+
+watch(messages, save, { deep: true })
+onMounted(async () => { restore(); await loadModels() })
+onBeforeUnmount(save)
+</script>
+
+<style scoped>
+.up-klong__grid { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 14px; align-items: start; }
+.up-klong__chat { padding: 16px; display: flex; flex-direction: column; gap: 10px; min-height: 520px; }
+.up-klong__chattop { display: flex; justify-content: space-between; align-items: center; }
+.up-klong__chattop h2 { margin: 2px 0 0; }
+.up-klong__empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 32px 12px; color: hsl(var(--muted-foreground)); }
+.up-klong__empty strong { color: hsl(var(--foreground)); font-size: 16px; }
+.up-klong__empty p { margin: 0; font-size: 12px; }
+.up-klong__ideas { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 5px; }
+.up-klong__log { display: flex; flex-direction: column; gap: 8px; max-height: 620px; overflow: auto; padding-right: 2px; }
+.up-klongmsg { border: 1px solid hsl(var(--border)); border-radius: 9px; padding: 9px 11px; }
+.up-klongmsg.is-user { background: hsl(var(--primary) / 0.06); margin-left: 12%; }
+.up-klongmsg.is-assistant { margin-right: 5%; }
+.up-klongmsg__role { font-size: 10px; letter-spacing: .08em; color: hsl(var(--muted-foreground)); text-transform: uppercase; }
+.up-klongmsg__text { margin: 3px 0 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
+.up-klongmsg__prompt { margin: 6px 0 0; padding: 7px; border-radius: 6px; background: hsl(var(--muted) / 0.6); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 145px; overflow: auto; }
+.up-klongmsg__actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; }
+.up-klongmsg__wait { display: flex; align-items: center; gap: 7px; color: hsl(var(--primary)); font-size: 12px; margin-top: 7px; }
+.up-klongmsg__images { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 7px; margin-top: 7px; }
+.up-klongmsg__images figure { margin: 0; }
+.up-klongmsg__images img { width: 100%; max-height: 420px; object-fit: contain; border-radius: 7px; background: hsl(var(--muted)); }
+.up-klongmsg__images figcaption { text-align: right; font-size: 11px; }
+.up-klong__form { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid hsl(var(--border)); padding-top: 9px; }
+.up-klong__form label { font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-klong__sendrow { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.up-klong__settings { padding: 16px; display: flex; flex-direction: column; gap: 8px; }
+.up-klong__settings h2 { margin: 2px 0 5px; }
+.up-klong__settings label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-klong__options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.up-klong__err { color: hsl(var(--tone-warning-strong, 35 90% 45%)); font-size: 12px; }
+@media (max-width: 1000px) { .up-klong__grid { grid-template-columns: 1fr; } }
+</style>

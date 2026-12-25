@@ -8,6 +8,26 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.2.0] 2026-12-26 04:00 — 三独立创作菜单 M1（迁移进行中）
+
+### Added — 独立菜单与首个可运行切片
+- 三套独立菜单不再合在一个页面：
+  - **GenBox 创作台** `/user/#/genbox`（顶部菜单 `GenBox`，新 `GenBoxView`）
+  - **Klong 智能体工作台** `/user/#/klong`（顶部菜单 `Klong`，新 `KlongView`）
+  - **无限画布** `/user/#/canvas`（顶部菜单 `无限画布`；2.1.0 的 `/workshop/studio` 保留别名跳转）
+- **GenBox 菜单**：已迁移 GenBox 的首个核心切片——同一提示词多模型并排对比：2–4 个图像模型复选、每个模型独立生成/失败/耗时、图片结果、重新生成；复用 `billingApi.pricing` 的供应商图标与价格和 `workshopApi.generate` 的 `LoggedCall` 计费。精准改图/扩图/版本对比/素材库仍未迁入，属“迁移进行中”，不是全量完成。
+- **Klong 菜单**：已迁移 Agent 对话→图像生成第一切片：文本模型对话（`/api/user/workshop/assistant`）、对话历史带上上一轮提示词、每条助手 prompt 有「生成图片 / 再生成一张 / 让 Agent 修改」、可选图像模型/尺寸/质量；同样用户显式点「生成图片」后才调用图像模型并计费。全系图像、视频、提示词画廊、Skills/CLI 仍未迁入。
+- **无限画布**：2.1.0 的画布节点/参考图继续编辑/画布助手迁到独立 `/canvas` 菜单，标题改为「无限画布」；GenBox/Klong 不再混在此页的入口。完整节点连线/插件/资产/音频等按 blueprint 继续。
+- 蓝图文档 `docs/creative-suite-migration-blueprint.md`：M0 已完成，M1 本版开始。三套菜单分别路由、分别导航、分别视图；不共享一个页面，仅共享用户登录/钱包/任务/存储基础设施。
+
+### Status — 尚未完成
+- GenBox 的精准改图批注、扩图、版本对比、抠图、媒体库、视频等；Klong 的图像全套、视频、提示词画廊、Agent Skills；无限画布的全量画布/节点/插件/素材。以上均未标记完成，继续按 M2–M4 迁移。
+
+### Verification — 2.2.0
+- 真实浏览器（Edge）：顶部导航可见 `GenBox`、`Klong`、`无限画布`；`/user/#/genbox` 7 个模型、默认选 2 个，并排对比 → 2 个卡片 `is-done`、2 张图片 `naturalWidth>0`、0 error；`/user/#/klong` Agent 对话回复并给出 206 字提示词 → 点「生成图片」后 1 张图片且加载成功（`loaded=1`）；`/user/#/canvas` 标题为「无限画布」、7 个模型按钮；无 JS 异常、无控制台错误、无横向溢出。
+- 初测发现 Klong 的等待条件会被"尺寸/质量"option 提前满足（页面尚未载入模型）；更正等待 `chatModel/imageModel` 值后完成全流程。属于验收脚本问题，不是页面缺陷。
+- 部署：2026-12-26 04:02 CST `qingmeng-gpt:2.2.0`（`sha256:a9f2450f3179c1bd5d5aad5748b77b0e1d57c08a9640eec348e3cbd8101e6f6c`），`/version=2.2.0`、healthy；DB 快照 `/root/qingmeng_before_220.sql.gz`（84,089,295B）；备份 tag `qingmeng/qingmeng-gpt:2.2.0-pre-210-20261225-200222`。验收临时用户/会话/6 条计费记录已清理，`email_verification_required` 已恢复 true。
+
 ## [2.1.0] 2026-12-26 03:38
 
 ### Added — 画布 P1 + 对话创意助手

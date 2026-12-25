@@ -1,6 +1,6 @@
 <template>
   <div class="up-view up-studio">
-    <PageHead eyebrow="CREATIVE STUDIO · BETA" title="画布与创意助手">
+    <PageHead eyebrow="INFINITE CANVAS · BETA" title="无限画布">
       <template #actions>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
         <button type="button" class="up-btn" @click="newCanvas"><UiIcon name="plus" :size="15" />新画布</button>
