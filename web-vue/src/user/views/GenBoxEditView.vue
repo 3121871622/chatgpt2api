@@ -15,8 +15,19 @@
       <section class="up-card up-genboxedit__form">
         <div class="up-sectionhead"><div><p class="up-kicker">SOURCE IMAGE</p><h2>底图与修改要求</h2></div><span class="up-field__hint">单张图片 ≤50MB</span></div>
         <div class="up-genboxedit__drop" :class="{ 'is-annotating': annotationMode }" @click="addAnnotation">
-          <div v-if="sourcePreview" class="up-genboxedit__stage">
+          <div v-if="sourcePreview" class="up-genboxedit__stage" :class="{ 'is-drawing': annotationMode && drawTool !== 'pin' }" @pointerdown="startShape" @pointermove="moveShape" @pointerup="endShape" @pointercancel="endShape">
             <img :src="sourcePreview" alt="待修改的底图" />
+            <svg v-if="allShapes.length" class="up-genboxedit__shapes" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+              <defs>
+                <marker id="genbox-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#e11d48" /></marker>
+              </defs>
+              <template v-for="shape in allShapes" :key="shape.id">
+                <rect v-if="shape.type === 'rect'" :x="Math.min(shape.x1, shape.x2)" :y="Math.min(shape.y1, shape.y2)" :width="Math.abs(shape.x2 - shape.x1)" :height="Math.abs(shape.y2 - shape.y1)" />
+                <ellipse v-else-if="shape.type === 'ellipse'" :cx="(shape.x1 + shape.x2) / 2" :cy="(shape.y1 + shape.y2) / 2" :rx="Math.abs(shape.x2 - shape.x1) / 2" :ry="Math.abs(shape.y2 - shape.y1) / 2" />
+                <line v-else-if="shape.type === 'arrow'" :x1="shape.x1" :y1="shape.y1" :x2="shape.x2" :y2="shape.y2" marker-end="url(#genbox-arrow)" />
+                <polyline v-else :points="(shape.points || []).map((p) => `${p[0]},${p[1]}`).join(' ')" />
+              </template>
+            </svg>
             <div v-if="annotations.length" class="up-genboxedit__pins" aria-hidden="true">
               <span v-for="(annotation, index) in annotations" :key="annotation.id" :style="{ left: `${annotation.x}%`, top: `${annotation.y}%` }">{{ index + 1 }}</span>
             </div>
@@ -26,16 +37,20 @@
         <div class="up-genboxedit__pickrow">
           <label class="up-btn up-btn--sm up-genboxedit__pick" for="genbox-edit-file"><UiIcon name="image" :size="14" />选择底图</label>
           <input id="genbox-edit-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-genboxedit__file" @change="pickFile" />
-          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': annotationMode }" :disabled="!sourcePreview" @click.stop="annotationMode = !annotationMode"><UiIcon name="plus" :size="14" />{{ annotationMode ? '退出批注' : '编号批注' }}</button>
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': annotationMode }" :disabled="!sourcePreview" @click.stop="toggleAnnotation"><UiIcon name="plus" :size="14" />{{ annotationMode ? '退出批注' : '开启批注' }}</button>
           <span class="up-field__hint">{{ sourceName || (sourceUrl ? '当前底图来自上一张结果' : '支持 PNG / JPG / WebP / GIF') }}</span>
         </div>
-        <div v-if="annotations.length" class="up-genboxedit__annotationlist">
+        <div v-if="annotationMode" class="up-genboxedit__tools">
+          <button v-for="tool in drawTools" :key="tool.id" type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': drawTool === tool.id }" @click.stop="drawTool = tool.id">{{ tool.label }}</button>
+        </div>
+        <div v-if="annotations.length || shapes.length" class="up-genboxedit__annotationlist">
           <div v-for="(annotation, index) in annotations" :key="annotation.id" class="up-genboxedit__annotationrow">
             <span class="up-genboxedit__pin">{{ index + 1 }}</span>
             <input v-model="annotation.text" class="up-input" maxlength="240" :placeholder="`第 ${index + 1} 处要怎么改？`" />
             <button type="button" class="up-linkbtn" @click="removeAnnotation(annotation.id)">移除</button>
           </div>
-          <button type="button" class="up-linkbtn" @click="annotations = []">清除全部批注</button>
+          <p v-if="shapes.length" class="up-field__hint">图形批注 {{ shapes.length }} 个（红框/椭圆/箭头/笔迹会一起发给模型）</p>
+          <button type="button" class="up-linkbtn" @click="clearMarks">清除全部批注</button>
         </div>
         <div class="up-genboxedit__prompthead">
           <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
@@ -100,6 +115,13 @@ import type { PriceItem } from '../types'
 
 type EditVersion = { id: string; before: string; after: string; prompt: string; model: string; at: number }
 type Annotation = { id: string; x: number; y: number; text: string }
+type ShapeType = 'rect' | 'ellipse' | 'arrow' | 'brush'
+type DrawTool = 'pin' | ShapeType
+type DrawShape = { id: string; type: ShapeType; x1: number; y1: number; x2: number; y2: number; points?: number[][] }
+const drawTools: { id: DrawTool; label: string }[] = [
+  { id: 'pin', label: '编号' }, { id: 'rect', label: '矩形' }, { id: 'ellipse', label: '椭圆' },
+  { id: 'arrow', label: '箭头' }, { id: 'brush', label: '画笔' },
+]
 const imageModels = ref<PriceItem[]>([])
 const modelsError = ref('')
 const model = ref('')
@@ -119,6 +141,10 @@ const running = ref(false)
 const error = ref('')
 const annotations = ref<Annotation[]>([])
 const annotationMode = ref(false)
+const drawTool = ref<DrawTool>('pin')
+const shapes = ref<DrawShape[]>([])
+const draftShape = ref<DrawShape | null>(null)
+const allShapes = computed(() => draftShape.value ? [...shapes.value, draftShape.value] : shapes.value)
 const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
 const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 
@@ -136,6 +162,8 @@ function pickFile(event: Event): void {
   createdObjectUrls.add(sourceObjectUrl.value)
   sourcePreview.value = sourceObjectUrl.value
   annotations.value = []
+  shapes.value = []
+  draftShape.value = null
   annotationMode.value = false
   error.value = ''
 }
@@ -147,12 +175,14 @@ function useAsSource(url: string): void {
   sourceName.value = '来自上一个改图结果'
   prompt.value = ''
   annotations.value = []
+  shapes.value = []
+  draftShape.value = null
   annotationMode.value = false
   document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   document.getElementById('genbox-edit-prompt')?.focus()
 }
 function addAnnotation(event: MouseEvent): void {
-  if (!annotationMode.value) return
+  if (!annotationMode.value || drawTool.value !== 'pin') return
   const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
   if (!img || !img.naturalWidth) return
   const rect = img.getBoundingClientRect()
@@ -167,6 +197,63 @@ function addAnnotation(event: MouseEvent): void {
 }
 function removeAnnotation(annotationId: string): void {
   annotations.value = annotations.value.filter((item) => item.id !== annotationId)
+}
+function toggleAnnotation(): void {
+  annotationMode.value = !annotationMode.value
+  if (annotationMode.value) drawTool.value = 'pin'
+  draftShape.value = null
+}
+function clearMarks(): void {
+  annotations.value = []
+  shapes.value = []
+  draftShape.value = null
+}
+function normalizedPoint(event: PointerEvent | MouseEvent): { x: number; y: number } | null {
+  const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
+  if (!img || !img.naturalWidth) return null
+  const rect = img.getBoundingClientRect()
+  if (!rect.width || !rect.height) return null
+  return {
+    x: Math.round(Math.min(100, Math.max(0, ((event.clientX - rect.left) / rect.width) * 100)) * 10) / 10,
+    y: Math.round(Math.min(100, Math.max(0, ((event.clientY - rect.top) / rect.height) * 100)) * 10) / 10,
+  }
+}
+function startShape(event: PointerEvent): void {
+  if (!annotationMode.value || drawTool.value === 'pin' || event.button !== 0) return
+  const point = normalizedPoint(event)
+  if (!point) return
+  event.preventDefault()
+  const tool = drawTool.value
+  draftShape.value = {
+    id: uid(), type: tool, x1: point.x, y1: point.y, x2: point.x, y2: point.y,
+    ...(tool === 'brush' ? { points: [[point.x, point.y]] } : {}),
+  }
+  try { (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId) } catch { /* synthetic pointer or unsupported */ }
+}
+function moveShape(event: PointerEvent): void {
+  const shape = draftShape.value
+  if (!shape) return
+  const point = normalizedPoint(event)
+  if (!point) return
+  if (shape.type === 'brush') {
+    const points = shape.points || (shape.points = [])
+    const last = points[points.length - 1]
+    if (!last || Math.hypot(point.x - last[0], point.y - last[1]) > 0.45) points.push([point.x, point.y])
+  } else {
+    shape.x2 = point.x
+    shape.y2 = point.y
+  }
+}
+function endShape(event: PointerEvent): void {
+  const shape = draftShape.value
+  if (!shape) return
+  if (shape.type === 'brush') {
+    if ((shape.points || []).length > 1) shapes.value.push(shape)
+  } else if (Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1) > 1.2) {
+    shapes.value.push(shape)
+  }
+  draftShape.value = null
+  try { (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId) } catch { /* noop */ }
 }
 async function annotatedFile(): Promise<File | null> {
   const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
@@ -195,6 +282,50 @@ async function annotatedFile(): Promise<File | null> {
     ctx.font = `bold ${Math.round(r * 1.2)}px sans-serif`
     ctx.fillText(String(index + 1), x, y + 1)
   })
+  const line = Math.max(4, Math.round(Math.min(canvas.width, canvas.height) * 0.007))
+  ctx.save()
+  ctx.strokeStyle = '#e11d48'
+  ctx.fillStyle = '#e11d48'
+  ctx.lineWidth = line
+  ctx.lineJoin = 'round'
+  ctx.lineCap = 'round'
+  for (const shape of shapes.value) {
+    const x1 = (shape.x1 / 100) * canvas.width
+    const y1 = (shape.y1 / 100) * canvas.height
+    const x2 = (shape.x2 / 100) * canvas.width
+    const y2 = (shape.y2 / 100) * canvas.height
+    if (shape.type === 'rect') {
+      if (Math.abs(x2 - x1) < 2 || Math.abs(y2 - y1) < 2) continue
+      ctx.strokeRect(Math.min(x1, x2), Math.min(y1, y2), Math.abs(x2 - x1), Math.abs(y2 - y1))
+    } else if (shape.type === 'ellipse') {
+      ctx.beginPath()
+      ctx.ellipse((x1 + x2) / 2, (y1 + y2) / 2, Math.abs(x2 - x1) / 2, Math.abs(y2 - y1) / 2, 0, 0, Math.PI * 2)
+      ctx.stroke()
+    } else if (shape.type === 'arrow') {
+      const angle = Math.atan2(y2 - y1, x2 - x1)
+      const head = Math.max(line * 3, 14)
+      ctx.beginPath()
+      ctx.moveTo(x1, y1)
+      ctx.lineTo(x2, y2)
+      ctx.stroke()
+      ctx.beginPath()
+      ctx.moveTo(x2, y2)
+      ctx.lineTo(x2 - head * Math.cos(angle - 0.45), y2 - head * Math.sin(angle - 0.45))
+      ctx.lineTo(x2 - head * Math.cos(angle + 0.45), y2 - head * Math.sin(angle + 0.45))
+      ctx.closePath()
+      ctx.fill()
+    } else if ((shape.points || []).length > 1) {
+      ctx.beginPath()
+      ;(shape.points || []).forEach((point, index) => {
+        const px = (point[0] / 100) * canvas.width
+        const py = (point[1] / 100) * canvas.height
+        if (index === 0) ctx.moveTo(px, py)
+        else ctx.lineTo(px, py)
+      })
+      ctx.stroke()
+    }
+  }
+  ctx.restore()
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
   return blob ? new File([blob], 'genbox-annotated.png', { type: 'image/png' }) : null
 }
@@ -212,13 +343,15 @@ async function generate(): Promise<void> {
   running.value = true
   error.value = ''
   try {
-    const annotationNotes = annotations.value.length
-      ? '\n\n请优先按图片中红色编号标出的位置修改：\n' + annotations.value.map((item, index) => `${index + 1}. ${item.text.trim() || '按该位置调整画面'}`).join('\n')
+    const numberedNotes = annotations.value.map((item, index) => `${index + 1}. ${item.text.trim() || '按该位置调整画面'}`).join('\n')
+    const shapeNote = shapes.value.length ? `图中还有 ${shapes.value.length} 个红色图形标出的修改区域，请一并遵循。` : ''
+    const annotationNotes = annotations.value.length || shapes.value.length
+      ? '\n\n请优先按图片中红色标注修改：\n' + [numberedNotes, shapeNote].filter(Boolean).join('\n')
       : ''
     const finalPrompt = text + annotationNotes
     let result
     let sendFile = sourceFile.value
-    if (annotations.value.length) sendFile = await annotatedFile()
+    if (annotations.value.length || shapes.value.length) sendFile = await annotatedFile()
     if (sendFile) {
       const form = new FormData()
       form.append('prompt', finalPrompt)
@@ -237,6 +370,8 @@ async function generate(): Promise<void> {
     versions.value.unshift(version)
     activeId.value = version.id
     annotations.value = []
+    shapes.value = []
+    draftShape.value = null
     annotationMode.value = false
     toastSuccess('已生成新版本')
   } catch (err) {
@@ -285,6 +420,10 @@ onBeforeUnmount(() => { for (const url of createdObjectUrls) URL.revokeObjectURL
 .up-genboxedit__drop { min-height: 200px; border-radius: 10px; border: 1px dashed hsl(var(--border)); background: hsl(var(--muted) / .35); display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .up-genboxedit__stage { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
 .up-genboxedit__drop.is-annotating .up-genboxedit__stage { cursor: crosshair; }
+.up-genboxedit__stage.is-drawing { touch-action: none; }
+.up-genboxedit__shapes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+.up-genboxedit__shapes :where(rect, ellipse, line, polyline) { fill: none; stroke: #e11d48; stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+.up-genboxedit__tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .up-genboxedit__pins { position: absolute; inset: 0; pointer-events: none; }
 .up-genboxedit__pins span { position: absolute; transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: #e11d48; color: white; border: 2px solid white; font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 5px rgb(0 0 0 / .35); }
 .up-genboxedit__drop img { max-width: 100%; max-height: 330px; display: block; object-fit: contain; }
