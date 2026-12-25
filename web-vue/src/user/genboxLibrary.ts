@@ -3,7 +3,7 @@ export interface GenBoxLibraryItem {
   url: string
   prompt: string
   model: string
-  source: 'compare' | 'edit'
+  source: 'compare' | 'edit' | 'canvas'
   createdAt: number
 }
 

@@ -137,7 +137,7 @@
               <span>参考图</span>
             </div>
             <p class="up-canvasnode__prompt">{{ round.prompt }}</p>
-            <p class="up-canvasnode__meta">{{ round.model }}<template v-if="round.size"> · {{ round.size }}</template> · {{ round.count }} 张</p>
+            <p class="up-canvasnode__meta">{{ round.model }}<template v-if="round.size"> · {{ round.size }}</template> · {{ round.n }} 张</p>
             <div v-if="round.status === 'running'" class="up-canvasnode__wait"><UiIcon name="loader" :size="18" /><span>正在生成，通常需要几十秒…</span></div>
             <div v-else-if="round.status === 'error'" class="up-alert up-alert--warning" role="alert">
               <UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ round.error }}</div>
@@ -147,6 +147,8 @@
                 <img :src="url" :alt="`节点 ${index + 1} 生成结果 ${imageIndex + 1}`" loading="lazy" />
                 <figcaption>
                   <button type="button" class="up-linkbtn" @click="useAsReference(url, round.id)">作为参考图</button>
+                  <button type="button" class="up-linkbtn" @click="saveImageToLibrary(round, url)">存媒体库</button>
+                  <a :href="url" :download="`qingmeng-canvas-${index + 1}-${imageIndex + 1}.png`" class="up-link">下载</a>
                   <a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a>
                 </figcaption>
               </figure>
@@ -202,7 +204,7 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
 import { formatMoney } from '../format'
-import { listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { addGenBoxLibrary, listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { toastError, toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -583,6 +585,10 @@ function useLibraryPrompt(item: GenBoxLibraryItem): void {
   showLibrary.value = false
   toastSuccess('已从素材库填入提示词')
   void nextTick(() => document.getElementById('studio-prompt')?.focus())
+}
+function saveImageToLibrary(round: CanvasRound, url: string): void {
+  const result = addGenBoxLibrary({ url, prompt: round.prompt, model: round.model, source: 'canvas' })
+  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库（来源：无限画布）' : '这张图已在媒体库中')
 }
 
 function clearReference(): void {
