@@ -74,6 +74,7 @@
           <UiIcon name="sparkles" :size="32" />
           <strong>画布还是空的</strong>
           <span>先在上方写一个提示词，点「生成新节点」；结果出来后可以拖动画布节点，也可以用结果图继续编辑。</span>
+          <button type="button" class="up-btn up-btn--sm" @click="toggleLibrary">从素材库选择</button>
         </div>
         <div v-if="rounds.length || canUndo || canRedo" class="up-studio__canvastools">
           <span class="up-field__hint">画布背景</span>
@@ -90,10 +91,25 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="copySelected">复制选中</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!clipboardCount" @click="pasteCopied">粘贴{{ clipboardCount ? ` (${clipboardCount})` : '' }}</button>
+          <button type="button" class="up-btn up-btn--sm" @click="toggleLibrary">素材库</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
+        </div>
+        <div v-if="showLibrary" class="up-canvaslibrary">
+          <div class="up-canvaslibrary__head">
+            <div><p class="up-kicker">ASSET LIBRARY</p><strong>画布素材库</strong><span class="up-field__hint">来自 GenBox 媒体库（本地）</span></div>
+            <div class="up-canvaslibrary__headactions"><RouterLink to="/genbox/library" class="up-btn up-btn--sm">管理媒体库</RouterLink><button type="button" class="up-linkbtn" @click="showLibrary = false">关闭</button></div>
+          </div>
+          <p v-if="!libraryItems.length" class="up-field__hint">还没有素材：在 GenBox 多模型对比或精准改图点「存入媒体库」，这里就会出现。</p>
+          <div v-else class="up-canvaslibrary__grid">
+            <article v-for="item in libraryItems.slice(0, 12)" :key="item.id" class="up-canvaslibrary__item">
+              <img :src="item.url" alt="素材预览" loading="lazy" />
+              <p>{{ item.prompt || '（无提示词）' }}</p>
+              <div><button type="button" class="up-linkbtn" @click="useLibraryReference(item)">作为参考图</button><button type="button" class="up-linkbtn" @click="useLibraryPrompt(item)">填入提示词</button></div>
+            </article>
+          </div>
         </div>
         <div v-if="rounds.length" class="up-minimaprow">
           <span class="up-field__hint">小地图（点击跳转）</span>
@@ -186,6 +202,7 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
 import { formatMoney } from '../format'
+import { listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { toastError, toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -242,6 +259,8 @@ const clipboardCount = computed(() => {
     return Array.isArray(parsed) ? parsed.length : 0
   } catch { return 0 }
 })
+const showLibrary = ref(false)
+const libraryItems = ref<GenBoxLibraryItem[]>([])
 const undoStack = ref<string[]>([])
 const redoStack = ref<string[]>([])
 const canUndo = computed(() => undoStack.value.length > 1)
@@ -547,6 +566,25 @@ function absoluteUrl(url: string): string {
   try { return new URL(url, window.location.origin).href } catch { return url }
 }
 
+function toggleLibrary(): void {
+  showLibrary.value = !showLibrary.value
+  if (showLibrary.value) libraryItems.value = listGenBoxLibrary()
+}
+function useLibraryReference(item: GenBoxLibraryItem): void {
+  referenceUrl.value = absoluteUrl(item.url)
+  referenceSourceId.value = ''
+  newPrompt.value = ''
+  showLibrary.value = false
+  toastSuccess('已从素材库设为参考图')
+  void nextTick(() => document.getElementById('studio-prompt')?.focus())
+}
+function useLibraryPrompt(item: GenBoxLibraryItem): void {
+  newPrompt.value = item.prompt || ''
+  showLibrary.value = false
+  toastSuccess('已从素材库填入提示词')
+  void nextTick(() => document.getElementById('studio-prompt')?.focus())
+}
+
 function clearReference(): void {
   referenceUrl.value = ''
   referenceSourceId.value = ''
@@ -756,6 +794,15 @@ onBeforeUnmount(() => {
 .up-studio__canvastools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
 .up-studio__toolspacer { flex: 1 1 auto; }
 .up-studio__file { display: none; }
+.up-canvaslibrary { margin-top: 10px; border: 1px solid hsl(var(--border)); border-radius: 10px; padding: 11px; background: hsl(var(--card)); display: flex; flex-direction: column; gap: 8px; }
+.up-canvaslibrary__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-canvaslibrary__head > div:first-child { display: flex; align-items: baseline; gap: 7px; flex-wrap: wrap; }
+.up-canvaslibrary__headactions { display: flex; align-items: center; gap: 8px; }
+.up-canvaslibrary__grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.up-canvaslibrary__item { border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 6px; display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.up-canvaslibrary__item img { width: 100%; height: 110px; object-fit: cover; border-radius: 5px; background: hsl(var(--muted)); display: block; }
+.up-canvaslibrary__item p { margin: 0; font-size: 11px; color: hsl(var(--muted-foreground)); overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-canvaslibrary__item > div { display: flex; gap: 7px; flex-wrap: wrap; }
 .up-minimaprow { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
 .up-studiominimap { position: relative; flex: none; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--card)); overflow: hidden; cursor: pointer; }
 .up-studiominimap__node { position: absolute; border: 0; border-radius: 2px; padding: 0; background: hsl(var(--primary) / .38); cursor: pointer; }
