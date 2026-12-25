@@ -82,14 +82,14 @@
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'plain' }" @click="background = 'plain'">空白</button>
           <span class="up-field__hint">缩放</span>
           <button type="button" class="up-btn up-btn--sm" aria-label="缩小画布" @click="setZoom(zoom - 0.25)">−</button>
-          <button type="button" class="up-btn up-btn--sm" aria-label="重置缩放" @click="setZoom(1)">{{ Math.round(zoom * 100) }}%</button>
+          <button type="button" class="up-btn up-btn--sm" aria-label="重置缩放" @click="resetView">{{ Math.round(zoom * 100) }}%</button>
           <button type="button" class="up-btn up-btn--sm" aria-label="放大画布" @click="setZoom(zoom + 0.25)">＋</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
         </div>
-        <div v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布">
+        <div ref="canvasEl" v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @pointerdown="startPan" @wheel="onWheel">
           <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
@@ -210,9 +210,11 @@ const chatModel = ref('')
 const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
 const zoom = ref(1)
+const canvasEl = ref<HTMLElement | null>(null)
 const importInput = ref<HTMLInputElement | null>(null)
 
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
+let pan: { sx: number; sy: number; sl: number; st: number } | null = null
 
 const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
 const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390)))
@@ -332,6 +334,17 @@ function setZoom(value: number): void {
   zoom.value = Math.min(2, Math.max(0.5, Math.round(value * 100) / 100))
 }
 
+function resetView(): void {
+  setZoom(1)
+  if (canvasEl.value) canvasEl.value.scrollTo({ left: 0, top: 0, behavior: 'smooth' })
+}
+
+function onWheel(event: WheelEvent): void {
+  if (!event.ctrlKey && !event.metaKey) return
+  event.preventDefault()
+  setZoom(zoom.value + (event.deltaY < 0 ? 0.25 : -0.25))
+}
+
 function exportCanvas(): void {
   const payload = {
     format: 'qingmeng-workshop-canvas',
@@ -425,6 +438,26 @@ function endDrag(): void {
   saveState()
 }
 
+function startPan(event: PointerEvent): void {
+  if (event.button !== 0) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('.up-canvasnode, button, a, input, textarea, select')) return
+  const el = canvasEl.value
+  if (!el) return
+  pan = { sx: event.clientX, sy: event.clientY, sl: el.scrollLeft, st: el.scrollTop }
+  window.addEventListener('pointermove', onPan)
+  window.addEventListener('pointerup', endPan, { once: true })
+}
+function onPan(event: PointerEvent): void {
+  if (!pan || !canvasEl.value) return
+  canvasEl.value.scrollLeft = pan.sl - (event.clientX - pan.sx)
+  canvasEl.value.scrollTop = pan.st - (event.clientY - pan.sy)
+}
+function endPan(): void {
+  window.removeEventListener('pointermove', onPan)
+  pan = null
+}
+
 function prepareAssistant(prompt: string): void {
   assistantText.value = `请帮我优化这段画布提示词，让它更适合图像模型生成：\n${prompt}`
   assistantError.value = ''
@@ -491,6 +524,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onDrag)
   window.removeEventListener('pointerup', endDrag)
+  window.removeEventListener('pointermove', onPan)
+  window.removeEventListener('pointerup', endPan)
   saveState()
 })
 </script>
@@ -518,6 +553,8 @@ onBeforeUnmount(() => {
 .up-studio__toolspacer { flex: 1 1 auto; }
 .up-studio__file { display: none; }
 .up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
+.up-studiocanvas { cursor: grab; }
+.up-studiocanvas:active { cursor: grabbing; }
 .up-studiocanvas__inner { position: relative; transform-origin: top left; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }

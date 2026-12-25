@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.5.5] 2026-12-26 05:19 — 无限画布平移 / Ctrl 滚轮缩放 / 重置视图（迁移继续）
+
+### Added — 画布基础操作
+- `.up-studiocanvas` 空白区域按住拖动可平移画布（改 scrollLeft/scrollTop，排除节点/按钮/输入控件避免抢事件）。
+- 在画布上按 `Ctrl/Meta + 滚轮` 以 0.25 步长缩放（普通滚轮仍保持页面滚动）；中心百分比重置为 100% 并滚回左上角（`resetView`）。
+- 仍未迁移：小地图、节点连线、撤销重做、框选多选、音频/视频节点、插件市场、素材资产库等；继续按 M4。
+
+### Verification — 2.5.5
+- Edge 实测 `/user/#/canvas`：两节点种子后画布 `scrollWidth 1590 > clientWidth 916`；空白拖拽 `pointerdown/move` → `scrollLeft 200→250`（竖向内容仅多 2px，浏览器把 `scrollTop` 钳到 2，属正常滚动边界）；`Ctrl+wheel deltaY=-100` → 缩放 `125% / scale(1.25)`；点重置 → `100% / scale(1) / scrollLeft=0 / scrollTop=0`；无 JS 异常/控制台错误。
+- 部署：2026-12-26 05:20 CST `qingmeng-gpt:2.5.5`（`sha256:5988f30cb8ff12c9dff186aa94ef4464a3f7b9540da9c8462b53c75b5519c0e9`），`/version=2.5.5`、healthy；DB 快照 `/root/qingmeng_before_255.sql.gz`（84,017,102B）；备份 tag `qingmeng/qingmeng-gpt:2.5.5-pre-210-20261225-212051`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.5.4] 2026-12-26 05:11 — 无限画布缩放（迁移继续）
 
 ### Added — 画布缩放与按缩放比例拖拽
