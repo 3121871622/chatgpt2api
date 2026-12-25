@@ -75,7 +75,7 @@
               <p v-if="item.source_name" class="mt-1 text-[11px] text-muted-foreground">来源：{{ item.source_name }}</p>
             </td>
             <td class="px-4 py-3">
-              <StateBadge :tone="item.type === 'video' ? 'warning' : 'info'" size="xs" shape="rounded">{{ item.type === 'video' ? '视频' : '图片' }}</StateBadge>
+              <StateBadge :tone="item.type === 'video' ? 'warning' : item.image_mode === 'edit' ? 'warning' : 'info'" size="xs" shape="rounded">{{ modeLabel(item) }}</StateBadge>
               <p class="mt-1.5 font-mono text-[11px] text-muted-foreground">{{ item.model || '—' }}</p>
             </td>
             <td class="px-4 py-3">
@@ -121,6 +121,12 @@
           </select>
         </FormField>
       </div>
+      <FormField label="创作模式" hint="图片编辑会要求用户在上传区提供参考图；图片生成不需要上传。视频暂只展示。">
+        <select v-model="form.image_mode" class="h-10 w-full rounded-lg border border-border bg-card px-2 text-sm text-foreground">
+          <option value="generate">图片生成</option>
+          <option value="edit">图片编辑（需上传参考图）</option>
+        </select>
+      </FormField>
       <FormField label="完整提示词" required>
         <textarea v-model="form.prompt" rows="7" maxlength="50000" class="ui-textarea-sm w-full" placeholder="粘贴完整提示词；详情页和开始创作都会使用这段文本。"></textarea>
       </FormField>
@@ -188,7 +194,7 @@ const editingId = ref<number | null>(null)
 const saving = ref(false)
 const formError = ref('')
 const form = reactive({
-  title: '', type: 'image', prompt: '', description: '', cover_url: '', credit_url: '',
+  title: '', type: 'image', image_mode: 'generate', prompt: '', description: '', cover_url: '', credit_url: '',
   model: 'gpt-image-2', author: '', category: '', tags: '', sort_weight: '0', status: 'draft',
 })
 
@@ -199,6 +205,10 @@ function statusLabel(status: string | undefined): string {
   if (status === 'published') return '已发布'
   if (status === 'hidden') return '已下架'
   return '草稿'
+}
+function modeLabel(item: AdminWorkshopItem): string {
+  if (item.type === 'video') return '视频'
+  return item.image_mode === 'edit' ? '图片编辑' : '图片生成'
 }
 function statusTone(status: string | undefined): 'success' | 'warning' | 'muted' {
   if (status === 'published') return 'success'
@@ -235,7 +245,7 @@ async function importPrompts() {
 
 function resetForm() {
   Object.assign(form, {
-    title: '', type: 'image', prompt: '', description: '', cover_url: '', credit_url: '',
+    title: '', type: 'image', image_mode: 'generate', prompt: '', description: '', cover_url: '', credit_url: '',
     model: 'gpt-image-2', author: '', category: '', tags: '', sort_weight: '0', status: 'draft',
   })
   formError.value = ''
@@ -250,7 +260,7 @@ function openCreate() {
 function openEdit(item: AdminWorkshopItem) {
   editingId.value = item.id
   Object.assign(form, {
-    title: item.title || '', type: item.type || 'image', prompt: item.prompt || '',
+    title: item.title || '', type: item.type || 'image', image_mode: item.image_mode || 'generate', prompt: item.prompt || '',
     description: item.description || '', cover_url: item.cover_url || '', credit_url: item.credit_url || '',
     model: item.model || '', author: item.author || '', category: item.category || '',
     tags: (item.tags || []).join(', '), sort_weight: String(item.sort_weight ?? 0), status: item.status || 'draft',
@@ -272,7 +282,7 @@ async function saveItem() {
   saving.value = true
   try {
     const payload: AdminWorkshopItemPayload = {
-      title, type: form.type, prompt, description: form.description.trim(),
+      title, type: form.type, image_mode: form.image_mode, prompt, description: form.description.trim(),
       cover_url: form.cover_url.trim(), credit_url: form.credit_url.trim(), model: form.model.trim(),
       author: form.author.trim(), category: form.category.trim(),
       tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean),

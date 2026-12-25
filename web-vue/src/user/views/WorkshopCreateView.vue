@@ -4,7 +4,7 @@
       <template #actions>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
       </template>
-      简单模式：提示词已为你填好，选模型后点「生成」。高级画布、图片编辑和创意助手将在后续按路线开放。
+      简单模式：提示词已为你填好；图片编辑作品需先上传参考图，选模型后点「生成」。高级画布与创意助手将在后续按路线开放。
     </PageHead>
 
     <div v-if="fromError" class="up-alert up-alert--warning up-mb16" role="status">
@@ -14,7 +14,7 @@
     <div class="up-creategrid">
       <section class="up-card up-createform">
         <div v-if="fromItem" class="up-createfrom">
-          <img v-if="fromItem.cover_url" :src="fromItem.cover_url" :alt="fromItem.title" />
+          <img v-if="fromItem.cover_url && !fromCoverBroken" :src="fromItem.cover_url" :alt="fromItem.title" @error="fromCoverBroken = true" />
           <div>
             <p class="up-kicker">FROM WORKSHOP</p>
             <strong>{{ fromItem.title }}</strong>
@@ -28,9 +28,33 @@
           <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 生成前会检查内容合规</p>
         </div>
 
+        <div v-if="isEdit" class="up-createupload">
+          <div class="up-createupload__head">
+            <div class="up-createupload__copy">
+              <p class="up-createupload__label">参考图 <span class="up-required">*</span></p>
+              <p class="up-field__hint">这张作品是图片编辑，请上传要修改的图片；最多 4 张，单张不超过 50MB。</p>
+            </div>
+            <label for="workshop-reference-input" class="up-btn up-btn--sm up-createupload__pick">
+              <UiIcon name="image" :size="14" />选择图片
+            </label>
+            <input id="workshop-reference-input" class="up-createupload__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple @change="addReferenceFiles" />
+          </div>
+          <div v-if="referencePreviews.length" class="up-createupload__previews">
+            <figure v-for="(url, index) in referencePreviews" :key="url" class="up-createupload__preview">
+              <img :src="url" :alt="`参考图 ${index + 1}`" />
+              <figcaption>{{ referenceFiles[index]?.name || `参考图 ${index + 1}` }}</figcaption>
+              <button type="button" class="up-linkbtn up-createupload__remove" @click="removeReference(index)">移除</button>
+            </figure>
+          </div>
+          <p v-else class="up-createupload__empty">还没有参考图，点右上角「选择图片」上传要编辑的图片。</p>
+        </div>
+
         <div v-if="imageModels.length" class="up-createform__models">
           <button v-for="m in imageModels" :key="m.model" type="button" class="up-createmodel" :class="{ 'is-active': model === m.model }" :aria-pressed="model === m.model" @click="model = m.model">
-            <span class="up-createmodel__name">{{ m.display_name || m.model }}</span>
+            <span class="up-createmodel__top">
+              <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
+              <span class="up-createmodel__name">{{ m.display_name || m.model }}</span>
+            </span>
             <span class="up-createmodel__price">{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</span>
           </button>
         </div>
@@ -69,7 +93,7 @@
 
         <div class="up-createform__footer">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-          <button type="button" class="up-btn up-btn--primary up-createform__submit" :disabled="generating || !prompt.trim() || !model" @click="generate">
+          <button type="button" class="up-btn up-btn--primary up-createform__submit" :disabled="generating || !prompt.trim() || !model || (isEdit && !referenceFiles.length)" :title="isEdit && !referenceFiles.length ? '请先上传参考图' : ''" @click="generate">
             <UiIcon :name="generating ? 'loader' : 'sparkles'" :size="16" />{{ generating ? '正在生成…' : '生成' }}
           </button>
         </div>
@@ -104,9 +128,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
+import ProviderIcon from '../components/ProviderIcon.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
@@ -117,6 +142,7 @@ import type { PriceItem, WorkshopItem } from '../types'
 const route = useRoute()
 const fromId = computed(() => String(route.query.from || '').trim())
 const fromItem = ref<WorkshopItem | null>(null)
+const fromCoverBroken = ref(false)
 const fromError = ref('')
 const prompt = ref('')
 const model = ref('')
@@ -129,6 +155,37 @@ const generating = ref(false)
 const generateError = ref('')
 const resultImages = ref<{ url: string }[]>([])
 const resultMeta = ref('')
+const referenceFiles = ref<File[]>([])
+const referencePreviews = ref<string[]>([])
+const isEdit = computed(() => fromItem.value?.image_mode === 'edit' || fromItem.value?.params?.image_mode === 'edit')
+
+function revokeReferencePreviews(): void {
+  for (const url of referencePreviews.value) URL.revokeObjectURL(url)
+  referencePreviews.value = []
+}
+
+function syncReferencePreviews(): void {
+  for (const url of referencePreviews.value) URL.revokeObjectURL(url)
+  referencePreviews.value = referenceFiles.value.map((file) => URL.createObjectURL(file))
+}
+
+function addReferenceFiles(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const picked = Array.from(input.files || [])
+  input.value = ''
+  for (const file of picked) {
+    if (!file.type.startsWith('image/')) { toastError(`${file.name} 不是图片文件`); continue }
+    if (file.size > 50 * 1024 * 1024) { toastError(`${file.name} 超过 50MB`); continue }
+    if (referenceFiles.value.length >= 4) { toastError('最多上传 4 张参考图'); break }
+    referenceFiles.value.push(file)
+  }
+  syncReferencePreviews()
+}
+
+function removeReference(index: number): void {
+  referenceFiles.value.splice(index, 1)
+  syncReferencePreviews()
+}
 
 async function loadModels(): Promise<void> {
   try {
@@ -147,11 +204,14 @@ async function loadFrom(): Promise<void> {
   try {
     const result = await workshopApi.item(fromId.value)
     fromItem.value = result.item
+    fromCoverBroken.value = false
     prompt.value = result.item.prompt || ''
     if (result.item.model) model.value = result.item.model
     const n = Number(result.item.params?.n || 1)
     if (n >= 1 && n <= 4) count.value = n
     size.value = ''
+    referenceFiles.value = []
+    syncReferencePreviews()
   } catch (err) {
     fromError.value = errorMessage(err, '原作品不存在或已下架，你可以在下方直接输入提示词创作')
   }
@@ -162,10 +222,24 @@ async function generate(): Promise<void> {
   const text = prompt.value.trim()
   if (!text) { toastError('请先输入提示词'); return }
   if (!model.value) { toastError('当前没有可用图像模型'); return }
+  if (isEdit.value && !referenceFiles.value.length) { toastError('这是图片编辑作品，请先上传参考图'); return }
   generating.value = true
   generateError.value = ''
   try {
-    const result = await workshopApi.generate({ prompt: text, model: model.value, n: count.value, size: size.value || null, quality: quality.value })
+    let result
+    if (isEdit.value) {
+      const form = new FormData()
+      form.append('prompt', text)
+      form.append('model', model.value)
+      form.append('n', String(count.value))
+      form.append('quality', quality.value)
+      form.append('response_format', 'url')
+      if (size.value) form.append('size', size.value)
+      for (const file of referenceFiles.value) form.append('images', file, file.name)
+      result = await workshopApi.edit(form)
+    } else {
+      result = await workshopApi.generate({ prompt: text, model: model.value, n: count.value, size: size.value || null, quality: quality.value })
+    }
     const images = (result.data || []).filter((item) => !!item.url).map((item) => ({ url: String(item.url) }))
     resultImages.value = images
     resultMeta.value = images.length ? `已生成 ${images.length} 张 · 使用模型 ${model.value}` : (result.message || '生成完成，但没有返回图片')
@@ -183,6 +257,7 @@ onMounted(async () => {
   await Promise.all([loadModels(), loadFrom()])
   if (!model.value && imageModels.value.length) model.value = imageModels.value[0].model
 })
+onBeforeUnmount(revokeReferencePreviews)
 </script>
 
 <style scoped>
@@ -204,6 +279,18 @@ onMounted(async () => {
   transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 .up-createview .up-textarea:focus { border-color: hsl(var(--primary)); box-shadow: 0 0 0 3px hsl(var(--primary) / 0.16); }
+.up-createupload { padding: 12px; border: 1px dashed hsl(var(--primary) / 0.4); border-radius: 10px; background: hsl(var(--primary) / 0.04); }
+.up-createupload__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.up-createupload__copy { min-width: 0; }
+.up-createupload__label { margin: 0 0 3px; color: hsl(var(--foreground)); font-size: 13px; font-weight: 600; }
+.up-createupload__pick { flex: none; cursor: pointer; }
+.up-createupload__file { display: none; }
+.up-createupload__previews { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 8px; margin-top: 10px; }
+.up-createupload__preview { position: relative; margin: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card)); }
+.up-createupload__preview img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; }
+.up-createupload__preview figcaption { padding: 5px 7px; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.up-createupload__remove { position: absolute; top: 4px; right: 4px; padding: 2px 6px; border: 0; border-radius: 999px; background: hsl(0 0% 0% / 0.62); color: #fff; font-size: 10px; cursor: pointer; }
+.up-createupload__empty { margin: 0; padding: 14px 0 4px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
 .up-creategrid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(320px, 0.95fr); align-items: start; gap: 14px; }
 .up-createform { display: flex; flex-direction: column; gap: 14px; padding: 20px; }
 .up-createfrom { display: flex; gap: 12px; align-items: center; padding: 10px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--muted) / 0.3); }
@@ -217,6 +304,7 @@ onMounted(async () => {
 .up-createmodel:hover { border-color: hsl(var(--primary) / 0.4); }
 .up-createmodel.is-active { border-color: hsl(var(--primary) / 0.55); background: hsl(var(--primary) / 0.08); }
 .up-createmodel__name { max-width: 100%; overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.up-createmodel__top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
 .up-createmodel__price { color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-createadvanced { border-top: 1px solid hsl(var(--border)); padding-top: 11px; }
 .up-createadvanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; user-select: none; }

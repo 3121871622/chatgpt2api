@@ -73,9 +73,9 @@
       <div v-else class="up-wshopgrid">
         <article v-for="item in filtered" :key="item.id" class="up-wshopcard">
           <button type="button" class="up-wshopcard__cover" :aria-label="`查看作品：${item.title}`" @click="openDetail(item)">
-            <img v-if="item.cover_url" :src="item.cover_url" :alt="item.title" loading="lazy" />
+            <img v-if="item.cover_url && !brokenCovers[item.id]" :src="item.cover_url" :alt="item.title" loading="lazy" @error="markCoverBroken(item)" />
             <span v-else class="up-wshopcard__placeholder"><UiIcon :name="item.type === 'video' ? 'video' : 'image'" :size="28" /></span>
-            <span class="up-wshopcard__type">{{ item.type === 'video' ? '视频' : '图片' }}</span>
+            <span class="up-wshopcard__type">{{ modeLabel(item) }}</span>
           </button>
           <div class="up-wshopcard__body">
             <div class="up-wshopcard__titleline">
@@ -83,6 +83,10 @@
               <span v-if="item.author" class="up-wshopcard__author">@{{ item.author }}</span>
             </div>
             <p v-if="item.description" class="up-wshopcard__desc">{{ item.description }}</p>
+            <p v-if="item.model" class="up-wshopcard__model">
+              <ProviderIcon :icon="vendorFor(item).icon" :name="vendorFor(item).name" :size="16" />
+              <span class="up-mono">{{ item.model }}</span>
+            </p>
             <div v-if="(item.tags || []).length" class="up-pricecard__tags">
               <span v-for="tag in (item.tags || []).slice(0, 3)" :key="tag" class="up-pricetag">{{ tag }}</span>
             </div>
@@ -100,11 +104,12 @@
     <AppDialog :open="detailOpen" :title="detailItem?.title || '作品详情'" eyebrow="WORKSHOP DETAILS" width="760px" @close="detailOpen = false">
       <div v-if="detailItem" class="up-wshopdetail">
         <div class="up-wshopdetail__media">
-          <img v-if="detailItem.cover_url" :src="detailItem.cover_url" :alt="detailItem.title" />
+          <img v-if="detailItem.cover_url && !brokenCovers[detailItem.id]" :src="detailItem.cover_url" :alt="detailItem.title" @error="markCoverBroken(detailItem)" />
           <span v-else class="up-wshopcard__placeholder"><UiIcon :name="detailItem.type === 'video' ? 'video' : 'image'" :size="36" /></span>
         </div>
         <div class="up-wshopdetail__meta">
-          <ToneBadge :tone="detailItem.type === 'video' ? 'warning' : 'info'" :label="detailItem.type === 'video' ? '视频作品' : '图片作品'" />
+          <ToneBadge :tone="detailItem.type === 'video' ? 'warning' : 'info'" :label="modeLabel(detailItem)" />
+          <span v-if="detailItem.image_mode === 'edit'" class="up-wshopdetail__needsref">需要上传参考图</span>
           <span v-if="detailItem.author">作者：{{ detailItem.author }}</span>
           <span v-if="detailItem.source_name">来源：{{ detailItem.source_name }}</span>
         </div>
@@ -115,7 +120,10 @@
         </div>
         <pre class="up-examplecode up-wshopdetail__prompt">{{ detailItem.prompt }}</pre>
         <div class="up-wshopdetail__meta">
-          <span v-if="detailItem.model">推荐模型：<span class="up-mono">{{ detailItem.model }}</span></span>
+          <span v-if="detailItem.model" class="up-wshopdetail__model">
+            <ProviderIcon :icon="vendorFor(detailItem).icon" :name="vendorFor(detailItem).name" :size="16" />
+            <span>推荐模型 <span class="up-mono">{{ detailItem.model }}</span></span>
+          </span>
           <span v-if="detailItem.size">尺寸：{{ detailItem.size }}</span>
           <span v-if="detailItem.credit_url"><a class="up-link" :href="detailItem.credit_url" target="_blank" rel="noopener noreferrer">查看来源</a></span>
         </div>
@@ -134,10 +142,11 @@
 import { computed, onMounted, ref } from 'vue'
 import AppDialog from '../components/AppDialog.vue'
 import PageHead from '../components/PageHead.vue'
+import ProviderIcon from '../components/ProviderIcon.vue'
 import StateBox from '../components/StateBox.vue'
 import ToneBadge from '../components/ToneBadge.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { workshopApi, errorMessage } from '../api'
+import { billingApi, errorMessage, workshopApi } from '../api'
 import { copyText } from '../clipboard'
 import { toastError, toastSuccess } from '../toast'
 import type { WorkshopItem } from '../types'
@@ -150,12 +159,27 @@ const typeFilter = ref<'all' | 'image' | 'video'>('all')
 const tagFilter = ref('')
 const detailOpen = ref(false)
 const detailItem = ref<WorkshopItem | null>(null)
+const brokenCovers = ref<Record<number, boolean>>({})
+const vendorByModel = ref<Record<string, { icon: string; name: string }>>({})
+
+function modeLabel(item: WorkshopItem): string {
+  if (item.type === 'video') return '视频作品'
+  return item.image_mode === 'edit' ? '图片编辑' : '图片生成'
+}
 
 const allTags = computed(() => {
   const map = new Map<string, number>()
   for (const item of items.value) for (const tag of item.tags || []) map.set(tag, (map.get(tag) || 0) + 1)
   return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18).map(([tag]) => tag)
 })
+
+function vendorFor(item: WorkshopItem): { icon: string; name: string } {
+  return vendorByModel.value[item.model || ''] || { icon: '', name: item.model || 'AI' }
+}
+
+function markCoverBroken(item: WorkshopItem): void {
+  brokenCovers.value = { ...brokenCovers.value, [item.id]: true }
+}
 const hasFilter = computed(() => !!query.value.trim() || typeFilter.value !== 'all' || !!tagFilter.value)
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -174,6 +198,16 @@ async function load(): Promise<void> {
     const result = await workshopApi.items()
     items.value = result.items || []
     error.value = ''
+    try {
+      const pricing = await billingApi.pricing()
+      const map: Record<string, { icon: string; name: string }> = {}
+      for (const price of pricing.items || []) {
+        map[price.model] = { icon: price.vendor_icon || '', name: price.vendor || price.display_name || price.model }
+      }
+      vendorByModel.value = map
+    } catch {
+      // Icons are progressive enhancement; the cards still show the model name.
+    }
   } catch (err) {
     error.value = errorMessage(err, '创意工坊加载失败')
   } finally {
@@ -239,12 +273,15 @@ onMounted(() => { void load() })
 .up-wshopcard__title { min-width: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: hsl(var(--foreground)); font-size: 14px; font-weight: 650; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .up-wshopcard__author { flex: none; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-wshopcard__desc { display: -webkit-box; margin: 0; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.6; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-wshopcard__model { display: flex; align-items: center; gap: 5px; margin: 0; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-wshopcard__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; }
 .up-wshopcard__actions .up-btn { flex: 1 1 auto; justify-content: center; }
 .up-wshopdetail { display: flex; flex-direction: column; gap: 10px; }
 .up-wshopdetail__media { overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--muted)); aspect-ratio: 16 / 9; max-height: 360px; }
 .up-wshopdetail__media img { display: block; width: 100%; height: 100%; object-fit: contain; background: hsl(var(--background)); }
 .up-wshopdetail__meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-wshopdetail__needsref { color: hsl(var(--primary)); font-weight: 600; }
+.up-wshopdetail__model { display: inline-flex; align-items: center; gap: 5px; }
 .up-wshopdetail__desc { margin: 0; color: hsl(var(--foreground)); font-size: 12px; line-height: 1.7; }
 .up-wshopdetail__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .up-wshopdetail__prompthead .up-modeldetail__label { margin: 0; }

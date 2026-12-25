@@ -458,6 +458,7 @@ export interface AdminWorkshopItem {
   model?: string
   size?: string
   params?: Record<string, unknown>
+  image_mode?: 'generate' | 'edit' | string
   credit_url?: string
   status?: 'draft' | 'published' | 'hidden' | string
   sort_weight?: number

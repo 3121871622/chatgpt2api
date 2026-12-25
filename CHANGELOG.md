@@ -8,6 +8,25 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.0.2] 2026-12-26 02:18
+
+### Fixed — 创意工坊图片编辑缺少参考图上传
+- Prompt Library 的 301 条中有 155 条 `image_mode=edit`；2.0.1 导入工坊时只存了提示词和样图，`image_mode` 未带入，导致用户看到图片编辑作品却无法上传参考图。现在 `workshop_item.params_json.image_mode` 随 Prompt Library 导入保存，并在 API 的 `WorkshopItem.image_mode` 暴露；管理端「创意工坊」表单新增「创作模式：图片生成 / 图片编辑」。
+- 新增 `POST /api/user/workshop/edit`：复用 `api.image_inputs.parse_image_edit_request`（multipart 或 image_url）和现有 `openai_v1_image_edit.handle`，支持 `image`/`images` 多图与可选 `mask`；cookie 鉴权、CSRF、内容审核、用户钱包 preflight 与成功计费全部走现有 `LoggedCall`，不新增另一套图像引擎。
+- `/workshop/create?from=<id>`：图片编辑作品显示必填「参考图」上传区，支持最多 4 张、JPG/PNG/WebP/GIF、单张 ≤50MB，带本地预览与移除；未上传时禁用「生成」并给出原因。提交走 FormData → `/api/user/workshop/edit`，不转成 base64 JSON。图片生成作品保持原流程。
+- 工坊卡片/详情类型徽标区分「图片编辑 / 图片生成」，详情对编辑项显示「需要上传参考图」；管理员可选择新作品是生成还是编辑模式。
+- 新增 `UserWorkshopService.backfill_prompt_modes()`：一次性把现有工坊条目的 `image_mode` 从 Prompt Library 回填到 `params_json`，不回写或覆盖原提示词快照。
+
+### Fixed — 封面 404、模型图标与降级
+- 2026-12-26 检查发现 Prompt Library 的旧 `glidea.github.io` 样图大量失效（192/264 中仅 57 个可取；135 个 404，另有 72 条是用户之后导入的失效项）。从 `glidea/banana-prompt-quicker` 浅克隆的 `images/` 按原文件名匹配并复制 47 张去重图片（57 条作品）到站内 `save_image_bytes` 图像存储，`cover_url` 改为 `/images/...` 本地链接；其余 207 条无图的记录改为 `hidden`，原 URL 保留在 `params.source_cover_url`，admin 补图后可手工重新上架，用户端不再出现坏图。回填后用户端 `published` 57 条（33 edit / 24 generate），全部 cover 本地化。
+- 工坊卡片/详情新增模型供应商图标：`WorkshopView` 读取 `/api/user/pricing` 的 `vendor_icon`/`vendor`，按模型的供应商映射显示与模型广场一致的 `ProviderIcon`；`WorkshopCreateView` 的 7 个图像模型按钮也显示同一供应商图标（模型→供应商→本地图标，而不是自造模型图标）。模型没有价格映射时退回本地首字母 badge。
+- 所有工坊样图 `<img>` 加 `@error` 本地降级：加载失败时立刻切换占位块，不再露出浏览器破图图标；为后续管理员换源或新增作品兜底。
+
+### Verification — 2.0.2
+- 全量 `pytest -q`：**1268 passed, 1 skipped**（166.69s）；`tsc --noEmit` 与双入口 `npm run build` 通过。新增编辑模式导入/回填测试与 2.0.2 上传接口、图片模式 UI、供应商图标映射。
+- 2026-12-26 02:28 CST 部署 `qingmeng/qingmeng-gpt:2.0.2`（`sha256:84c5e907713915b64a99d6db5906b01e533a5b5cc8fe84204abac23499630f51`），`/version=2.0.2`、healthy；备份 `2.0.1-pre-202-20261225-182835`，DB 快照 `/root/qingmeng_before_202.sql.gz`（83,007,185B）。
+- 线上冒烟（临时用户）：`GET /api/user/workshop/items` 57 条且 57 个封面均为站内 URL，`image_mode` 33 edit /24 generate；取 edit 条目详情后 multipart 上传 36,806B 参考图 + 提示词 → `POST /api/user/workshop/edit` 200，23.5s 返回 1 张结果图；`/api/user/billing/usage` 出现 `gpt-image-2 /v1/images/edits` 记录（duration_ms 23458）。随后恢复 `email_verification_required=true` 并清理临时用户/会话/账单/审计各 1 条（保留 57 条已修作品）。
+
 ## [2.0.1] 2026-12-26 01:43
 
 ### Fixed — 供应商图标显示错误

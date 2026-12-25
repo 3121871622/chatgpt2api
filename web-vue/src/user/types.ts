@@ -201,6 +201,7 @@ export interface WorkshopItem {
   model?: string
   size?: string
   params?: Record<string, unknown>
+  image_mode?: string
   credit_url?: string
   status?: string
   sort_weight?: number

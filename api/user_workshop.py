@@ -7,10 +7,11 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_admin, resolve_image_base_url
 from services.content_filter import check_request
 from services.log_service import LoggedCall
-from services.protocol import openai_v1_image_generations
+from services.protocol import openai_v1_image_edit, openai_v1_image_generations
 from services.protocol.model_routing import ensure_image_model
 from services.user_portal_service import require_portal_user
 from services.user_workshop_service import (
@@ -37,6 +38,7 @@ class WorkshopItemPayload(BaseModel):
     credit_url: str | None = None
     status: str | None = None
     sort_weight: int | None = None
+    image_mode: str | None = None
 
 
 class WorkshopImportPayload(BaseModel):
@@ -121,6 +123,58 @@ def create_router() -> APIRouter:
             "base_url": resolve_image_base_url(request),
         }
         result = await call.run(openai_v1_image_generations.handle, payload)
+        if isinstance(result, dict):
+            result = {key: value for key, value in result.items() if not str(key).startswith("_")}
+        return result
+
+    @router.post("/api/user/workshop/edit")
+    async def user_workshop_edit(
+        request: Request,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        """Simple image edit: multipart upload (or image_url) with a prompt.
+
+        Reuses the same multipart parser and image-edit handler as
+        ``/v1/images/edits``.  The portal request is owner-bound and charged
+        through LoggedCall; no API key is exposed to the browser.
+        """
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        payload, image_sources, mask_sources = await parse_image_edit_request(request)
+        if not image_sources:
+            raise HTTPException(status_code=400, detail={"error": "请上传参考图片"})
+        prompt = str(payload.get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(status_code=400, detail={"error": "请输入提示词"})
+        model = str(payload.get("model") or "gpt-image-2").strip()
+        if not model or model == "auto":
+            model = "gpt-image-2"
+        ensure_image_model(model)
+        payload["model"] = model
+        payload["response_format"] = "url"
+        payload["stream"] = False
+        identity: dict[str, Any] = {
+            "id": "",
+            "name": "创意工坊",
+            "role": "user",
+            "owner_user_id": uid,
+            "model_limits": [],
+            "quota_cents": 0,
+        }
+        call = LoggedCall(
+            identity, "/v1/images/edits", model, "创意工坊图片编辑", request_text=prompt,
+        )
+        try:
+            await run_in_threadpool(check_request, prompt)
+        except HTTPException as exc:
+            call.log("调用失败", status="failed", error=str(exc.detail))
+            raise
+        payload["images"] = await read_image_sources(image_sources)
+        if mask_sources:
+            payload["mask"] = await read_image_sources(mask_sources)
+        payload["base_url"] = resolve_image_base_url(request)
+        result = await call.run(openai_v1_image_edit.handle, payload)
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if not str(key).startswith("_")}
         return result

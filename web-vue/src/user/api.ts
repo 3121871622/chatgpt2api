@@ -169,6 +169,13 @@ export const workshopApi = {
       data,
       timeout: 240_000,
     }),
+  edit: (data: FormData) =>
+    request<WorkshopGenerateResult>({
+      url: '/api/user/workshop/edit',
+      method: 'POST',
+      data,
+      timeout: 240_000,
+    }),
 }
 
 export const billingApi = {

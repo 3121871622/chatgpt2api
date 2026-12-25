@@ -86,6 +86,7 @@ class UserWorkshopService:
         return user_billing_service.Session()
 
     def _dict(self, row: WorkshopItemModel) -> dict[str, Any]:
+        params = _json_dict(row.params_json)
         return {
             "id": int(row.id),
             "prompt_item_id": str(row.prompt_item_id or ""),
@@ -103,7 +104,8 @@ class UserWorkshopService:
             "category": str(row.category or ""),
             "model": str(row.model or ""),
             "size": str(row.size or ""),
-            "params": _json_dict(row.params_json),
+            "params": params,
+            "image_mode": str(params.get("image_mode") or ""),
             "credit_url": str(row.credit_url or ""),
             "status": str(row.status or "draft"),
             "sort_weight": int(row.sort_weight or 0),
@@ -139,6 +141,7 @@ class UserWorkshopService:
             "params": {
                 "size": _clean(getattr(item, "image_size", ""), limit=64),
                 "n": int(getattr(item, "image_count", None) or 1),
+                "image_mode": _clean(getattr(item, "image_mode", ""), limit=16),
             },
             "credit_url": _clean(getattr(item, "link", ""), limit=4000),
             "status": "published",
@@ -185,6 +188,41 @@ class UserWorkshopService:
                 if imported:
                     db.commit()
             return {"imported": imported, "skipped": skipped, "total_prompts": len(getattr(view, "items", ()) or ())}
+
+    def backfill_prompt_modes(self) -> dict[str, Any]:
+        """Copy the Prompt Library image_mode into existing workshop params.
+
+        Imported rows existed before the workshop started exposing edit-mode
+        upload support, so their params_json lacked ``image_mode``.  This
+        one-shot helper backfills from the still-present prompt snapshot.
+        """
+        from services.prompt_library_service import prompt_library_service
+
+        view = prompt_library_service.view()
+        by_id = {
+            str(getattr(item, "id", "") or ""): _clean(getattr(item, "image_mode", ""), limit=16)
+            for item in list(getattr(view, "items", ()) or ())
+        }
+        checked = 0
+        updated = 0
+        with self._lock:
+            with self._session() as db:
+                rows = db.execute(select(WorkshopItemModel).where(WorkshopItemModel.prompt_item_id != "")).scalars().all()
+                for row in rows:
+                    checked += 1
+                    mode = by_id.get(str(row.prompt_item_id or ""), "")
+                    if mode not in {"generate", "edit"}:
+                        continue
+                    params = _json_dict(row.params_json)
+                    if params.get("image_mode") == mode:
+                        continue
+                    params["image_mode"] = mode
+                    row.params_json = json.dumps(params, ensure_ascii=False)
+                    row.updated_at = beijing_now_str()
+                    updated += 1
+                if updated:
+                    db.commit()
+        return {"checked": checked, "updated": updated}
 
     def list_items(self, *, published_only: bool = False) -> list[dict[str, Any]]:
         with self._session() as db:
@@ -270,6 +308,13 @@ class UserWorkshopService:
                 out[key + "_json"] = json.dumps(_json_list(data.get(key)), ensure_ascii=False)
         if "params" in data:
             out["params_json"] = json.dumps(_json_dict(data.get("params")), ensure_ascii=False)[:20000]
+        if "image_mode" in data:
+            mode = _clean(data.get("image_mode"), limit=16).lower()
+            if mode not in {"generate", "edit"}:
+                raise WorkshopError("创作模式只能是 generate 或 edit")
+            # Kept outside params_json for the caller to merge (updates must
+            # preserve existing size/n values from the current row).
+            out["_image_mode"] = mode
         if "sort_weight" in data:
             try:
                 out["sort_weight"] = int(data.get("sort_weight") or 0)
@@ -282,6 +327,11 @@ class UserWorkshopService:
         values = self._validate(data)
         if not values.get("title") or not values.get("prompt"):
             raise WorkshopError("标题和提示词不能为空")
+        mode = values.pop("_image_mode", None)
+        if mode is not None:
+            params = _json_dict(values.get("params_json"))
+            params["image_mode"] = mode
+            values["params_json"] = json.dumps(params, ensure_ascii=False)
         now = beijing_now_str()
         row = WorkshopItemModel(
             **values, created_at=now, updated_at=now,
@@ -301,6 +351,11 @@ class UserWorkshopService:
                 row = db.get(WorkshopItemModel, int(item_id))
                 if row is None:
                     return None
+                mode = values.pop("_image_mode", None)
+                if mode is not None:
+                    params = _json_dict(values.get("params_json")) if "params_json" in values else _json_dict(row.params_json)
+                    params["image_mode"] = mode
+                    values["params_json"] = json.dumps(params, ensure_ascii=False)
                 if "status" in values and values["status"] == "published" and not row.published_at:
                     values["published_at"] = beijing_now_str()
                 for key, value in values.items():
