@@ -75,6 +75,16 @@
           </div>
           <p v-else class="up-field__hint">上传一张图后，Agent 的提示词会用于「基于参考图」的图片编辑；不传则按文生图。</p>
         </div>
+        <div v-if="referencePreview" class="up-klong__refbox">
+          <label for="klong-mask" class="up-btn up-btn--sm up-klong__pick">选择蒙版（可选）</label>
+          <input id="klong-mask" type="file" accept="image/png,image/jpeg,image/webp" class="up-klong__file" @change="pickMask" />
+          <div v-if="maskPreview" class="up-klong__refpreview">
+            <img :src="maskPreview" alt="Klong 蒙版" />
+            <div><strong>{{ maskName }}</strong><span>透明区域 = 让模型重绘</span></div>
+            <button type="button" class="up-linkbtn" @click="clearMask">移除</button>
+          </div>
+          <p v-else class="up-field__hint">可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。</p>
+        </div>
         <p class="up-field__hint">Agent 只负责理解和改写提示词；点击「生成图片」后才会调用图像模型并按当前账号钱包计费。</p>
         <p v-if="modelsError" class="up-klong__err">{{ modelsError }}</p>
       </aside>
@@ -119,6 +129,10 @@ const referenceFile = ref<File | null>(null)
 const referencePreview = ref('')
 const referenceName = ref('')
 let referenceObjectUrl = ''
+const maskFile = ref<File | null>(null)
+const maskPreview = ref('')
+const maskName = ref('')
+let maskObjectUrl = ''
 const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
 function pickReference(event: Event): void {
@@ -128,6 +142,7 @@ function pickReference(event: Event): void {
   if (!file) return
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为参考图'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '参考图不能超过 50MB'; return }
+  clearMask()
   if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)
   referenceObjectUrl = URL.createObjectURL(file)
   referenceFile.value = file
@@ -136,11 +151,33 @@ function pickReference(event: Event): void {
   error.value = ''
 }
 function clearReference(): void {
+  clearMask()
   if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)
   referenceObjectUrl = ''
   referenceFile.value = null
   referencePreview.value = ''
   referenceName.value = ''
+}
+function pickMask(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为蒙版'; return }
+  if (file.size > 50 * 1024 * 1024) { error.value = '蒙版不能超过 50MB'; return }
+  if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
+  maskObjectUrl = URL.createObjectURL(file)
+  maskFile.value = file
+  maskPreview.value = maskObjectUrl
+  maskName.value = file.name
+  error.value = ''
+}
+function clearMask(): void {
+  if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
+  maskObjectUrl = ''
+  maskFile.value = null
+  maskPreview.value = ''
+  maskName.value = ''
 }
 
 function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }
@@ -173,10 +210,10 @@ async function send(): Promise<void> {
   error.value = ''
   busy.value = true
   try {
-  const messageForAgent = referenceFile.value
-    ? `${text}\n\n（补充：我会上传一张参考图；请给基于参考图进行编辑的提示词，写清保留与要修改的部分。）`
-    : text
-  const result = await workshopApi.assistant({ message: messageForAgent, model: chatModel.value, history })
+    const messageForAgent = referenceFile.value
+      ? `${text}\n\n（补充：我会上传一张参考图${maskFile.value ? '和一张蒙版（透明区域=需要重绘）' : ''}；请给基于参考图进行编辑的提示词，写清保留与要修改的部分${maskFile.value ? '，并说明只改蒙版区域' : ''}。）`
+      : text
+    const result = await workshopApi.assistant({ message: messageForAgent, model: chatModel.value, history })
     messages.value.push({ id: id(), role: 'assistant', content: result.reply || '已整理完成。', prompt: result.prompt || '', images: [], error: '', generating: false })
     if (!result.prompt) error.value = 'Agent 这次没有给出绘画提示词，可以继续让它「整理成提示词」。'
   } catch (err) {
@@ -194,13 +231,14 @@ async function generate(message: KlongMessage): Promise<void> {
     let result
     if (referenceFile.value) {
       const form = new FormData()
-      form.append('prompt', message.prompt)
+      form.append('prompt', maskFile.value ? `${message.prompt}\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。` : message.prompt)
       form.append('model', imageModel.value)
       form.append('n', String(count.value))
       form.append('quality', quality.value)
       if (size.value) form.append('size', size.value)
       form.append('response_format', 'url')
       form.append('images', referenceFile.value, referenceFile.value.name)
+      if (maskFile.value) form.append('mask', maskFile.value, maskFile.value.name)
       result = await workshopApi.edit(form)
     } else {
       result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: count.value, size: size.value || null, quality: quality.value })

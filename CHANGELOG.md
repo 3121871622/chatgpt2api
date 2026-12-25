@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.6.5] 2026-12-26 06:51 — Klong 蒙版局部重绘（Mask）接入（迁移继续）
+
+### Added — Klong 蒙版上传
+- 选参考图后新增「选择蒙版（可选）」：PNG/JPG/WebP ≤50MB，预览/文件名/移除；替换参考图或移除参考图会自动清空蒙版，避免尺寸不匹配。
+- 生成时若同时有蒙版，`FormData` 追加 `mask`（不改后端，接口本来已走 `parse_image_edit_request` → `mask_sources`），prompt 追加「仅重绘蒙版透明区域，其他保持原样」；Agent 上下文也会说明有蒙版，提示词要求只改蒙版区域。
+- 仍未迁移：蒙版在线绘制/反选/羽化、与参考图尺寸校验、模型是否支持蒙版的自动提示，以及 GIF/SVG/精确像素等；继续按 M3。
+
+### Verification — 2.6.5
+- Edge 实测 `/user/#/klong`：预置带提示词的 assistant 消息 → 选 304,602B 参考图 → 生成 1080×1080 蒙版 PNG（27,172B，中心透明）→ 蒙版预览加载、两个名称可见 → 点生成 → 1 张结果图成功、无错误。CDP 解码 edit 请求：`hasMask=true`（含 `name="mask"`）、`hasMaskFilename=true`（`mask-test.png`）、`hasMaskPrompt=true`（追加「已上传蒙版…」）；无 JS 异常/控制台错误。
+- 部署：2026-12-26 06:52 CST `qingmeng-gpt:2.6.5`（`sha256:52e4dacb2e46224be97bc2a7d47d80fa03315d5c48243bc589888af72dc3cd43`），`/version=2.6.5`、healthy；DB 快照 `/root/qingmeng_before_265.sql.gz`（84,044,297B）；备份 tag `qingmeng/qingmeng-gpt:2.6.5-pre-210-20261225-225236`。验收临时用户/会话/1 条计费记录已清理，邮箱验证恢复 true。
+
 ## [2.6.4] 2026-12-26 06:42 — GenBox 本地纯色背景抠图（迁移继续）
 
 ### Added — GenBox 独立子页「抠图」
