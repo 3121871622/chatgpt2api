@@ -93,7 +93,14 @@
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
         </div>
-        <div ref="canvasEl" v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @pointerdown="startPan" @wheel="onWheel">
+        <div v-if="rounds.length" class="up-minimaprow">
+          <span class="up-field__hint">小地图（点击跳转）</span>
+          <div class="up-studiominimap" :style="{ width: `${miniWidth}px`, height: `${miniHeight}px` }" aria-label="画布小地图" @click="onMiniClick">
+            <button v-for="round in rounds" :key="round.id" type="button" class="up-studiominimap__node" :style="{ left: `${round.x * miniScale}px`, top: `${round.y * miniScale}px`, width: `${Math.max(3, 354 * miniScale)}px`, height: `${Math.max(5, 120 * miniScale)}px` }" :aria-label="`跳转到节点：${round.prompt.slice(0, 40)}`" @click.stop="jumpToNode(round)"></button>
+            <span class="up-studiominimap__viewport" :style="miniViewportStyle"></span>
+          </div>
+        </div>
+        <div ref="canvasEl" v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @scroll.passive="syncViewport" @pointerdown="startPan" @wheel="onWheel">
           <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
           <svg v-if="edges.length" class="up-studioedges" :width="canvasWidth" :height="canvasHeight" :viewBox="`0 0 ${canvasWidth} ${canvasHeight}`" aria-hidden="true">
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
@@ -246,8 +253,36 @@ const edges = computed(() => {
     .map((round) => {
       const parent = byId.get(round.parentId as string) as CanvasRound
       return { id: `${parent.id}->${round.id}`, x1: parent.x + 177, y1: parent.y + 145, x2: round.x + 177, y2: round.y + 25 }
-    })
+  })
 })
+const viewport = ref({ left: 0, top: 0, width: 0, height: 0 })
+const miniScale = computed(() => Math.min(200 / canvasWidth.value, 110 / canvasHeight.value))
+const miniWidth = computed(() => Math.max(60, Math.round(canvasWidth.value * miniScale.value)))
+const miniHeight = computed(() => Math.max(50, Math.round(canvasHeight.value * miniScale.value)))
+const miniViewportStyle = computed(() => ({
+  left: `${(viewport.value.left / zoom.value) * miniScale.value}px`,
+  top: `${(viewport.value.top / zoom.value) * miniScale.value}px`,
+  width: `${Math.min(canvasWidth.value, viewport.value.width / zoom.value) * miniScale.value}px`,
+  height: `${Math.min(canvasHeight.value, viewport.value.height / zoom.value) * miniScale.value}px`,
+}))
+function syncViewport(): void {
+  const el = canvasEl.value
+  if (!el) return
+  viewport.value = { left: el.scrollLeft, top: el.scrollTop, width: el.clientWidth, height: el.clientHeight }
+}
+function jumpToNode(round: CanvasRound): void {
+  const el = canvasEl.value
+  if (!el) return
+  el.scrollTo({ left: Math.max(0, round.x * zoom.value - 60), top: Math.max(0, round.y * zoom.value - 60), behavior: 'smooth' })
+}
+function onMiniClick(event: MouseEvent): void {
+  const el = canvasEl.value
+  if (!el) return
+  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  const pointX = ((event.clientX - rect.left) / miniScale.value) * zoom.value
+  const pointY = ((event.clientY - rect.top) / miniScale.value) * zoom.value
+  el.scrollTo({ left: Math.max(0, pointX - el.clientWidth / 2), top: Math.max(0, pointY - el.clientHeight / 2), behavior: 'smooth' })
+}
 function id(): string { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
 function loadArray<T>(key: string): T[] {
   try {
@@ -639,12 +674,15 @@ watch(rounds, () => {
   const ids = new Set(rounds.value.map((round) => round.id))
   if (selectedIds.value.some((id) => !ids.has(id))) selectedIds.value = selectedIds.value.filter((id) => ids.has(id))
 }, { deep: true })
+watch([zoom, rounds], () => { void nextTick(syncViewport) }, { deep: true })
 onMounted(async () => {
   restoreState()
   initHistory()
   window.addEventListener('keydown', onHistoryKey)
   await loadModels()
   await loadFromQuery()
+  await nextTick()
+  syncViewport()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onDrag)
@@ -679,6 +717,11 @@ onBeforeUnmount(() => {
 .up-studio__canvastools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 14px; }
 .up-studio__toolspacer { flex: 1 1 auto; }
 .up-studio__file { display: none; }
+.up-minimaprow { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
+.up-studiominimap { position: relative; flex: none; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--card)); overflow: hidden; cursor: pointer; }
+.up-studiominimap__node { position: absolute; border: 0; border-radius: 2px; padding: 0; background: hsl(var(--primary) / .38); cursor: pointer; }
+.up-studiominimap__node:hover { background: hsl(var(--primary)); }
+.up-studiominimap__viewport { position: absolute; border: 1.5px solid hsl(var(--primary)); border-radius: 2px; background: hsl(var(--primary) / .12); pointer-events: none; box-sizing: border-box; }
 .up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
 .up-studiocanvas { cursor: grab; }
 .up-studiocanvas:active { cursor: grabbing; }
