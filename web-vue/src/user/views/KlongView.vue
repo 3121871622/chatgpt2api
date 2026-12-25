@@ -57,6 +57,10 @@
         <label>Agent 文本模型
           <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
         </label>
+        <label>Agent 技能
+          <select v-model="skillId" class="up-input"><option v-for="skill in skills" :key="skill.id" :value="skill.id">{{ skill.label }}</option></select>
+        </label>
+        <p v-if="activeSkill.instruction" class="up-field__hint">{{ activeSkill.description }}</p>
         <label>绘画模型
           <select v-model="imageModel" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
         </label>
@@ -93,7 +97,7 @@
 </template>
 
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
@@ -113,7 +117,17 @@ type KlongMessage = {
 
 const KEY = 'qm_klong_agent_chat_v1'
 const ideas = ['雨夜霓虹街头的橘猫，电影感竖版', '用等距视角画一台透明外壳的复古相机', '给上一轮画面换成水彩插画风格，保留构图']
+const skills = [
+  { id: 'none', label: '通用创作', description: '', instruction: '' },
+  { id: 'ecom', label: '电商主图', description: '主体突出、干净背景、留出标题区、商业摄影光线。', instruction: '电商主图设计：主体居中突出、干净简洁背景、商业摄影柔光，留出标题留白；不要无关文字、水印或杂物。' },
+  { id: 'logo', label: '品牌 Logo', description: '简洁矢量标志，适合缩放，不要复杂背景。', instruction: '品牌 Logo 设计：扁平矢量风格、简洁几何图形、单一视觉焦点、无背景或纯色背景、适合缩放；不要照片质感、水印或杂乱装饰。' },
+  { id: 'illustration', label: '绘本插画', description: '柔和手绘插画、绘本叙事与温润配色。', instruction: '绘本插画：柔和手绘质感、温润配色、自然光、有故事氛围；构图清楚，避免照片写实与过度锐化。' },
+  { id: 'storyboard', label: '电影分镜', description: '分镜镜头语言：景别、主体、动作、光线。', instruction: '电影分镜：按「镜头景别/主体/动作/环境/光线/氛围」组织画面，强调镜头语言和叙事张力；不要随意添加文字。' },
+  { id: 'product', label: '产品摄影', description: '棚拍质感、材质细节、干净高级。', instruction: '产品摄影：棚拍布光、干净背景、材质与细节清晰、画面高级有质感；保持产品形态真实，不添加水印或无关文字。' },
+]
 const messages = ref<KlongMessage[]>([])
+const skillId = ref('none')
+const activeSkill = computed(() => skills.find((skill) => skill.id === skillId.value) || skills[0])
 const draft = ref('')
 const error = ref('')
 const modelsError = ref('')
@@ -210,9 +224,11 @@ async function send(): Promise<void> {
   error.value = ''
   busy.value = true
   try {
-    const messageForAgent = referenceFile.value
-      ? `${text}\n\n（补充：我会上传一张参考图${maskFile.value ? '和一张蒙版（透明区域=需要重绘）' : ''}；请给基于参考图进行编辑的提示词，写清保留与要修改的部分${maskFile.value ? '，并说明只改蒙版区域' : ''}。）`
-      : text
+    const skillBlock = activeSkill.value.instruction ? `【技能：${activeSkill.value.label}】\n${activeSkill.value.instruction}` : ''
+    const referenceBlock = referenceFile.value
+      ? `（补充：我会上传一张参考图${maskFile.value ? '和一张蒙版（透明区域=需要重绘）' : ''}；请给基于参考图进行编辑的提示词，写清保留与要修改的部分${maskFile.value ? '，并说明只改蒙版区域' : ''}。）`
+      : ''
+    const messageForAgent = [skillBlock, referenceBlock, text].filter(Boolean).join('\n\n')
     const result = await workshopApi.assistant({ message: messageForAgent, model: chatModel.value, history })
     messages.value.push({ id: id(), role: 'assistant', content: result.reply || '已整理完成。', prompt: result.prompt || '', images: [], error: '', generating: false })
     if (!result.prompt) error.value = 'Agent 这次没有给出绘画提示词，可以继续让它「整理成提示词」。'
