@@ -23,7 +23,12 @@
           <input id="genbox-edit-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-genboxedit__file" @change="pickFile" />
           <span class="up-field__hint">{{ sourceName || (sourceUrl ? '当前底图来自上一张结果' : '支持 PNG / JPG / WebP / GIF') }}</span>
         </div>
-        <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
+        <div class="up-genboxedit__prompthead">
+          <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
+          <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim()" @click="enhancePrompt">
+            <UiIcon :name="assistBusy ? 'loader' : 'sparkles'" :size="14" />{{ assistBusy ? '优化中…' : '让助手优化修改要求' }}
+          </button>
+        </div>
         <textarea id="genbox-edit-prompt" v-model="prompt" class="up-textarea" rows="4" maxlength="50000" placeholder="例如：把背景换成黄昏的海边，保留人物和构图不变"></textarea>
         <div class="up-genboxedit__controls">
           <label>模型
@@ -85,6 +90,8 @@ const modelsError = ref('')
 const model = ref('')
 const prompt = ref('')
 const quality = ref('auto')
+const chatModel = ref('gpt-6')
+const assistBusy = ref(false)
 const sourceFile = ref<File | null>(null)
 const sourceUrl = ref('')
 const sourcePreview = ref('')
@@ -170,10 +177,26 @@ function saveLatest(): void {
   toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
 }
 
+async function enhancePrompt(): Promise<void> {
+  const text = prompt.value.trim()
+  if (!text || assistBusy.value) return
+  if (text.length > 4000) { error.value = '修改要求超过 4000 字符，请缩短后再让助手优化'; return }
+  assistBusy.value = true
+  error.value = ''
+  try {
+    const result = await workshopApi.assistant({ message: `请把这段图片修改要求改写得更清楚、更适合图像编辑模型；保留原意和要保留/要修改的部分：\n${text}`, model: chatModel.value, history: [] })
+    if (result.prompt) { prompt.value = result.prompt.slice(0, 50000); toastSuccess('已优化修改要求') }
+    else error.value = result.reply || '助手这次没有返回可用修改要求'
+  } catch (err) { error.value = errorMessage(err, '修改要求优化失败，请稍后重试') }
+  finally { assistBusy.value = false }
+}
+
 onMounted(async () => {
   try {
     const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
+    const all = result.items || []
+    imageModels.value = all.filter((m) => m.kind === 'image')
+    chatModel.value = all.find((m) => m.kind !== 'image' && m.kind !== 'video' && m.model !== 'auto')?.model || 'gpt-6'
     model.value = imageModels.value[0]?.model || ''
   } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
 })
@@ -190,6 +213,7 @@ onBeforeUnmount(() => { for (const url of createdObjectUrls) URL.revokeObjectURL
 .up-genboxedit__file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 .up-genboxedit__pick { cursor: pointer; }
 .up-genboxedit__controls { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.up-genboxedit__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .up-genboxedit__controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .up-genboxedit__empty { display: flex; flex-direction: column; gap: 6px; align-items: center; text-align: center; color: hsl(var(--muted-foreground)); padding: 32px 12px; font-size: 12px; }

@@ -18,7 +18,12 @@
         <div><p class="up-kicker">ONE PROMPT · MANY MODELS</p><h2>提示词与对比模型</h2></div>
         <span class="up-field__hint">使用当前账号余额计费，失败不扣费</span>
       </div>
-      <label for="genbox-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
+      <div class="up-genbox__prompthead">
+        <label for="genbox-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
+        <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim()" @click="enhancePrompt">
+          <UiIcon :name="assistBusy ? 'loader' : 'sparkles'" :size="14" />{{ assistBusy ? '优化中…' : '让助手优化提示词' }}
+        </button>
+      </div>
       <textarea id="genbox-prompt" v-model="prompt" class="up-textarea up-genbox__prompt" rows="4" maxlength="50000" placeholder="输入同一段提示词，例如：清晨海边的玻璃小屋，暖色阳光，电影感，超清细节"></textarea>
       <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 最多同时对比 4 个模型</p>
       <div class="up-genbox__models" role="group" aria-label="选择对比模型">
@@ -97,6 +102,8 @@ const prompt = ref('')
 const size = ref('')
 const count = ref(1)
 const quality = ref('auto')
+const chatModel = ref('gpt-6')
+const assistBusy = ref(false)
 const imageModels = ref<PriceItem[]>([])
 const selected = ref<string[]>([])
 const modelsLoaded = ref(false)
@@ -161,10 +168,26 @@ function saveRun(run: CompareRun): void {
   else if (run.images.length) toastSuccess('这些图片已在媒体库中')
 }
 
+async function enhancePrompt(): Promise<void> {
+  const text = prompt.value.trim()
+  if (!text || assistBusy.value) return
+  if (text.length > 4000) { error.value = '提示词超过 4000 字符，请缩短后再让助手优化'; return }
+  assistBusy.value = true
+  error.value = ''
+  try {
+    const result = await workshopApi.assistant({ message: `请把这段绘画提示词改写得更完整、更适合图像模型，保留原意与所有关键细节：\n${text}`, model: chatModel.value, history: [] })
+    if (result.prompt) { prompt.value = result.prompt.slice(0, 50000); toastSuccess('已优化提示词，确认后开始对比') }
+    else error.value = result.reply || '助手这次没有返回可用提示词'
+  } catch (err) { error.value = errorMessage(err, '提示词优化失败，请稍后重试') }
+  finally { assistBusy.value = false }
+}
+
 onMounted(async () => {
   try {
     const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((item) => item.kind === 'image')
+    const all = result.items || []
+    imageModels.value = all.filter((item) => item.kind === 'image')
+    chatModel.value = all.find((item) => item.kind !== 'image' && item.kind !== 'video' && item.model !== 'auto')?.model || 'gpt-6'
     if (imageModels.value.length) selected.value = imageModels.value.slice(0, Math.min(2, imageModels.value.length)).map((item) => item.model)
     modelsLoaded.value = true
   } catch (err) {
@@ -176,6 +199,7 @@ onMounted(async () => {
 <style scoped>
 .up-genbox__setup { padding: 18px; display: flex; flex-direction: column; gap: 9px; }
 .up-genbox__prompt { resize: vertical; }
+.up-genbox__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .up-genbox__models { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
 .up-genbox__model { display: flex; align-items: center; gap: 7px; text-align: left; border: 1px solid hsl(var(--border)); border-radius: 9px; background: transparent; color: hsl(var(--foreground)); padding: 8px 9px; cursor: pointer; font-size: 12px; }
 .up-genbox__model small { color: hsl(var(--muted-foreground)); margin-left: auto; white-space: nowrap; }

@@ -11,6 +11,9 @@
   (`ghcr.io/3121871622/chatgpt2api:<VERSION>` and `:latest`).
 - Keep `VERSION`, `pyproject.toml`, `web-vue/package.json` and the
   `CHANGELOG.md` heading on the same version.
+- **Version numbering (user policy, 2026-12-26)**: increment the patch digit
+  for each update (`2.5.0 → 2.5.1 → … → 2.5.9`), and only then bump the
+  minor (`2.5.9 → 2.6.0`). Do not jump minor on every release.
 
 ## Changelog
 
