@@ -217,6 +217,12 @@ export interface WorkshopGenerateResult {
   message?: string
 }
 
+export interface WorkshopAssistantReply {
+  reply: string
+  prompt: string
+  model: string
+}
+
 export interface PriceItem {
   model: string
   unit: string

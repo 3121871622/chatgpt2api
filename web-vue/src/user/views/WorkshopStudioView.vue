@@ -1,0 +1,461 @@
+<template>
+  <div class="up-view up-studio">
+    <PageHead eyebrow="CREATIVE STUDIO · BETA" title="画布与创意助手">
+      <template #actions>
+        <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
+        <button type="button" class="up-btn" @click="newCanvas"><UiIcon name="plus" :size="15" />新画布</button>
+      </template>
+      把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手只帮你改提示词，不会自动生成或扣费。
+    </PageHead>
+
+    <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
+      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ pageError }}</div>
+    </div>
+
+    <div class="up-studio__grid">
+      <section class="up-studio__canvascol" aria-label="画布">
+        <div id="studio-composer" class="up-card up-studio__composer">
+          <div class="up-sectionhead">
+            <div><p class="up-kicker">NEW PROMPT NODE</p><h2>添加提示词节点</h2></div>
+            <span class="up-field__hint">生成前会检查内容合规</span>
+          </div>
+          <div v-if="referenceUrl" class="up-studiorref">
+            <img :src="referenceUrl" alt="当前参考图" />
+            <div>
+              <strong>当前参考图</strong>
+              <span>本节点将调用图片编辑接口，保留原图并应用新提示词。</span>
+            </div>
+            <button type="button" class="up-linkbtn" @click="referenceUrl = ''">移除</button>
+          </div>
+          <label for="studio-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
+          <textarea id="studio-prompt" v-model="newPrompt" class="up-textarea up-studio__prompt" rows="4" maxlength="50000" placeholder="描述画面、风格和构图；也可以把右侧助手的提示词带到这里"></textarea>
+
+          <div v-if="imageModels.length" class="up-studio__models" role="group" aria-label="图像模型">
+            <button v-for="m in imageModels" :key="m.model" type="button" class="up-studiomodel" :class="{ 'is-active': newModel === m.model }" :aria-pressed="newModel === m.model" @click="newModel = m.model">
+              <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="18" />
+              <span>{{ m.display_name || m.model }}</span>
+              <small>{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</small>
+            </button>
+          </div>
+          <p v-else-if="modelsLoaded" class="up-field__hint">当前分组暂无可用图像模型。</p>
+
+          <details class="up-studio__advanced">
+            <summary>更多设置</summary>
+            <div class="up-studio__advgrid">
+              <label>尺寸
+                <select v-model="newSize" class="up-input">
+                  <option value="">自动</option>
+                  <option value="1024x1024">1024 × 1024</option>
+                  <option value="1024x1536">1024 × 1536</option>
+                  <option value="1536x1024">1536 × 1024</option>
+                </select>
+              </label>
+              <label>张数
+                <select v-model.number="newCount" class="up-input">
+                  <option :value="1">1 张</option><option :value="2">2 张</option><option :value="3">3 张</option><option :value="4">4 张</option>
+                </select>
+              </label>
+              <label>质量
+                <select v-model="newQuality" class="up-input">
+                  <option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option>
+                </select>
+              </label>
+            </div>
+          </details>
+          <div class="up-studio__composerfoot">
+            <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
+            <button type="button" class="up-btn up-btn--primary" :disabled="!newPrompt.trim() || !newModel || creating" @click="createRound">
+              <UiIcon :name="creating ? 'loader' : 'sparkles'" :size="16" />{{ creating ? '正在生成…' : '生成新节点' }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="!rounds.length" class="up-studio__empty">
+          <UiIcon name="sparkles" :size="32" />
+          <strong>画布还是空的</strong>
+          <span>先在上方写一个提示词，点「生成新节点」；结果出来后可以拖动画布节点，也可以用结果图继续编辑。</span>
+        </div>
+        <div v-else class="up-studiocanvas" :style="{ minHeight: `${canvasHeight}px` }" aria-label="提示词节点画布">
+          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
+            <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
+              <span class="up-kicker">PROMPT {{ index + 1 }}</span>
+              <button type="button" class="up-canvasnode__del" aria-label="删除这个节点" title="删除节点" @click.stop="removeRound(round.id)"><UiIcon name="x" :size="14" /></button>
+            </header>
+            <div v-if="round.refUrl" class="up-canvasnode__ref">
+              <img :src="round.refUrl" alt="参考图" />
+              <span>参考图</span>
+            </div>
+            <p class="up-canvasnode__prompt">{{ round.prompt }}</p>
+            <p class="up-canvasnode__meta">{{ round.model }}<template v-if="round.size"> · {{ round.size }}</template> · {{ round.count }} 张</p>
+            <div v-if="round.status === 'running'" class="up-canvasnode__wait"><UiIcon name="loader" :size="18" /><span>正在生成，通常需要几十秒…</span></div>
+            <div v-else-if="round.status === 'error'" class="up-alert up-alert--warning" role="alert">
+              <UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ round.error }}</div>
+            </div>
+            <div v-else-if="round.images.length" class="up-canvasnode__images" :class="{ 'is-multi': round.images.length > 1 }">
+              <figure v-for="(url, imageIndex) in round.images" :key="url">
+                <img :src="url" :alt="`节点 ${index + 1} 生成结果 ${imageIndex + 1}`" loading="lazy" />
+                <figcaption>
+                  <button type="button" class="up-linkbtn" @click="useAsReference(url)">作为参考图</button>
+                  <a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a>
+                </figcaption>
+              </figure>
+            </div>
+            <div class="up-canvasnode__actions">
+              <button type="button" class="up-btn up-btn--sm" :disabled="round.status === 'running'" @click="runRound(round)">{{ round.status === 'done' ? '重新生成' : '重试' }}</button>
+              <button type="button" class="up-btn up-btn--sm" @click="prepareAssistant(round.prompt)">让助手改写</button>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <aside class="up-card up-assistant" aria-label="创意助手">
+        <div class="up-sectionhead">
+          <div><p class="up-kicker">CREATIVE AGENT</p><h2>创意助手</h2></div>
+          <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
+        </div>
+        <p class="up-field__hint">用自然语言提出想法或修改要求。助手会返回一段可提交的提示词，点「带入画布」后再决定何时生成，不会静默扣费。</p>
+        <label v-if="chatModels.length" class="up-assistant__model">助手文本模型
+          <select v-model="chatModel" class="up-input">
+            <option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option>
+          </select>
+        </label>
+        <div v-if="chat.length" class="up-assistant__log">
+          <div v-for="m in chat" :key="m.id" class="up-assistant__msg" :class="`is-${m.role}`">
+            <span class="up-assistant__role">{{ m.role === 'user' ? '你' : '助手' }}</span>
+            <p>{{ m.content }}</p>
+            <pre v-if="m.prompt" class="up-assistant__prompt">{{ m.prompt }}</pre>
+            <div v-if="m.prompt" class="up-assistant__actions">
+              <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="applyAssistantPrompt(m.prompt)">带入画布</button>
+              <button type="button" class="up-btn up-btn--sm" :disabled="!newModel" @click="generateFromAssistant(m.prompt)">直接生成</button>
+            </div>
+          </div>
+        </div>
+        <p v-else class="up-hint">例如：「帮我画一只在雨夜街灯下的橘猫，水彩插画，暖色灯光，竖版。」<br>也可以：「把刚才的图改成水彩风格，保留构图。」</p>
+        <div v-if="assistantError" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ assistantError }}</div></div>
+        <form class="up-assistant__form" @submit.prevent="askAssistant">
+          <label for="studio-assistant">告诉助手你想画什么</label>
+          <textarea id="studio-assistant" v-model="assistantText" class="up-textarea" rows="3" maxlength="4000" placeholder="描述想法，或说要怎么修改已有画面"></textarea>
+          <button type="submit" class="up-btn up-btn--primary" :disabled="assistantBusy || !assistantText.trim() || !chatModel"><UiIcon :name="assistantBusy ? 'loader' : 'sparkles'" :size="15" />{{ assistantBusy ? '思考中…' : '问助手' }}</button>
+        </form>
+      </aside>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import PageHead from '../components/PageHead.vue'
+import ProviderIcon from '../components/ProviderIcon.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { billingApi, errorMessage, workshopApi } from '../api'
+import { formatMoney } from '../format'
+import { toastError, toastSuccess } from '../toast'
+import type { PriceItem } from '../types'
+
+type RoundStatus = 'running' | 'done' | 'error'
+type CanvasRound = {
+  id: string
+  prompt: string
+  model: string
+  n: number
+  size: string
+  quality: string
+  refUrl: string
+  images: string[]
+  status: RoundStatus
+  error: string
+  x: number
+  y: number
+}
+type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; prompt: string }
+
+const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
+const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
+const route = useRoute()
+const pageError = ref('')
+const rounds = ref<CanvasRound[]>([])
+const chat = ref<ChatItem[]>([])
+const imageModels = ref<PriceItem[]>([])
+const chatModels = ref<PriceItem[]>([])
+const modelsLoaded = ref(false)
+const newPrompt = ref('')
+const newModel = ref('')
+const newSize = ref('')
+const newCount = ref(1)
+const newQuality = ref('auto')
+const referenceUrl = ref('')
+const creating = ref(false)
+const assistantText = ref('')
+const assistantError = ref('')
+const assistantBusy = ref(false)
+const chatModel = ref('')
+const draggedId = ref('')
+
+let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
+
+const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
+function id(): string { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
+function loadArray<T>(key: string): T[] {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || '[]')
+    return Array.isArray(value) ? value : []
+  } catch { return [] }
+}
+function saveState(): void {
+  try {
+    localStorage.setItem(ROUNDS_KEY, JSON.stringify(rounds.value))
+    localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)))
+  } catch { /* storage can be unavailable in private windows */ }
+}
+
+function restoreState(): void {
+  rounds.value = loadArray<CanvasRound>(ROUNDS_KEY)
+    .filter((r) => r && typeof r.prompt === 'string')
+    .map((r) => ({ ...r, images: Array.isArray(r.images) ? r.images : [], status: r.status === 'running' ? 'error' : r.status || 'error', error: r.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (r.error || ''), n: Number(r.n) || 1, x: Number(r.x) || 30, y: Number(r.y) || 30 }))
+  chat.value = loadArray<ChatItem>(CHAT_KEY).filter((m) => m && (m.role === 'user' || m.role === 'assistant')).slice(-24)
+  if (rounds.value.some((r) => r.status === 'error')) saveState()
+}
+
+async function loadModels(): Promise<void> {
+  try {
+    const result = await billingApi.pricing()
+    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
+    chatModels.value = (result.items || []).filter((m) => m.kind !== 'image' && m.kind !== 'video')
+    if (!newModel.value && imageModels.value.length) newModel.value = imageModels.value[0].model
+    if (!chatModel.value) chatModel.value = chatModels.value.find((m) => m.model !== 'auto')?.model || chatModels.value[0]?.model || 'gpt-6'
+    modelsLoaded.value = true
+  } catch (err) {
+    pageError.value = errorMessage(err, '模型列表加载失败，请稍后重试')
+  }
+}
+
+async function loadFromQuery(): Promise<void> {
+  const from = String(route.query.from || '').trim()
+  if (!from) return
+  try {
+    const result = await workshopApi.item(from)
+    const item = result.item
+    if (!newPrompt.value) newPrompt.value = item.prompt || ''
+    if (item.model && imageModels.value.some((m) => m.model === item.model)) newModel.value = item.model
+  } catch { /* a stale workshop link should not block the studio */ }
+}
+
+function makeRound(prompt: string, refUrl = ''): CanvasRound {
+  const index = rounds.value.length
+  return {
+    id: id(), prompt, model: newModel.value, n: newCount.value, size: newSize.value,
+    quality: newQuality.value, refUrl, images: [], status: 'running', error: '',
+    x: 30 + (index % 2) * 386, y: 24 + Math.floor(index / 2) * 384,
+  }
+}
+
+async function runRound(round: CanvasRound): Promise<void> {
+  round.status = 'running'
+  round.error = ''
+  await nextTick()
+  try {
+    const result = round.refUrl
+      ? await workshopApi.editByUrl({ prompt: round.prompt, model: round.model, n: round.n, size: round.size || null, quality: round.quality, image_url: round.refUrl })
+      : await workshopApi.generate({ prompt: round.prompt, model: round.model, n: round.n, size: round.size || null, quality: round.quality })
+    round.images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!round.images.length) {
+      round.status = 'error'
+      round.error = result.message || '生成完成，但没有返回图片'
+    } else {
+      round.status = 'done'
+      toastSuccess(`已生成 ${round.images.length} 张图片`)
+    }
+  } catch (err) {
+    round.status = 'error'
+    round.error = errorMessage(err, '生成失败，请稍后重试')
+    toastError(round.error)
+  }
+}
+
+async function createRound(): Promise<void> {
+  if (creating.value) return
+  const prompt = newPrompt.value.trim()
+  if (!prompt) { toastError('请先输入提示词'); return }
+  if (!newModel.value) { toastError('当前没有可用图像模型'); return }
+  creating.value = true
+  const round = makeRound(prompt, referenceUrl.value)
+  rounds.value.push(round)
+  newPrompt.value = ''
+  referenceUrl.value = ''
+  try { await runRound(round) } finally { creating.value = false; saveState() }
+}
+
+function removeRound(idValue: string): void {
+  rounds.value = rounds.value.filter((r) => r.id !== idValue)
+  saveState()
+}
+
+function newCanvas(): void {
+  if ((rounds.value.length || chat.value.length) && !window.confirm('新画布会清空当前节点和助手对话，继续吗？')) return
+  rounds.value = []
+  chat.value = []
+  newPrompt.value = ''
+  referenceUrl.value = ''
+  assistantText.value = ''
+  assistantError.value = ''
+  saveState()
+}
+
+function absoluteUrl(url: string): string {
+  try { return new URL(url, window.location.origin).href } catch { return url }
+}
+
+async function useAsReference(url: string): Promise<void> {
+  referenceUrl.value = absoluteUrl(url)
+  newPrompt.value = ''
+  toastSuccess('已设为参考图，填好修改要求后生成新节点')
+  await nextTick()
+  document.getElementById('studio-composer')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  document.getElementById('studio-prompt')?.focus()
+}
+
+function startDrag(event: PointerEvent, round: CanvasRound): void {
+  if (event.button !== 0 || (event.target as HTMLElement).closest('button, a')) return
+  drag = { id: round.id, sx: event.clientX, sy: event.clientY, ox: round.x, oy: round.y }
+  draggedId.value = round.id
+  window.addEventListener('pointermove', onDrag)
+  window.addEventListener('pointerup', endDrag, { once: true })
+}
+function onDrag(event: PointerEvent): void {
+  if (!drag) return
+  const round = rounds.value.find((r) => r.id === drag?.id)
+  if (!round) return
+  round.x = Math.max(2, drag.ox + event.clientX - drag.sx)
+  round.y = Math.max(2, drag.oy + event.clientY - drag.sy)
+}
+function endDrag(): void {
+  window.removeEventListener('pointermove', onDrag)
+  drag = null
+  draggedId.value = ''
+  saveState()
+}
+
+function prepareAssistant(prompt: string): void {
+  assistantText.value = `请帮我优化这段画布提示词，让它更适合图像模型生成：\n${prompt}`
+  assistantError.value = ''
+  document.getElementById('studio-assistant')?.focus()
+  document.querySelector('.up-assistant')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+}
+
+function applyAssistantPrompt(prompt: string): void {
+  newPrompt.value = prompt
+  assistantError.value = ''
+  toastSuccess('已带入画布，确认模型后点「生成新节点」')
+  document.getElementById('studio-composer')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  document.getElementById('studio-prompt')?.focus()
+}
+
+async function generateFromAssistant(prompt: string): Promise<void> {
+  if (creating.value) return
+  newPrompt.value = prompt
+  await createRound()
+}
+
+async function askAssistant(): Promise<void> {
+  const message = assistantText.value.trim()
+  if (!message || assistantBusy.value || !chatModel.value) return
+  const history = chat.value.slice(-8).map((m) => ({
+    role: m.role,
+    content: m.role === 'assistant' && m.prompt
+      ? `${m.content}\n\n【上一轮提示词】\n${m.prompt}`
+      : m.content,
+  }))
+  const userItem: ChatItem = { id: id(), role: 'user', content: message, prompt: '' }
+  chat.value.push(userItem)
+  assistantText.value = ''
+  assistantError.value = ''
+  assistantBusy.value = true
+  saveState()
+  try {
+    const result = await workshopApi.assistant({ message, model: chatModel.value, history })
+    chat.value.push({ id: id(), role: 'assistant', content: result.reply || '已整理完成。', prompt: result.prompt || '' })
+    if (!result.prompt) assistantError.value = '助手这次没有给出可用的绘画提示词，可以再让它「整理成一段提示词」。'
+  } catch (err) {
+    chat.value = chat.value.filter((m) => m.id !== userItem.id)
+    assistantText.value = message
+    assistantError.value = errorMessage(err, '创意助手暂时不可用，请稍后重试')
+  } finally {
+    assistantBusy.value = false
+    saveState()
+  }
+}
+
+function clearChat(): void {
+  if (chat.value.length && !window.confirm('清空与创意助手的对话吗？')) return
+  chat.value = []
+  assistantError.value = ''
+  saveState()
+}
+
+watch([rounds, chat], saveState, { deep: true })
+onMounted(async () => {
+  restoreState()
+  await loadModels()
+  await loadFromQuery()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pointermove', onDrag)
+  window.removeEventListener('pointerup', endDrag)
+  saveState()
+})
+</script>
+
+<style scoped>
+.up-studio__grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 16px; align-items: start; }
+.up-studio__canvascol { min-width: 0; }
+.up-studio__composer { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
+.up-studio__prompt { resize: vertical; }
+.up-studio__models { display: flex; flex-wrap: wrap; gap: 6px; }
+.up-studiomodel { display: inline-flex; align-items: center; gap: 6px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: transparent; color: hsl(var(--foreground)); padding: 6px 8px; cursor: pointer; font-size: 12px; }
+.up-studiomodel small { color: hsl(var(--muted-foreground)); }
+.up-studiomodel.is-active { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.08); }
+.up-studio__advanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-studio__advgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.up-studio__advgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-studio__composerfoot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.up-studiorref { display: flex; align-items: center; gap: 10px; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 9px; }
+.up-studiorref img { width: 54px; height: 54px; object-fit: cover; border-radius: 7px; }
+.up-studiorref div { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-studiorref strong { color: hsl(var(--foreground)); }
+.up-studio__empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 44px 20px; color: hsl(var(--muted-foreground)); text-align: center; border: 1px dashed hsl(var(--border)); border-radius: 12px; margin-top: 14px; }
+.up-studio__empty strong { color: hsl(var(--foreground)); }
+.up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
+.up-canvasnode { position: absolute; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
+.up-canvasnode.is-running { border-color: hsl(var(--primary) / 0.5); }
+.up-canvasnode.is-error { border-color: hsl(var(--tone-warning-strong, 35 90% 45%) / 0.5); }
+.up-canvasnode__head { display: flex; justify-content: space-between; align-items: center; cursor: grab; user-select: none; touch-action: none; }
+.up-canvasnode__head:active { cursor: grabbing; }
+.up-canvasnode__del { border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
+.up-canvasnode__prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; max-height: 158px; overflow: auto; }
+.up-canvasnode__meta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-canvasnode__ref { position: relative; width: 92px; height: 92px; flex: none; }
+.up-canvasnode__ref img { width: 100%; height: 100%; object-fit: cover; border-radius: 7px; display: block; }
+.up-canvasnode__ref span { position: absolute; left: 5px; bottom: 5px; border-radius: 4px; background: hsl(var(--background) / 0.85); color: hsl(var(--foreground)); padding: 1px 5px; font-size: 10px; }
+.up-canvasnode__wait { display: flex; align-items: center; gap: 8px; color: hsl(var(--primary)); font-size: 12px; padding: 18px 0; }
+.up-canvasnode__images { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
+.up-canvasnode__images.is-multi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.up-canvasnode__images figure { margin: 0; min-width: 0; }
+.up-canvasnode__images img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 6px; display: block; background: hsl(var(--muted)); }
+.up-canvasnode__images figcaption { display: flex; justify-content: space-between; align-items: center; gap: 4px; margin-top: 3px; font-size: 11px; }
+.up-canvasnode__actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.up-assistant { padding: 16px; display: flex; flex-direction: column; gap: 9px; position: sticky; top: 12px; max-height: calc(100vh - 26px); overflow: auto; }
+.up-assistant__model { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-assistant__log { display: flex; flex-direction: column; gap: 8px; }
+.up-assistant__msg { border-radius: 8px; padding: 8px 10px; border: 1px solid hsl(var(--border)); }
+.up-assistant__msg.is-user { background: hsl(var(--primary) / 0.06); }
+.up-assistant__role { display: block; font-size: 10px; letter-spacing: .08em; text-transform: uppercase; color: hsl(var(--muted-foreground)); margin-bottom: 3px; }
+.up-assistant__msg p { margin: 0; font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.up-assistant__prompt { margin: 6px 0 0; padding: 7px; border-radius: 6px; background: hsl(var(--muted) / 0.6); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; max-height: 160px; overflow: auto; }
+.up-assistant__actions { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 7px; }
+.up-assistant__form { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid hsl(var(--border)); padding-top: 9px; }
+.up-assistant__form label { font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-assistant__form .up-btn { align-self: flex-end; }
+@media (max-width: 1100px) { .up-studio__grid { grid-template-columns: 1fr; } .up-assistant { position: static; max-height: none; } }
+@media (max-width: 560px) { .up-studio__advgrid { grid-template-columns: 1fr; } .up-canvasnode { width: calc(100vw - 70px); } }
+</style>

@@ -8,6 +8,19 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.1.0] 2026-12-26 03:38
+
+### Added — 画布 P1 + 对话创意助手
+- 新页面 **画布与创意助手**：`/user/#/workshop/studio`（route name `workshop-studio`），创意工坊右上角新增「画布 · 助手」入口。页面不引入新前端依赖，直接复用现有网关：生图走 `/api/user/workshop/generate`，参考图继续编辑走 `/api/user/workshop/edit`（JSON + `image_url`）。
+- 画布节点：输入提示词→选图像模型（保留供应商图标/价格）→生成节点；节点可拖动位置、单删、重试、重新生成，显示参考图、模型/尺寸/张数、生成中/失败状态和结果缩略图。点结果图「作为参考图」会带着该 URL 生成下一个编辑节点；节点、参考图关系、位置和对话存 `localStorage`（刷新后 running 的节点转为可重试的 error）；「新画布」清空节点与对话。
+- 创意助手：`POST /api/user/workshop/assistant` 用现有 `LoggedCall` + 文本 `/v1/chat/completions` 调用（不是图像接口，不会自动生图/扣费）。系统提示要求返回 JSON `{reply,prompt}`；对话历史会带上上一轮提示词。前端展示气泡与提示词，「带入画布」/「直接生成」由用户显式点击；支持对话清空、文本模型选择、失败回滚输入与错误提示。
+- 开源参考（按用户指定逐个看过）：[liwei9745/GenBox](https://github.com/liwei9745/GenBox)（GPL-3.0：同提示词多模型并排对比、精准改图批注/扩图/版本对比、提示词辅助、媒体库——下一轮工坊优先借鉴）、[yukkcat/klong-studio](https://github.com/yukkcat/klong-studio)（MIT：Vue3 + Python 多智能体工作台、全系图像/视频、提示词画廊一键带入 Agent 创作——下一轮对话绘画/视频借鉴）、[basketikun/infinite-canvas](https://github.com/basketikun/infinite-canvas)（MIT：无限画布 + 提示词节点 + 参考图编辑 + Agent 助手）。本版画布采用同构的最小交互：提示词节点→结果→作为参考继续编辑；助手只给提示词、用户确认后再生成。GenBox 为 GPL-3.0，不复制其代码，仅借鉴交互概念；其余为 MIT。
+
+### Verification — 2.1.0
+- Edge 实测：`/user/#/workshop/studio` 正常加载（7 个图像模型、2 个对话模型，无 JS 异常/横向溢出）；输入提示词生成 → 节点 `is-done`、1 张结果图、`img_ready=true`；点击「作为参考图」→ 下一节点带 `ref=true` 调 JSON image_url 编辑并 `is-done`、1 张结果图；创意助手真实调用文本模型返回 `reply` + 414 字符 `prompt`，点「带入画布」后 textarea 自动填入 414 字符。两次验收后临时用户/会话/4 条计费记录已清理，`email_verification_required` 已恢复 true。
+- 单元测试：`tests/test_user_workshop.py` 6 passed（新增 assistant JSON/纯文本降级 2 条）；`npx tsc --noEmit`、`npm run build` 通过（新增 `WorkshopStudioView-*.js`）。
+- 部署：2026-12-26 03:40 CST `qingmeng-gpt:2.1.0`（`sha256:9b6addeb9a9b997a2359d30c8db583a23a59c8b305fc35ba16880882c9e3c937`），`/version=2.1.0`、healthy；DB 快照 `/root/qingmeng_before_210.sql.gz`（84,105,067B）；备份 tag `qingmeng/qingmeng-gpt:2.1.0-pre-210-20261225-194037`。
+
 ## [2.0.4] 2026-12-26 02:55
 
 ### Added — 创意工坊扩充至 2500+ 且封面全部本地可显示

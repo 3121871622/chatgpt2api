@@ -30,6 +30,7 @@ import type {
   WalletPaymentOptions,
   WalletInfo,
   WorkshopGenerateResult,
+  WorkshopAssistantReply,
   WorkshopItem,
 } from './types'
 
@@ -175,6 +176,20 @@ export const workshopApi = {
       method: 'POST',
       data,
       timeout: 240_000,
+    }),
+  editByUrl: (data: { prompt: string; model: string; n: number; size?: string | null; quality: string; image_url: string }) =>
+    request<WorkshopGenerateResult>({
+      url: '/api/user/workshop/edit',
+      method: 'POST',
+      data,
+      timeout: 240_000,
+    }),
+  assistant: (data: { message: string; model: string; history: { role: 'user' | 'assistant'; content: string }[] }) =>
+    request<WorkshopAssistantReply>({
+      url: '/api/user/workshop/assistant',
+      method: 'POST',
+      data,
+      timeout: 120_000,
     }),
 }
 

@@ -137,3 +137,24 @@ def test_workshop_backfills_edit_mode_from_prompt_library(tmp_path, monkeypatch)
     updated = service.get_item(created["id"], published_only=False)
     assert updated and updated["image_mode"] == "edit"
     assert updated["params"]["size"] == "1024x1024"
+
+
+def test_workshop_assistant_parses_json_and_fenced_json():
+    from api.user_workshop import _parse_assistant_payload
+
+    reply, prompt = _parse_assistant_payload('{"reply":"已经整理好了","prompt":"a cat at night"}')
+    assert reply == "已经整理好了"
+    assert prompt == "a cat at night"
+
+    reply, prompt = _parse_assistant_payload('```json\n{"reply":"好","prompt":"watercolor forest"}\n```')
+    assert reply == "好"
+    assert prompt == "watercolor forest"
+
+
+def test_workshop_assistant_keeps_plain_reply_without_a_prompt():
+    from api.user_workshop import _assistant_reply_text, _parse_assistant_payload
+
+    result = {"choices": [{"message": {"role": "assistant", "content": "可以再具体一点吗？"}}]}
+    reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
+    assert reply == "可以再具体一点吗？"
+    assert prompt == ""

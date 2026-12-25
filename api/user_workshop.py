@@ -1,6 +1,7 @@
 """Creative workshop API: curated showcase + simple create flow (2.0.1)."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
@@ -14,8 +15,8 @@ from api.support import require_admin, resolve_image_base_url
 from services.application_database import DEFAULT_DATA_DIR
 from services.content_filter import check_request
 from services.log_service import LoggedCall
-from services.protocol import openai_v1_image_edit, openai_v1_image_generations
-from services.protocol.model_routing import ensure_image_model
+from services.protocol import openai_v1_chat_complete, openai_v1_image_edit, openai_v1_image_generations
+from services.protocol.model_routing import ensure_chat_model, ensure_image_model
 from services.user_portal_service import require_portal_user
 from services.user_workshop_service import (
     WorkshopError,
@@ -56,6 +57,72 @@ class WorkshopGeneratePayload(BaseModel):
     n: int = Field(default=1, ge=1, le=4)
     size: str | None = Field(default=None, max_length=64)
     quality: str = Field(default="auto", max_length=16)
+
+
+class WorkshopAssistantMessage(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    role: str = Field(default="user", max_length=16)
+    content: str = Field(default="", max_length=4000)
+
+
+class WorkshopAssistantPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    message: str = Field(min_length=1, max_length=4000)
+    history: list[WorkshopAssistantMessage] = Field(default_factory=list, max_length=20)
+    model: str = Field(default="gpt-6", max_length=200)
+
+
+_ASSISTANT_SYSTEM_PROMPT = """你是「倾梦GPT · 创意工坊」的绘画助手。
+你的任务是把用户的口语化想法整理成可直接提交给图像模型的完整提示词，并简短回复。
+规则：
+1. 保留用户明确指定的主体、数量、风格、构图、光线、材质、文字和尺寸信息；不要擅自替换。
+2. 用户要求修改已有图片时，明确写清「基于参考图」并区分需要保留与需要修改的内容。
+3. 用户只是在提问或没有画面需求时，prompt 可以为空字符串。
+4. 不要虚构用户未要求的品牌、版权角色或不存在的参考图。
+只输出一个 JSON 对象，不要 markdown 代码块，不要 JSON 以外的任何字符：
+{"reply": "1-3句中文说明", "prompt": "完整、可执行的绘画提示词"}"""
+
+
+def _assistant_reply_text(result: Any) -> str:
+    """Extract text from a non-streaming chat-completions response."""
+    if not isinstance(result, dict):
+        return ""
+    choices = result.get("choices") or []
+    first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    message = first.get("message") if isinstance(first.get("message"), dict) else {}
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        return "".join(
+            str(part.get("text") or "")
+            for part in content
+            if isinstance(part, dict)
+        ).strip()
+    return ""
+
+
+def _parse_assistant_payload(text: str) -> tuple[str, str]:
+    """Accept a JSON object, tolerating optional markdown fences."""
+    raw = str(text or "").strip()
+    raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```$", "", raw)
+    try:
+        start = raw.find("{")
+        end = raw.rfind("}")
+        obj = json.loads(raw[start:end + 1]) if start >= 0 and end > start else {}
+    except (TypeError, ValueError):
+        obj = {}
+    if isinstance(obj, dict):
+        reply = str(obj.get("reply") or "").strip()
+        prompt = str(obj.get("prompt") or "").strip()
+        if prompt:
+            return reply or "已整理成提示词，可以带入画布继续创作。", prompt
+    # Older/clumsy models may ignore the JSON envelope; keep the reply
+    # visible rather than turning a useful answer into an empty error.
+    return raw or "助手没有返回内容，请换个说法再试一次。", ""
 
 
 _COVER_NAME = re.compile(r"^[a-f0-9]{32}\.(?:jpg|jpeg|png|webp|gif)$")
@@ -101,6 +168,63 @@ def create_router() -> APIRouter:
         if item is None:
             raise HTTPException(status_code=404, detail={"error": "作品不存在或已下架"})
         return {"item": item}
+
+    @router.post("/api/user/workshop/assistant")
+    async def user_workshop_assistant(
+        body: WorkshopAssistantPayload,
+        request: Request,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        """Turn a chat request into a ready-to-use image prompt.
+
+        This is a text-only helper: it never generates or charges an image.
+        The user decides when to bring the prompt into a canvas node and run it.
+        """
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        message = str(body.message or "").strip()
+        if not message:
+            raise HTTPException(status_code=400, detail={"error": "请输入你想画的内容"})
+        model = str(body.model or "gpt-6").strip() or "gpt-6"
+        ensure_chat_model(model)
+        history: list[dict[str, str]] = []
+        for item in list(body.history or [])[-10:]:
+            role = str(item.role or "").strip().lower()
+            content = str(item.content or "").strip()[:4000]
+            if role in {"user", "assistant"} and content:
+                history.append({"role": role, "content": content})
+        chat_messages: list[dict[str, str]] = [
+            {"role": "system", "content": _ASSISTANT_SYSTEM_PROMPT},
+            *history,
+            {"role": "user", "content": message},
+        ]
+        identity: dict[str, Any] = {
+            "id": "",
+            "name": "创意工坊助手",
+            "role": "user",
+            "owner_user_id": uid,
+            "model_limits": [],
+            "quota_cents": 0,
+        }
+        call = LoggedCall(
+            identity, "/v1/chat/completions", model, "创意工坊创意助手", request_text=message,
+        )
+        try:
+            await run_in_threadpool(check_request, message)
+        except HTTPException as exc:
+            call.log("调用失败", status="failed", error=str(exc.detail))
+            raise
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": chat_messages,
+            "stream": False,
+            "temperature": 0.6,
+            "base_url": resolve_image_base_url(request),
+        }
+        result = await call.run(openai_v1_chat_complete.handle, payload)
+        reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
+        return {"reply": reply[:2000], "prompt": prompt[:50000], "model": model}
 
     @router.post("/api/user/workshop/generate")
     async def user_workshop_generate(

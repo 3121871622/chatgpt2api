@@ -69,6 +69,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '开始创作' },
       },
       {
+        path: 'workshop/studio',
+        name: 'workshop-studio',
+        component: () => import('./views/WorkshopStudioView.vue'),
+        meta: { title: '画布与创意助手' },
+      },
+      {
         path: 'keys',
         name: 'keys',
         component: () => import('./views/KeysView.vue'),
@@ -109,7 +115,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'keys', 'usage', 'invite', 'audit', 'profile'])
+const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'workshop-studio', 'keys', 'usage', 'invite', 'audit', 'profile'])
 
 /**
  * Only same-app protected routes may be used as a post-login target.
