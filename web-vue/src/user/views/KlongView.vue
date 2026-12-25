@@ -2,6 +2,7 @@
   <div class="up-view up-klong">
     <PageHead eyebrow="KLONG · AGENT STUDIO" title="Klong 智能体工作台">
       <template #actions>
+        <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
       对话式创作：说出想法，Agent 整理成完整提示词并生成图像。独立菜单先迁移 Agent 对话→绘画；图像全套、视频、提示词画廊和 Agent Skills 继续迁入本菜单。
@@ -170,7 +171,14 @@ function clearChat(): void {
 }
 
 watch(messages, save, { deep: true })
-onMounted(async () => { restore(); await loadModels() })
+onMounted(async () => {
+  restore()
+  try {
+    const prefill = sessionStorage.getItem('qm_klong_prefill')
+    if (prefill) { draft.value = prefill; sessionStorage.removeItem('qm_klong_prefill') }
+  } catch { /* noop */ }
+  await loadModels()
+})
 onBeforeUnmount(save)
 </script>
 

@@ -94,6 +94,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: 'Klong 智能体工作台' },
       },
       {
+        path: 'klong/prompts',
+        name: 'klong-prompts',
+        component: () => import('./views/KlongPromptsView.vue'),
+        meta: { title: 'Klong 提示词画廊' },
+      },
+      {
         path: 'keys',
         name: 'keys',
         component: () => import('./views/KeysView.vue'),
@@ -134,7 +140,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'klong', 'canvas', 'keys', 'usage', 'invite', 'audit', 'profile'])
+const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'klong', 'klong-prompts', 'canvas', 'keys', 'usage', 'invite', 'audit', 'profile'])
 
 /**
  * Only same-app protected routes may be used as a post-login target.
