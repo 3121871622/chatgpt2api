@@ -1,0 +1,208 @@
+<template>
+  <UserCenterFormModal
+    :open="open"
+    :title="channel ? `编辑渠道 · ${channel.name}` : '添加渠道'"
+    subtitle="添加文本 / 绘画 / 视频模型的上游渠道，配置协议、地址、认证、模型绑定与调度参数。"
+    :busy="saving || loading"
+    busy-text="保存中…"
+    confirm-text="保存渠道"
+    @close="close"
+    @save="save"
+  >
+    <div v-if="loading" class="py-6 text-center text-xs text-muted-foreground">正在加载渠道…</div>
+    <div v-else class="flex flex-col gap-3">
+      <CalloutBox v-if="error" tone="error" size="sm">{{ error }}</CalloutBox>
+      <div class="grid gap-3 sm:grid-cols-2">
+        <FormField label="渠道名称" required>
+          <Input v-model="form.name" block placeholder="例如：OpenAI-主渠道" maxlength="120" />
+        </FormField>
+        <FormField label="渠道协议" required hint="OpenAI 兼容 / Gemini / FLUX / Seedream 等；不同协议使用对应上游格式。">
+          <select v-model="form.protocol" class="h-10 w-full rounded-lg border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary">
+            <option v-for="option in PROTOCOLS" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+        </FormField>
+      </div>
+      <FormField label="支持的模型能力" hint="绘画视频文本按需勾选；这里标识渠道能力，具体模型仍在下方绑定。">
+        <div class="flex flex-wrap gap-5">
+          <Checkbox v-model="form.text">文本</Checkbox>
+          <Checkbox v-model="form.image">绘画</Checkbox>
+          <Checkbox v-model="form.video">视频</Checkbox>
+        </div>
+      </FormField>
+      <FormField label="上游地址" hint="填写 API 基础地址，不要包含具体的 /chat/completions 或 /images/generations 路径。">
+        <Input v-model="form.base_url" block root-class="font-mono" :placeholder="protocolBase" />
+      </FormField>
+      <FormField label="API Key" :hint="channel?.api_key_configured ? `当前已配置：${channel.api_key_preview || '已配置'}。留空表示不修改。` : '可留空，稍后再配置；保存后不会回显完整密钥。'">
+        <Input v-model="form.api_key" block type="password" autocomplete="new-password" :placeholder="channel?.api_key_configured ? '留空保持当前密钥' : '输入上游 API Key'" />
+      </FormField>
+      <FormField label="模型绑定" hint="上游模型名列表，用逗号或换行分隔；同一模型可绑定多个渠道，按优先级和权重调度。">
+        <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <span class="text-[11px] text-muted-foreground">可从上游自动获取模型列表；已手动填写的模型会保留并合并。</span>
+          <Button size="xs" variant="outline" type="button" :disabled="saving || fetchingModels" @click="fetchUpstreamModels">
+            {{ fetchingModels ? '获取中…' : '从上游获取模型' }}
+          </Button>
+        </div>
+        <textarea v-model="form.modelsText" rows="3" class="ui-textarea-sm font-mono text-[11px]" placeholder="gpt-6, gpt-image-2, sora-2"></textarea>
+        <p v-if="modelsFetchNotice" class="mt-1 text-xs text-emerald-600">{{ modelsFetchNotice }}</p>
+        <CalloutBox v-if="modelsFetchError" tone="error" size="sm" class="mt-2">{{ modelsFetchError }}</CalloutBox>
+      </FormField>
+      <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        <FormField label="默认优先级" hint="数字越小越优先">
+          <Input v-model="form.priority" type="number" min="0" block root-class="font-mono" />
+        </FormField>
+        <FormField label="默认权重" hint="同优先级时按权重分配">
+          <Input v-model="form.weight" type="number" min="1" block root-class="font-mono" />
+        </FormField>
+        <FormField label="并发上限" hint="0 = 不限制">
+          <Input v-model="form.concurrency_limit" type="number" min="0" block root-class="font-mono" />
+        </FormField>
+        <FormField label="超时（秒）">
+          <Input v-model="form.timeout_seconds" type="number" min="1" max="3600" block root-class="font-mono" />
+        </FormField>
+      </div>
+      <FormField label="备注">
+        <textarea v-model="form.remark" rows="2" class="ui-textarea-sm" placeholder="可选：渠道用途、套餐限制等"></textarea>
+      </FormField>
+      <Checkbox v-model="form.enabled">启用渠道</Checkbox>
+      <CalloutBox tone="info" size="sm">
+        渠道记录用于上游配置管理；模型要出现在用户端模型广场，仍需在「用户系统 → 计费与定价 → 模型价格」中设置上架与定价。
+      </CalloutBox>
+    </div>
+  </UserCenterFormModal>
+</template>
+
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { Button, CalloutBox, Checkbox, FormField, Input } from 'nanocat-ui'
+import type { AdminModelChannel } from '@/api/userCenterAdmin'
+import { userCenterAdminApi } from '@/api/userCenterAdmin'
+import UserCenterFormModal from '@/views/user-center/UserCenterFormModal.vue'
+import { useToast } from '@/composables/useToast'
+import { errorMessage } from '@/lib/errorMessage'
+
+const props = defineProps<{ open: boolean; channel: AdminModelChannel | null }>()
+const emit = defineEmits<{ (e: 'close'): void; (e: 'saved'): void }>()
+const toast = useToast()
+const loading = ref(false)
+const saving = ref(false)
+const error = ref('')
+const fetchingModels = ref(false)
+const modelsFetchNotice = ref('')
+const modelsFetchError = ref('')
+const form = reactive({
+  name: '', protocol: 'openai', text: true, image: false, video: false, base_url: '', api_key: '',
+  modelsText: '', priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
+  enabled: true, remark: '',
+})
+
+const PROTOCOLS = [
+  { value: 'openai', label: 'OpenAI 兼容' },
+  { value: 'gemini', label: 'Google Gemini' },
+  { value: 'anthropic', label: 'Anthropic' },
+  { value: 'flux', label: 'FLUX' },
+  { value: 'seedream', label: 'Seedream / 火山方舟' },
+  { value: 'jimeng', label: '即梦' },
+  { value: 'qwen', label: '通义千问 / 万相' },
+  { value: 'doubao', label: '豆包' },
+  { value: 'grok', label: 'Grok / xAI' },
+  { value: 'ideogram', label: 'Ideogram' },
+  { value: 'recraft', label: 'Recraft' },
+  { value: 'custom', label: '自定义协议' },
+]
+const protocolBase = computed(() => ({
+  openai: 'https://api.openai.com/v1', gemini: 'https://generativelanguage.googleapis.com',
+  anthropic: 'https://api.anthropic.com', flux: 'https://api.bfl.ai',
+  seedream: 'https://ark.cn-beijing.volces.com/api/v3', qwen: 'https://dashscope.aliyuncs.com/api/v1',
+  grok: 'https://api.x.ai/v1', ideogram: 'https://api.ideogram.ai',
+  recraft: 'https://external.api.recraft.ai',
+}[form.protocol] || 'https://api.example.com/v1'))
+
+function fill(channel: AdminModelChannel | null): void {
+  form.name = channel?.name || ''
+  form.protocol = channel?.protocol || 'openai'
+  const caps = channel?.capabilities || ['text']
+  form.text = caps.includes('text')
+  form.image = caps.includes('image')
+  form.video = caps.includes('video')
+  form.base_url = channel?.base_url || ''
+  form.api_key = ''
+  form.modelsText = (channel?.models || []).join(', ')
+  form.priority = String(channel?.priority ?? 100)
+  form.weight = String(channel?.weight ?? 1)
+  form.concurrency_limit = String(channel?.concurrency_limit ?? 0)
+  form.timeout_seconds = String(channel?.timeout_seconds ?? 120)
+  form.enabled = channel?.enabled !== false
+  form.remark = channel?.remark || ''
+  fetchingModels.value = false
+  modelsFetchNotice.value = ''
+  modelsFetchError.value = ''
+}
+
+async function fetchUpstreamModels(): Promise<void> {
+  if (fetchingModels.value || saving.value) return
+  modelsFetchError.value = ''
+  modelsFetchNotice.value = ''
+  if (!form.base_url.trim()) {
+    modelsFetchError.value = '请先填写上游地址，再获取模型。'
+    return
+  }
+  fetchingModels.value = true
+  try {
+    const result = await userCenterAdminApi.fetchChannelModels({
+      protocol: form.protocol,
+      base_url: form.base_url.trim(),
+      api_key: form.api_key.trim(),
+      ...(props.channel ? { channel_id: props.channel.id } : {}),
+    })
+    const merged = [...new Set([...splitModels(form.modelsText), ...(result.models || [])])]
+    form.modelsText = merged.join(', ')
+    modelsFetchNotice.value = `已从上游获取 ${result.count || (result.models || []).length} 个模型，并合并到模型绑定。`
+    toast.success(`已获取 ${result.count || (result.models || []).length} 个模型`)
+  } catch (err) {
+    modelsFetchError.value = errorMessage(err, '获取上游模型失败，请检查上游地址和 API Key')
+  } finally {
+    fetchingModels.value = false
+  }
+}
+
+function close(): void {
+  if (saving.value) return
+  error.value = ''
+  emit('close')
+}
+
+function splitModels(value: string): string[] {
+  return [...new Set(value.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean))]
+}
+
+async function save(): Promise<void> {
+  if (saving.value) return
+  if (!form.name.trim()) { error.value = '请填写渠道名称'; return }
+  const capabilities = [...(form.text ? ['text'] : []), ...(form.image ? ['image'] : []), ...(form.video ? ['video'] : [])]
+  if (capabilities.length === 0) { error.value = '至少选择文本 / 绘画 / 视频一种能力'; return }
+  const numbers = [form.priority, form.weight, form.concurrency_limit, form.timeout_seconds].map(Number)
+  if (numbers.some((n) => !Number.isInteger(n))) { error.value = '优先级、权重、并发和超时必须为整数'; return }
+  saving.value = true
+  error.value = ''
+  try {
+    const payload = {
+      name: form.name.trim(), protocol: form.protocol, capabilities, base_url: form.base_url.trim(),
+      models: splitModels(form.modelsText), priority: numbers[0], weight: numbers[1],
+      concurrency_limit: numbers[2], timeout_seconds: numbers[3], enabled: form.enabled, remark: form.remark.trim(),
+      ...(form.api_key.trim() ? { api_key: form.api_key.trim() } : {}),
+    }
+    if (props.channel) await userCenterAdminApi.updateModelChannel(props.channel.id, payload)
+    else await userCenterAdminApi.createModelChannel(payload)
+    toast.success(props.channel ? '渠道已更新' : '渠道已添加')
+    emit('saved')
+  } catch (err) {
+    error.value = errorMessage(err, '保存渠道失败')
+  } finally {
+    saving.value = false
+  }
+}
+
+watch(() => [props.open, props.channel?.id], () => {
+  if (props.open) { error.value = ''; fill(props.channel) }
+}, { immediate: true })
+</script>

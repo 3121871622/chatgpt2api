@@ -14,6 +14,8 @@ export interface UserKey {
   image_quota_day: string
   image_quota_month: string
   expires_at?: string | null
+  key_available?: boolean
+  owner_user_id?: string
 }
 
 export interface UserKeyCreatePayload {
@@ -76,6 +78,9 @@ export const userKeysApi = {
 
   update: (keyId: string, updates: UserKeyUpdatePayload) =>
     apiClient.post<UserKeyUpdatePayload, UserKeyUpdateResponse>(`/api/auth/users/${keyId}`, updates),
+
+  secret: (keyId: string) =>
+    apiClient.get<never, { raw_key: string }>(`/api/auth/users/${encodeURIComponent(keyId)}/secret`),
 
   batch: (payload: UserKeyBatchPayload) =>
     apiClient.post<UserKeyBatchPayload, UserKeyBatchResponse>('/api/auth/users/batch', payload),

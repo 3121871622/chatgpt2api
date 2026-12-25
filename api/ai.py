@@ -180,10 +180,10 @@ def create_router() -> APIRouter:
 
     @router.get("/v1/models")
     async def list_models(authorization: str | None = Header(default=None)):
-        require_identity(authorization)
+        identity = require_identity(authorization)
         try:
             async with admission_gate().slot(30.0):
-                return await run_in_threadpool(openai_v1_models.list_models)
+                return await run_in_threadpool(openai_v1_models.list_models, identity)
         except AdmissionTimeout as exc:
             raise HTTPException(
                 status_code=503,

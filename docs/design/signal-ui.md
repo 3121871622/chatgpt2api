@@ -129,3 +129,62 @@ Measured on the rendered Dashboard, Accounts and Settings/Theme pages via
 - `normalizePalette()` maps a stored `theme-palette=editorial` to `default`
   automatically (no storage migration needed).
 - No backend, API, database or gateway changes.
+
+## Public status page (1.9.88)
+
+`/status` is a top-level, anonymous Vue route outside `AppShell`; it uses the
+existing Signal semantic tokens and does not introduce a separate design
+system. It shows per-model health bars, recent sanitized incidents, and a
+small recent-calls table. It has no admin navigation, no account/key fields,
+and no raw upstream error text.
+
+Checked with `design_audit` at **1440px and 390px**, plus a CDP-emulated 390px
+viewport in light and dark theme: no contrast, tap-target, or
+horizontal-overflow violations (`scrollWidth === innerWidth === 390`; only
+`.recent-table` scrolls inside its wrapper). Accepted audit advisories for this
+dense public page:
+
+- type scale: 11 sizes at 1440 / 10 at 390; the page combines the existing
+  Signal type steps with compact mono data labels in the 24-hour bar.
+- spacing grid: 14 non-4px-multiple values (5, 6, 7, 9, 10, 11, 13, 14, 15, 17)
+  in status-page-local CSS; legacy shell spacing is unchanged.
+- palette: 13 non-neutral colours because success/warning/error/info states
+  (three semantic tones plus their soft backgrounds) are all required by the
+  health status meaning; no decorative colours were added.
+
+The health bar is a text-labelled status region (`role="img"` with an
+`aria-label`), every hour also has a hover title, and reduced-motion disables
+the small hover transitions.
+
+## User portal and user center (1.9.89)
+
+The user portal is a separate Vite entry (`web-vue/user/index.html`) with its
+own auth store, client, router and `UserShell`; it deliberately does not import
+the admin `AppShell` or auth modules. It reuses only the Signal tokens, shared
+ui components and dark/light theme conventions. The admin "用户中心" is a
+single page of segmented tabs (users, groups, model prices, plans, recharge
+orders, payment, e-mail, portal settings) that reuses the existing
+`PagePanel`/`PanelHeader`/`ConsoleSegmentedTabs` patterns.
+
+- 1.9.89 user portal views (login, register, overview, wallet, plans, pricing,
+  keys, usage, profile) passed 1440px and 390px screenshots in light/dark
+  themes with no horizontal overflow and no console errors in the mock-API
+  CDP flow.
+- `design_audit` at 390px login: no violations. Overview at 1440px: six type
+  sizes (10, 11, 13, 15, 17, 40px), with only the accepted Signal dense-grid
+  spacing and semantic palette advisories.
+- Model prices are presented as explicit units: `元 / 1M tokens`, `元 / 张`,
+  `元 / 个视频`, `元 / 秒视频`; the default seed price is 0.10 元.
+- 1.9.90 user portal layout pass: one 1200px content container and shared
+  responsive gutters, a shared `PageHead` title/actions band, and a refactored
+  plan card (expiry, discount, included credit, cycle progress). 1440, 1024
+  and 390 screens in both themes remain overflow-free.
+- The admin/user two-entry build is deliberately emitted as two single-entry
+  passes (`vite build --mode admin`, then `--mode user`).  A one-pass
+  multi-input Rollup build hoists shared CSS before admin-only nanocat-ui
+  utilities and reverses responsive cascade order.
+- 1.9.91 replaces the user pricing table with a responsive model-card grid
+  (kind filter, search, vendor/tags/description and an AppDialog model-detail
+  sheet), and moves「用户设置」into an expandable sidebar submenu (no in-page
+  select).  Wallet payment-method chips and the registration/verification
+  settings panels reuse the existing Signal tokens and form primitives.

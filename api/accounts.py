@@ -1997,6 +1997,32 @@ def create_router() -> APIRouter:
             raise HTTPException(status_code=404, detail={"error": "这条用户密钥不存在"})
         return usage
 
+    @router.get("/api/auth/users/{key_id}/secret")
+    async def get_user_key_secret(
+        key_id: str,
+        response: Response,
+        authorization: str | None = Header(default=None),
+    ):
+        """Admin-only reveal for the copy button in the user-key list.
+
+        The raw value is stored encrypted (install-local data key) instead of
+        exposing the one-way hash; no-store keeps it out of shared/browser
+        response caches. Legacy keys without a recoverable copy return 409 and
+        the UI asks the operator to reset that key.
+        """
+        require_admin(authorization)
+        try:
+            raw_key = await run_in_threadpool(
+                auth_service.get_key_secret, key_id, role="user"
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail={"error": str(exc)}) from exc
+        if raw_key is None:
+            raise HTTPException(status_code=404, detail={"error": "这条用户密钥不存在，可能已经被删除"})
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+        return {"raw_key": raw_key}
+
     @router.post("/api/auth/users/batch")
     async def batch_user_keys(
         body: UserKeyBatchUpdateRequest,

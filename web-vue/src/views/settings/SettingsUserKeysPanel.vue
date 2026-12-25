@@ -37,7 +37,7 @@
     >
       <div class="flex flex-wrap items-start justify-between gap-3">
         <div class="min-w-0">
-          <p class="font-medium">新密钥只展示一次，请现在复制保存。</p>
+          <p class="font-medium">新密钥已生成，可以立即复制；之后也可在下方列表中随时查看。</p>
           <p class="mt-2 break-all font-mono text-xs">{{ newUserKey }}</p>
         </div>
         <Button
@@ -85,6 +85,33 @@
           <p class="mt-1 text-xs text-muted-foreground">
             今日 {{ item.image_daily_used }}/{{ item.image_daily_limit || '不限' }} · 本月 {{ item.image_monthly_used }}/{{ item.image_monthly_limit || '不限' }}
             <span v-if="item.expires_at"> · 到期 {{ item.expires_at }}</span>
+          </p>
+          <div v-if="item.key_available" class="mt-2 flex flex-wrap items-center gap-2">
+            <span class="text-[11px] text-muted-foreground">密钥</span>
+            <code class="break-all font-mono text-[11px] text-foreground">
+              {{ revealedKeys[item.id] || 'sk-••••••••••••••••' }}
+            </code>
+            <Button
+              size="xs"
+              variant="outline"
+              :disabled="secretBusy === item.id"
+              :aria-label="`${revealedKeys[item.id] ? '隐藏' : '显示'} ${item.name || '用户'} 的密钥`"
+              @click="toggleReveal(item)"
+            >
+              {{ revealedKeys[item.id] ? '隐藏' : '显示密钥' }}
+            </Button>
+            <Button
+              size="xs"
+              variant="outline"
+              :disabled="secretBusy === item.id"
+              :aria-label="`复制 ${item.name || '用户'} 的密钥`"
+              @click="copyStoredUserKey(item)"
+            >
+              复制
+            </Button>
+          </div>
+          <p v-else class="mt-2 text-[11px] text-muted-foreground">
+            旧密钥只保存了校验指纹；请“编辑”并更换密钥后，才能再次查看和复制。
           </p>
           </div>
         </div>
@@ -153,6 +180,8 @@ const selectedIds = ref<string[]>([])
 const batchDailyLimit = ref(0)
 const batchMonthlyLimit = ref(0)
 const batchBusy = ref(false)
+const revealedKeys = ref<Record<string, string>>({})
+const secretBusy = ref('')
 const toast = useToast()
 const confirmDialog = useConfirmDialog()
 
@@ -169,6 +198,43 @@ function toggleOne(id: string, checked: boolean) {
   if (checked) next.add(id)
   else next.delete(id)
   selectedIds.value = [...next]
+}
+
+async function fetchUserKeySecret(item: UserKey) {
+  const cached = revealedKeys.value[item.id]
+  if (cached) return cached
+  secretBusy.value = item.id
+  try {
+    const response = await userKeysApi.secret(item.id)
+    revealedKeys.value = { ...revealedKeys.value, [item.id]: response.raw_key }
+    return response.raw_key
+  } catch (error) {
+    toast.error(errorMessage(error, '读取密钥失败'))
+    return ''
+  } finally {
+    secretBusy.value = ''
+  }
+}
+
+async function toggleReveal(item: UserKey) {
+  if (revealedKeys.value[item.id]) {
+    const next = { ...revealedKeys.value }
+    delete next[item.id]
+    revealedKeys.value = next
+    return
+  }
+  await fetchUserKeySecret(item)
+}
+
+async function copyStoredUserKey(item: UserKey) {
+  const value = await fetchUserKeySecret(item)
+  if (!value) return
+  try {
+    await navigator.clipboard.writeText(value)
+    toast.success('已复制密钥')
+  } catch {
+    toast.error('复制失败，请手动复制')
+  }
 }
 
 async function runBatch(payload: {

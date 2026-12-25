@@ -9,11 +9,45 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-from api import accounts, ai, api_docs, image_tasks, prompts, system
+from api import (
+    accounts,
+    ai,
+    api_docs,
+    email_admin,
+    epay_admin,
+    image_tasks,
+    model_vendor_admin,
+    payment_epay,
+    prompts,
+    public_status,
+    system,
+    user_admin,
+    user_admin_billing,
+    user_billing,
+    user_growth,
+    user_growth_admin,
+    user_model_admin,
+    user_monitor,
+    user_notification_admin,
+    user_portal,
+    user_referral,
+    user_security,
+    user_workshop,
+    verification_admin,
+)
 from api.errors import install_exception_handlers
 from api.http_compression import AdminGZipMiddleware
 from api.http_observability import RequestObservabilityMiddleware
-from api.support import resolve_web_asset, require_admin, start_account_lifecycle_watcher
+from api.support import (
+    WEB_DIST_DIR,
+    request_client_ip,
+    reset_request_client_ip,
+    require_admin,
+    require_identity,
+    resolve_web_asset,
+    set_request_client_ip,
+    start_account_lifecycle_watcher,
+)
 from api.web_cache import static_cache_headers
 from services.account_check_queue import KIND_CHECK, job_queue
 from services.account_service import account_service
@@ -43,6 +77,7 @@ from services.proxy_service import proxy_settings
 from services.realtime_monitor_service import realtime_monitor_service
 from services.retention_cleanup_service import retention_cleanup_coordinator, start_retention_cleanup_scheduler
 from services.runtime_configuration import DEFAULT_THREAD_TOKENS
+from services.user_portal_service import user_portal_service
 from utils.glibc_memory import (
     configure_allocator,
     start_memory_trim_scheduler,
@@ -308,6 +343,15 @@ def create_app() -> FastAPI:
                 })
     app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
     install_exception_handlers(app)
+
+    @app.middleware("http")
+    async def bind_request_client_ip(request: Request, call_next):
+        token = set_request_client_ip(request_client_ip(request))
+        try:
+            return await call_next(request)
+        finally:
+            reset_request_client_ip(token)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -335,6 +379,24 @@ def create_app() -> FastAPI:
     app.include_router(prompts.create_router())
     app.include_router(system.create_router(app_version))
     app.include_router(api_docs.create_router())
+    app.include_router(public_status.create_router())
+    app.include_router(user_portal.create_router())
+    app.include_router(user_billing.create_router())
+    app.include_router(user_admin.create_router())
+    app.include_router(user_admin_billing.create_router())
+    app.include_router(payment_epay.create_router())
+    app.include_router(epay_admin.create_router())
+    app.include_router(email_admin.create_router())
+    app.include_router(user_notification_admin.create_router())
+    app.include_router(user_security.create_router())
+    app.include_router(verification_admin.create_router())
+    app.include_router(user_growth.create_router())
+    app.include_router(user_growth_admin.create_router())
+    app.include_router(user_model_admin.create_router())
+    app.include_router(user_monitor.create_router())
+    app.include_router(user_referral.create_router())
+    app.include_router(model_vendor_admin.create_router())
+    app.include_router(user_workshop.create_router())
 
     @app.middleware("http")
     async def guard_large_admin_uploads(request: Request, call_next):
@@ -364,6 +426,51 @@ def create_app() -> FastAPI:
                     )
         return await call_next(request)
 
+    _audited_prefixes = (
+        "/api/admin/redemptions",
+        "/api/admin/user-rate-overrides",
+        "/api/admin/group-topup-rates",
+        "/api/admin/announcements",
+    )
+
+    @app.middleware("http")
+    async def audit_admin_mutations(request: Request, call_next):
+        """Best-effort audit trail for admin write APIs without request bodies."""
+        response = await call_next(request)
+        try:
+            path = request.url.path
+            if (
+                request.method.upper() in {"POST", "PUT", "PATCH", "DELETE"}
+                and path.startswith("/api/admin/")
+                and not path.startswith(_audited_prefixes)
+                and 200 <= response.status_code < 300
+            ):
+                from services.user_audit_service import user_audit_service
+
+                try:
+                    identity = await run_in_threadpool(
+                        require_identity, request.headers.get("authorization")
+                    )
+                except Exception:
+                    identity = {"role": "admin"}
+                forwarded = request.headers.get("x-forwarded-for", "")
+                ip = (
+                    forwarded.split(",", 1)[0].strip()
+                    if forwarded
+                    else str(request.client.host if request.client else "")
+                )
+                await run_in_threadpool(
+                    user_audit_service.record,
+                    identity,
+                    "admin_api." + request.method.lower(),
+                    summary=f"{request.method.upper()} {path} · {response.status_code}",
+                    detail={"path": path, "status": response.status_code},
+                    ip=ip,
+                )
+        except Exception:
+            pass
+        return response
+
     @app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_root():
         html = homepage_service.public_html()
@@ -375,24 +482,47 @@ def create_app() -> FastAPI:
     async def serve_admin_recover():
         return HTMLResponse(ADMIN_RECOVER_HTML)
 
+    @app.api_route("/status", methods=["GET", "HEAD"], include_in_schema=False)
+    async def serve_public_status_page():
+        """Public status page shell — no login/key, strict CSP, no-store HTML.
+
+        It is intentionally outside the admin-path gate so visitors can view
+        aggregate model health without learning or entering the admin path.
+        The Vue app bootstraps this pathname to the public ``/status`` route.
+        """
+        shell = WEB_DIST_DIR / "index.html"
+        if not shell.is_file():
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(shell, headers=public_status.STATUS_PAGE_HEADERS)
+
     @app.api_route("/{full_path:path}", methods=["GET", "HEAD"], include_in_schema=False)
     async def serve_web(full_path: str):
-        asset = resolve_web_asset(full_path)
-        if asset is None:
-            raise HTTPException(status_code=404, detail="Not Found")
-        # A client route is served as index.html by resolve_web_asset. Only the
-        # configured admin path may receive the SPA shell; arbitrary paths such
-        # as /login or /old-admin must 404 instead of revealing the console.
-        if asset.name == "index.html":
-            admin_path = admin_auth_service.current_admin_path().strip("/")
-            requested = full_path.strip("/")
-            if requested != admin_path and not requested.startswith(f"{admin_path}/"):
+        requested = full_path.strip("/")
+        admin_path = admin_auth_service.current_admin_path().strip("/")
+        portal_path = user_portal_service.current_portal_path().strip("/")
+
+        def _in_scope(base: str) -> bool:
+            return bool(base) and (requested == base or requested.startswith(f"{base}/"))
+
+        # Admin and user shells are separate Vite entries and independent
+        # credentials. Only the configured authority prefix may receive its
+        # own shell; all other dot-less paths (including old admin paths and a
+        # disabled/renamed portal path) must 404 rather than fall back to the
+        # admin index.
+        if _in_scope(admin_path):
+            shell = WEB_DIST_DIR / "index.html"
+            if not shell.is_file():
                 raise HTTPException(status_code=404, detail="Not Found")
-            # The SPA shell must be revalidated on every load. After a container
-            # update the browser otherwise keeps an old index.html that points
-            # at hashed bundles the new image no longer serves, which surfaces
-            # as a blank console or dead buttons (e.g. the changelog dialog).
-            return FileResponse(asset, headers={"Cache-Control": "no-cache, must-revalidate"})
+            return FileResponse(shell, headers={"Cache-Control": "no-cache, must-revalidate"})
+        if _in_scope(portal_path):
+            shell = WEB_DIST_DIR / "user" / "index.html"
+            if not shell.is_file():
+                raise HTTPException(status_code=404, detail="Not Found")
+            return FileResponse(shell, headers={"Cache-Control": "no-cache, must-revalidate"})
+
+        asset = resolve_web_asset(full_path)
+        if asset is None or asset.name == "index.html":
+            raise HTTPException(status_code=404, detail="Not Found")
         return FileResponse(asset, headers=static_cache_headers(asset))
 
     return app

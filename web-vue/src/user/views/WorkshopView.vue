@@ -1,0 +1,262 @@
+<template>
+  <div class="up-view up-workshopview">
+    <PageHead eyebrow="CREATIVE WORKSHOP" title="创意工坊">
+      <template #actions>
+        <button
+          type="button"
+          class="up-iconbtn up-iconbtn--bordered"
+          :aria-label="loading ? '正在刷新' : '刷新创意工坊'"
+          :title="loading ? '正在刷新' : '刷新'"
+          :disabled="loading"
+          @click="load"
+        >
+          <UiIcon name="refresh" :size="16" />
+        </button>
+        <RouterLink to="/workshop/create" class="up-btn up-btn--primary">
+          <UiIcon name="sparkles" :size="15" />自由创作
+        </RouterLink>
+      </template>
+      从喜欢的作品开始，一键复制提示词或带入模型参数开始创作；工坊作品由管理员策展。
+    </PageHead>
+
+    <StateBox v-if="loading && !items.length" title="正在加载创意作品" message="正在读取工坊作品列表。" tone="muted">
+      <div class="up-skelrows" aria-hidden="true"><div class="up-skel up-skel--row"></div></div>
+    </StateBox>
+    <StateBox v-else-if="error && !items.length" tone="error" title="创意工坊加载失败" :message="error">
+      <button type="button" class="up-btn up-btn--sm" @click="load">重试</button>
+    </StateBox>
+    <template v-else>
+      <div v-if="error" class="up-alert up-alert--warning up-mb16" role="status">
+        <UiIcon name="alert" :size="16" />
+        <div class="up-alert__body">作品可能不是最新：{{ error }} <button type="button" class="up-linkbtn" @click="load">重试</button></div>
+      </div>
+
+      <section class="up-wshophero">
+        <div>
+          <p class="up-kicker">PROMPT · RESULT · CREATE</p>
+          <h2>看看别人怎么做，然后做一张你自己的</h2>
+          <p>画廊里的每张作品都带有完整提示词与可复用的模型设置。喜欢就复制，或者直接「开始创作」——提示词会自动带入。</p>
+        </div>
+        <div class="up-wshophero__counts">
+          <strong>{{ items.length }}</strong>
+          <span>件精选作品</span>
+        </div>
+      </section>
+
+      <div class="up-wshoptools">
+        <div class="up-search up-wshoptools__search">
+          <UiIcon name="search" :size="16" class="up-search__icon" />
+          <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索作品、提示词、作者或标签" aria-label="搜索创意作品" />
+        </div>
+        <div class="up-viewtoggle" role="group" aria-label="作品类型">
+          <button type="button" :class="{ 'is-active': typeFilter === 'all' }" :aria-pressed="typeFilter === 'all'" @click="typeFilter = 'all'">全部</button>
+          <button type="button" :class="{ 'is-active': typeFilter === 'image' }" :aria-pressed="typeFilter === 'image'" @click="typeFilter = 'image'">图片</button>
+          <button type="button" :class="{ 'is-active': typeFilter === 'video' }" :aria-pressed="typeFilter === 'video'" @click="typeFilter = 'video'">视频</button>
+        </div>
+      </div>
+      <div v-if="allTags.length" class="up-wshoptags" role="group" aria-label="按标签筛选">
+        <button type="button" class="up-wshoptag" :class="{ 'is-active': !tagFilter }" @click="tagFilter = ''">全部标签</button>
+        <button v-for="tag in allTags" :key="tag" type="button" class="up-wshoptag" :class="{ 'is-active': tagFilter === tag }" @click="tagFilter = tag">{{ tag }}</button>
+      </div>
+
+      <p class="up-priceresult">
+        共 {{ filtered.length }} 件作品
+        <button v-if="hasFilter" type="button" class="up-linkbtn" style="margin-left:8px" @click="clearFilters">重置筛选</button>
+      </p>
+
+      <StateBox v-if="!items.length" title="创意工坊暂无作品" message="管理员还没有收录作品。你可以先点右上角「自由创作」直接开始。" tone="muted">
+        <RouterLink to="/workshop/create" class="up-btn up-btn--sm up-btn--primary">去创作</RouterLink>
+      </StateBox>
+      <StateBox v-else-if="!filtered.length" title="没有匹配的作品" :message="`没有找到与「${query.trim() || tagFilter || '当前筛选'}」相关的作品。`" tone="muted">
+        <button type="button" class="up-btn up-btn--sm" @click="clearFilters">清空筛选</button>
+      </StateBox>
+      <div v-else class="up-wshopgrid">
+        <article v-for="item in filtered" :key="item.id" class="up-wshopcard">
+          <button type="button" class="up-wshopcard__cover" :aria-label="`查看作品：${item.title}`" @click="openDetail(item)">
+            <img v-if="item.cover_url" :src="item.cover_url" :alt="item.title" loading="lazy" />
+            <span v-else class="up-wshopcard__placeholder"><UiIcon :name="item.type === 'video' ? 'video' : 'image'" :size="28" /></span>
+            <span class="up-wshopcard__type">{{ item.type === 'video' ? '视频' : '图片' }}</span>
+          </button>
+          <div class="up-wshopcard__body">
+            <div class="up-wshopcard__titleline">
+              <button type="button" class="up-wshopcard__title" @click="openDetail(item)">{{ item.title }}</button>
+              <span v-if="item.author" class="up-wshopcard__author">@{{ item.author }}</span>
+            </div>
+            <p v-if="item.description" class="up-wshopcard__desc">{{ item.description }}</p>
+            <div v-if="(item.tags || []).length" class="up-pricecard__tags">
+              <span v-for="tag in (item.tags || []).slice(0, 3)" :key="tag" class="up-pricetag">{{ tag }}</span>
+            </div>
+            <div class="up-wshopcard__actions">
+              <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制提示词</button>
+              <RouterLink :to="{ path: '/workshop/create', query: { from: item.id } }" class="up-btn up-btn--sm up-btn--primary">
+                开始创作 <UiIcon name="arrow-right" :size="14" />
+              </RouterLink>
+            </div>
+          </div>
+        </article>
+      </div>
+    </template>
+
+    <AppDialog :open="detailOpen" :title="detailItem?.title || '作品详情'" eyebrow="WORKSHOP DETAILS" width="760px" @close="detailOpen = false">
+      <div v-if="detailItem" class="up-wshopdetail">
+        <div class="up-wshopdetail__media">
+          <img v-if="detailItem.cover_url" :src="detailItem.cover_url" :alt="detailItem.title" />
+          <span v-else class="up-wshopcard__placeholder"><UiIcon :name="detailItem.type === 'video' ? 'video' : 'image'" :size="36" /></span>
+        </div>
+        <div class="up-wshopdetail__meta">
+          <ToneBadge :tone="detailItem.type === 'video' ? 'warning' : 'info'" :label="detailItem.type === 'video' ? '视频作品' : '图片作品'" />
+          <span v-if="detailItem.author">作者：{{ detailItem.author }}</span>
+          <span v-if="detailItem.source_name">来源：{{ detailItem.source_name }}</span>
+        </div>
+        <p v-if="detailItem.description" class="up-wshopdetail__desc">{{ detailItem.description }}</p>
+        <div class="up-wshopdetail__prompthead">
+          <p class="up-modeldetail__label">完整提示词</p>
+          <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(detailItem)"><UiIcon name="copy" :size="14" />复制内容</button>
+        </div>
+        <pre class="up-examplecode up-wshopdetail__prompt">{{ detailItem.prompt }}</pre>
+        <div class="up-wshopdetail__meta">
+          <span v-if="detailItem.model">推荐模型：<span class="up-mono">{{ detailItem.model }}</span></span>
+          <span v-if="detailItem.size">尺寸：{{ detailItem.size }}</span>
+          <span v-if="detailItem.credit_url"><a class="up-link" :href="detailItem.credit_url" target="_blank" rel="noopener noreferrer">查看来源</a></span>
+        </div>
+        <div class="up-wshopdetail__actions">
+          <button type="button" class="up-btn" @click="copyPrompt(detailItem)"><UiIcon name="copy" :size="15" />复制提示词</button>
+          <RouterLink :to="{ path: '/workshop/create', query: { from: detailItem.id } }" class="up-btn up-btn--primary" @click="detailOpen = false">
+            <UiIcon name="sparkles" :size="15" />开始创作 <UiIcon name="arrow-right" :size="14" />
+          </RouterLink>
+        </div>
+      </div>
+    </AppDialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onMounted, ref } from 'vue'
+import AppDialog from '../components/AppDialog.vue'
+import PageHead from '../components/PageHead.vue'
+import StateBox from '../components/StateBox.vue'
+import ToneBadge from '../components/ToneBadge.vue'
+import UiIcon from '../components/UiIcon.vue'
+import { workshopApi, errorMessage } from '../api'
+import { copyText } from '../clipboard'
+import { toastError, toastSuccess } from '../toast'
+import type { WorkshopItem } from '../types'
+
+const items = ref<WorkshopItem[]>([])
+const loading = ref(true)
+const error = ref('')
+const query = ref('')
+const typeFilter = ref<'all' | 'image' | 'video'>('all')
+const tagFilter = ref('')
+const detailOpen = ref(false)
+const detailItem = ref<WorkshopItem | null>(null)
+
+const allTags = computed(() => {
+  const map = new Map<string, number>()
+  for (const item of items.value) for (const tag of item.tags || []) map.set(tag, (map.get(tag) || 0) + 1)
+  return [...map.entries()].sort((a, b) => b[1] - a[1]).slice(0, 18).map(([tag]) => tag)
+})
+const hasFilter = computed(() => !!query.value.trim() || typeFilter.value !== 'all' || !!tagFilter.value)
+const filtered = computed(() => {
+  const q = query.value.trim().toLowerCase()
+  return items.value.filter((item) => {
+    if (typeFilter.value !== 'all' && item.type !== typeFilter.value) return false
+    if (tagFilter.value && !(item.tags || []).includes(tagFilter.value)) return false
+    if (!q) return true
+    return [item.title, item.description || '', item.prompt, item.author || '', item.source_name || '', ...(item.tags || [])]
+      .join('\n').toLowerCase().includes(q)
+  })
+})
+
+async function load(): Promise<void> {
+  loading.value = true
+  try {
+    const result = await workshopApi.items()
+    items.value = result.items || []
+    error.value = ''
+  } catch (err) {
+    error.value = errorMessage(err, '创意工坊加载失败')
+  } finally {
+    loading.value = false
+  }
+}
+
+function openDetail(item: WorkshopItem): void {
+  detailItem.value = item
+  detailOpen.value = true
+}
+
+async function copyPrompt(item: WorkshopItem): Promise<void> {
+  if (await copyText(item.prompt)) toastSuccess('提示词已复制')
+  else toastError('复制失败，请手动选择提示词')
+}
+
+function clearFilters(): void {
+  query.value = ''
+  typeFilter.value = 'all'
+  tagFilter.value = ''
+}
+
+onMounted(() => { void load() })
+</script>
+
+<style scoped>
+.up-workshopview { padding-bottom: 24px; }
+.up-wshophero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 14px;
+  padding: 24px 26px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 16px;
+  background:
+    radial-gradient(circle at 90% 10%, hsl(var(--primary) / 0.12), transparent 40%),
+    linear-gradient(135deg, hsl(var(--card)), hsl(var(--background)));
+}
+.up-wshophero h2 { margin: 5px 0 8px; font-size: 24px; letter-spacing: -0.02em; }
+.up-wshophero p:last-child { margin: 0; max-width: 660px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.7; }
+.up-wshophero__counts { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-wshophero__counts strong { color: hsl(var(--foreground)); font-family: var(--font-mono); font-size: 36px; line-height: 1; }
+.up-wshoptools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+.up-wshoptools__search { flex: 1 1 300px; max-width: 480px; }
+.up-wshoptags { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+.up-wshoptag { padding: 4px 9px; border: 1px solid hsl(var(--border)); border-radius: 999px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
+.up-wshoptag:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / 0.35); }
+.up-wshoptag.is-active { border-color: hsl(var(--primary) / 0.4); background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); }
+.up-wshopgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.up-wshopcard { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); transition: border-color 0.15s ease, transform 0.15s ease; }
+.up-wshopcard:hover { border-color: hsl(var(--primary) / 0.35); transform: translateY(-1px); }
+.up-wshopcard__cover { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; overflow: hidden; border: 0; background: hsl(var(--muted)); cursor: pointer; }
+.up-wshopcard__cover img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.25s ease; }
+.up-wshopcard__cover:hover img { transform: scale(1.025); }
+.up-wshopcard__placeholder { display: flex; align-items: center; justify-content: center; width: 100%; height: 100%; color: hsl(var(--muted-foreground)); }
+.up-wshopcard__type { position: absolute; top: 9px; left: 9px; padding: 3px 8px; border-radius: 999px; background: hsl(0 0% 0% / 0.58); color: #fff; font-size: 10px; backdrop-filter: blur(6px); }
+.up-wshopcard__body { display: flex; flex-direction: column; gap: 7px; padding: 12px 13px 13px; }
+.up-wshopcard__titleline { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+.up-wshopcard__title { min-width: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: hsl(var(--foreground)); font-size: 14px; font-weight: 650; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.up-wshopcard__author { flex: none; color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-wshopcard__desc { display: -webkit-box; margin: 0; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.6; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-wshopcard__actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 3px; }
+.up-wshopcard__actions .up-btn { flex: 1 1 auto; justify-content: center; }
+.up-wshopdetail { display: flex; flex-direction: column; gap: 10px; }
+.up-wshopdetail__media { overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--muted)); aspect-ratio: 16 / 9; max-height: 360px; }
+.up-wshopdetail__media img { display: block; width: 100%; height: 100%; object-fit: contain; background: hsl(var(--background)); }
+.up-wshopdetail__meta { display: flex; flex-wrap: wrap; gap: 6px 14px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-wshopdetail__desc { margin: 0; color: hsl(var(--foreground)); font-size: 12px; line-height: 1.7; }
+.up-wshopdetail__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.up-wshopdetail__prompthead .up-modeldetail__label { margin: 0; }
+.up-wshopdetail__prompt { max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+.up-wshopdetail__actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.up-workshopview .up-pricecard__tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.up-workshopview .up-pricetag { display: inline-flex; align-items: center; min-height: 22px; padding: 2px 7px; border-radius: 999px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; }
+.up-workshopview .up-modeldetail__label { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; font-weight: 600; }
+.up-workshopview .up-examplecode { padding: 10px 12px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / 0.35); color: hsl(var(--foreground)); font-family: var(--font-mono); font-size: 11px; line-height: 1.6; }
+@media (max-width: 640px) {
+  .up-wshophero { padding: 16px; }
+  .up-wshophero h2 { font-size: 20px; }
+  .up-wshophero__counts { align-items: flex-start; }
+}
+</style>

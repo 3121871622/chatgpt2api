@@ -1,0 +1,323 @@
+"""Upstream channel records for the model gateway (1.9.93).
+
+The admin console can register providers for text / drawing / video models.
+This version manages routing configuration (protocol, endpoint, key, model
+bindings, priority, weight, concurrency) and exposes a masked key view; the
+existing request gateway remains the sole request executor.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+from typing import Any
+
+from sqlalchemy import select
+
+from services import user_portal_service as portal
+from services.storage.user_center_models import ModelChannelModel
+from services.user_key_secret import seal_user_key, unseal_user_key
+from utils.timezone import beijing_now_str
+
+PROTOCOLS: dict[str, dict[str, str]] = {
+    "openai": {"label": "OpenAI 兼容", "base": "https://api.openai.com/v1"},
+    "gemini": {"label": "Google Gemini", "base": "https://generativelanguage.googleapis.com"},
+    "anthropic": {"label": "Anthropic", "base": "https://api.anthropic.com"},
+    "flux": {"label": "FLUX", "base": "https://api.bfl.ai"},
+    "seedream": {"label": "Seedream / 火山方舟", "base": "https://ark.cn-beijing.volces.com/api/v3"},
+    "jimeng": {"label": "即梦", "base": ""},
+    "qwen": {"label": "通义千问 / 万相", "base": "https://dashscope.aliyuncs.com/api/v1"},
+    "doubao": {"label": "豆包", "base": "https://ark.cn-beijing.volces.com/api/v3"},
+    "grok": {"label": "Grok / xAI", "base": "https://api.x.ai/v1"},
+    "ideogram": {"label": "Ideogram", "base": "https://api.ideogram.ai"},
+    "recraft": {"label": "Recraft", "base": "https://external.api.recraft.ai"},
+    "custom": {"label": "自定义协议", "base": ""},
+}
+CAPABILITIES = ("text", "image", "video")
+
+
+class ChannelError(ValueError):
+    pass
+
+
+def _clean(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _list(value: object, *, max_items: int = 300) -> list[str]:
+    if isinstance(value, str):
+        raw: list[object] = value.replace("\n", ",").split(",")
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        raw = []
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()[:200]
+        if text and text not in out:
+            out.append(text)
+    return out[:max_items]
+
+
+def _int(value: object, default: int, *, low: int, high: int, label: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ChannelError(f"{label}必须是整数") from None
+    if number < low or number > high:
+        raise ChannelError(f"{label}必须在 {low} 到 {high} 之间")
+    return number
+
+
+class ModelChannelService:
+    @staticmethod
+    def _dict(row: ModelChannelModel) -> dict[str, Any]:
+        sealed = str(row.api_key_sealed or "")
+        preview = ""
+        if sealed:
+            raw = unseal_user_key(sealed) or ""
+            if raw:
+                preview = f"{raw[:4]}…{raw[-4:]}" if len(raw) > 9 else "已配置"
+            else:
+                preview = "已配置"
+        try:
+            models = json.loads(str(row.models_json or "[]"))
+        except (TypeError, ValueError):
+            models = []
+        caps = [item for item in _clean(row.capabilities).split(",") if item]
+        return {
+            "id": int(row.id or 0),
+            "name": str(row.name or ""),
+            "protocol": str(row.protocol or "openai"),
+            "protocol_label": PROTOCOLS.get(str(row.protocol or ""), {}).get("label", str(row.protocol or "")),
+            "capabilities": caps,
+            "base_url": str(row.base_url or ""),
+            "api_key_configured": bool(sealed),
+            "api_key_preview": preview,
+            "models": models if isinstance(models, list) else [],
+            "priority": int(row.priority or 0),
+            "weight": int(row.weight or 1),
+            "concurrency_limit": int(row.concurrency_limit or 0),
+            "timeout_seconds": int(row.timeout_seconds or 120),
+            "enabled": bool(row.enabled),
+            "remark": str(row.remark or ""),
+            "created_at": str(row.created_at or ""),
+            "updated_at": str(row.updated_at or ""),
+        }
+
+    def list_channels(self) -> list[dict[str, Any]]:
+        with portal.user_portal_service.Session() as db:
+            rows = db.execute(
+                select(ModelChannelModel).order_by(
+                    ModelChannelModel.enabled.desc(),
+                    ModelChannelModel.priority.asc(),
+                    ModelChannelModel.id.desc(),
+                )
+            ).scalars().all()
+            return [self._dict(row) for row in rows]
+
+    def get_channel(self, channel_id: int) -> dict[str, Any]:
+        with portal.user_portal_service.Session() as db:
+            row = db.get(ModelChannelModel, int(channel_id))
+            if row is None:
+                raise ChannelError("渠道不存在")
+            return self._dict(row)
+
+    def enabled_model_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        with portal.user_portal_service.Session() as db:
+            rows = db.execute(
+                select(ModelChannelModel).where(ModelChannelModel.enabled.is_(True))
+            ).scalars().all()
+            for row in rows:
+                try:
+                    models = json.loads(str(row.models_json or "[]"))
+                except (TypeError, ValueError):
+                    models = []
+                for model in _list(models):
+                    counts[model] = counts.get(model, 0) + 1
+        return counts
+
+    def fetch_models(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Ask an upstream channel for its model list (admin-only helper).
+
+        Uses the standard model-list endpoint for the selected protocol;
+        credentials are read from the supplied field or (when editing) from
+        the encrypted existing channel record and are never returned.
+        """
+        if not isinstance(payload, dict):
+            raise ChannelError("获取模型参数无效")
+        protocol = _clean(payload.get("protocol") or "openai").lower()
+        if protocol not in PROTOCOLS:
+            raise ChannelError("不支持的渠道协议")
+        base_url = _clean(payload.get("base_url") or "").rstrip("/")
+        if not base_url:
+            base_url = PROTOCOLS[protocol]["base"].rstrip("/")
+        if not base_url:
+            raise ChannelError("请先填写上游地址")
+        parsed = urlsplit(base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ChannelError("上游地址格式无效")
+
+        api_key = _clean(payload.get("api_key"))
+        channel_id = payload.get("channel_id")
+        if not api_key and channel_id not in (None, ""):
+            try:
+                with portal.user_portal_service.Session() as db:
+                    row = db.get(ModelChannelModel, int(channel_id))
+                    if row is not None and row.api_key_sealed:
+                        api_key = unseal_user_key(str(row.api_key_sealed)) or ""
+            except Exception:
+                api_key = ""
+
+        headers = {"Accept": "application/json", "User-Agent": "QingMeng-Console/1.9.95"}
+        candidates: list[str] = []
+        if protocol == "gemini":
+            root = base_url[:-7] if base_url.endswith("/v1beta") else base_url
+            candidates.append(root + "/v1beta/models")
+            if api_key:
+                headers["x-goog-api-key"] = api_key
+        elif protocol == "anthropic":
+            root = base_url[:-3] if base_url.endswith("/v1") else base_url
+            candidates.append(root + "/v1/models")
+            if api_key:
+                headers["x-api-key"] = api_key
+                headers["anthropic-version"] = "2023-06-01"
+        else:
+            root = base_url[:-3] if base_url.endswith("/v1") else base_url
+            candidates.append(root + "/v1/models" if root != base_url else base_url + "/models")
+            if base_url.endswith("/models"):
+                candidates = [base_url]
+            if api_key:
+                headers["Authorization"] = "Bearer " + api_key
+            if protocol not in {"openai"} and root == base_url:
+                candidates.append(base_url + "/v1/models")
+
+        last_error = ""
+        raw: bytes | None = None
+        for url in dict.fromkeys(candidates):
+            try:
+                request = urllib.request.Request(url, headers=headers, method="GET")
+                with urllib.request.urlopen(request, timeout=12) as response:
+                    raw = response.read(4_000_000)
+                    break
+            except urllib.error.HTTPError as exc:
+                last_error = f"上游返回 HTTP {exc.code}"
+                continue
+            except Exception as exc:
+                last_error = f"连接上游失败：{type(exc).__name__}"
+                continue
+        if raw is None:
+            raise ChannelError(last_error or "获取模型失败")
+        try:
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except Exception:
+            raise ChannelError("上游返回的不是有效 JSON") from None
+        items: list[object] = []
+        if isinstance(data, dict):
+            if isinstance(data.get("data"), list):
+                items = data["data"]
+            elif isinstance(data.get("models"), list):
+                items = data["models"]
+            elif isinstance(data.get("items"), list):
+                items = data["items"]
+        elif isinstance(data, list):
+            items = data
+        models: list[str] = []
+        for item in items:
+            if isinstance(item, str):
+                name = item
+            elif isinstance(item, dict):
+                name = _clean(item.get("id") or item.get("name") or item.get("model") or "")
+            else:
+                name = ""
+            if protocol == "gemini" and name.startswith("models/"):
+                name = name.split("/", 1)[1]
+            if name and name not in models:
+                models.append(name[:200])
+        if not models:
+            raise ChannelError("上游没有返回可用模型（请确认地址和 API Key）")
+        return {"models": models, "count": len(models)}
+
+    def _validated(self, payload: dict[str, Any], existing: ModelChannelModel | None = None) -> tuple[dict[str, Any], str | None]:
+        if not isinstance(payload, dict):
+            raise ChannelError("渠道数据格式无效")
+        base = self._dict(existing) if existing is not None else {
+            "name": "", "protocol": "openai", "capabilities": ["text"],
+            "base_url": "", "models": [], "priority": 100, "weight": 1,
+            "concurrency_limit": 0, "timeout_seconds": 120, "enabled": True, "remark": "",
+        }
+        name = _clean(payload.get("name", base["name"]))[:120]
+        if not name:
+            raise ChannelError("渠道名称不能为空")
+        protocol = _clean(payload.get("protocol", base["protocol"])).lower()
+        if protocol not in PROTOCOLS:
+            raise ChannelError("不支持的渠道协议")
+        caps = [item for item in _list(payload.get("capabilities", base.get("capabilities", []))) if item in CAPABILITIES]
+        models = _list(payload.get("models", base.get("models", [])), max_items=300)
+        base_url = _clean(payload.get("base_url", base.get("base_url", "")))[:500]
+        if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
+            raise ChannelError("上游地址必须以 http:// 或 https:// 开头")
+        priority = _int(payload.get("priority", base.get("priority", 100)), 100, low=0, high=1000000, label="优先级")
+        weight = _int(payload.get("weight", base.get("weight", 1)), 1, low=1, high=1000000, label="权重")
+        concurrency = _int(payload.get("concurrency_limit", base.get("concurrency_limit", 0)), 0, low=0, high=1000000, label="并发上限")
+        timeout = _int(payload.get("timeout_seconds", base.get("timeout_seconds", 120)), 120, low=1, high=3600, label="超时时间")
+        values = {
+            "name": name,
+            "protocol": protocol,
+            "capabilities": ",".join(caps),
+            "base_url": base_url,
+            "models_json": json.dumps(models, ensure_ascii=False),
+            "priority": priority,
+            "weight": weight,
+            "concurrency_limit": concurrency,
+            "timeout_seconds": timeout,
+            "enabled": bool(payload.get("enabled", base.get("enabled", True))),
+            "remark": _clean(payload.get("remark", base.get("remark", "")))[:2000],
+        }
+        new_key: str | None = None
+        if "api_key" in payload:
+            raw_key = _clean(payload.get("api_key"))
+            if raw_key:
+                new_key = seal_user_key(raw_key)
+        return values, new_key
+
+    def create(self, payload: dict[str, Any]) -> dict[str, Any]:
+        values, new_key = self._validated(payload)
+        now = beijing_now_str()
+        with portal.user_portal_service.Session() as db:
+            row = ModelChannelModel(
+                **values, api_key_sealed=new_key or "", created_at=now, updated_at=now
+            )
+            db.add(row)
+            db.commit()
+            db.refresh(row)
+            return self._dict(row)
+
+    def update(self, channel_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        with portal.user_portal_service.Session() as db:
+            row = db.get(ModelChannelModel, int(channel_id))
+            if row is None:
+                raise ChannelError("渠道不存在")
+            values, new_key = self._validated(payload, row)
+            for key, value in values.items():
+                setattr(row, key, value)
+            if new_key:
+                row.api_key_sealed = new_key
+            row.updated_at = beijing_now_str()
+            db.commit()
+            db.refresh(row)
+            return self._dict(row)
+
+    def delete(self, channel_id: int) -> dict[str, Any]:
+        with portal.user_portal_service.Session() as db:
+            row = db.get(ModelChannelModel, int(channel_id))
+            if row is None:
+                raise ChannelError("渠道不存在")
+            db.delete(row)
+            db.commit()
+        return {"deleted": True, "id": int(channel_id)}
+
+
+model_channel_service = ModelChannelService()

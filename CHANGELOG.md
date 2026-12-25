@@ -6,6 +6,302 @@
 > 每次改动都必须在下方新增条目，不允许只改代码不记日志。
 
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
+> 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
+
+## [2.0.1] 2026-12-26 01:43
+
+### Fixed — 供应商图标显示错误
+- 图标生成器误把缺少 `width` 的 Iconify logo 当作 24 宽，生成了 `24×260` 等被压扁的 `viewBox`，页面上显示成一根竖条 / 字母 I 形。改用 Iconify 所属图标集的默认画布（logos 为 256，simple-icons 为 24）后重新生成全部 35 个本地 SVG（OpenAI `256×260`、DeepSeek `256×189`）。新增 viewBox 宽高比回归测试，防止 24×260 类压扁问题复发。
+
+### Added — 创意工坊 P0（薄展示层，复用现有提示词库与图像网关）
+- 新数据表 `portal_workshop_items`：快照保存标题、类型（image/video）、完整提示词、说明、样图、参考图 URL、标签、作者、推荐模型、尺寸/参数、来源链接、状态（draft/published/hidden）、排序与时间；`prompt_item_id`/`prompt_revision` 引用 Prompt Library，但不依赖源站持续可用。
+- 用户端顶部导航新增「创意工坊」，新增 `/workshop` 作品墙：搜索作品/提示词/作者/标签，按图片/视频和标签筛选，样图卡片；详情弹窗展示完整提示词、模型、来源，带「复制提示词」「开始创作」。空态/错误/重试态齐全。
+- 新增 `/workshop/create?from=<id>` 极简创作页：自动预填作品提示词、模型与张数，可选尺寸/质量；复用现有 OpenAI 兼容图像生成 handler，新增 cookie 身份、owner 绑定的 `POST /api/user/workshop/generate`（仍走内容审核、用户钱包 preflight 与成功计费），不是另一套余额；视频 CTA 暂不开启（等视频链路实测）。
+- 管理端「用户中心 → 创意工坊」：列表、统计、新增/编辑/删除、草稿/发布/下架、排序、标签/样图/模型/来源配置；可从现有 Prompt Library 一键导入带预览图的条目（限 12，自动跳过已导入）。用户端首次访问且表中无作品时自动初始化 12 条预览作品。
+- 新增管理接口：`GET/POST /api/admin/workshop/items`、`PUT/DELETE /api/admin/workshop/items/{id}`、`POST /api/admin/workshop/import-prompts`；用户接口：`GET /api/user/workshop/items`、`GET /api/user/workshop/items/{id}`、`POST /api/user/workshop/generate`。全部按 P0「管理员策展 → 复制 / 一键创作」路线，未引入 ComfyUI/LibreChat 或任何新工作流引擎。
+
+## [2.0.0] 2026-12-25 23:56
+
+### Changed — 用户端整体布局重做（new-api 风格）
+- 用户端壳层从左侧固定栏改为 **new-api 风格顶部导航**：品牌、主导航（概览/模型广场/API 密钥/调用日志/钱包/套餐/邀请新人/监控/审计日志/个人资料）、余额、主题、账号菜单；窄屏切换为移动抽屉导航。顶部导航、内容容器（1320px）和页脚统一重新排版。
+- 模型广场继续按 new-api 的「左筛选 + 右内容 + 卡片/表格」结构呈现，同时接入供应商本地图标与 24h 成功率；筛选栏的供应商选项只从在售模型生成，**没有模型的供应商不会显示给用户**。
+
+### Added — 邀请新人（用户端 + 管理端）
+- 新数据表：`portal_user_referral_codes`（每个用户懒生成 8 位邀请码）、`portal_user_referrals`（邀请关系、奖励快照、状态、时间）。
+- 注册接口支持 `invite_code`；邀请码无效/邀请人不可用会 400，注册成功后按设置给邀请人和被邀请人发放余额奖励（ledger 类型 `referral`，幂等键防止重复发放）；同一被邀请人只会登记一次。
+- 用户端新增「邀请新人」页面（顶部导航 + 移动菜单可达）：邀请码/邀请链接复制、邀请人/新人奖励展示、已邀请/已发放/待发放/累计奖励统计、邀请记录（被邀请人邮箱脱敏）。
+- 管理端「用户中心 → 用户端设置」新增：启用邀请新人开关、邀请人奖励（元）、被邀请人奖励（元）；修改立即生效，历史记录金额不快照重算。管理端新增「用户中心 → 邀请管理」标签，展示邀请人/被邀请人、邀请码、状态、奖励、时间并支持搜索。
+- 注册页支持 URL `?ref=<邀请码>` 自动预填邀请码；开启邀请活动时显示可选邀请码输入框，展示新用户奖励金额。
+
+### Added — 用户端调用日志耗时 / 详细结果
+- `/api/user/billing/usage` 对每条记录批量关联 `call_records`，补充：`duration_ms`、`outcome/outcome_label`、`result_text`、`status_code`、`error_code`、图片请求/成功/失败数量、attempt/switch 数量、开始/结束时间、预览图 URL。
+- 用户端「调用与账单 → 调用明细」新增「耗时」「计费」「详细结果」列：显示结果徽标、可读结果摘要，可展开查看 HTTP、耗时、尝试/切换、图片数量、错误码、起止时间、Call ID 与结果图链接；不暴露账号/密钥/上游原始错误。
+
+### Added — 模型供应商管理与本地图标
+- 新数据表 `portal_model_vendors`，默认预置 30+ 常见供应商（OpenAI、Anthropic、Google、DeepSeek、DeepSeek Harness、xAI、Meta、Mistral、通义千问、Moonshot/Kimi、MiniMax、百度、字节、腾讯、智谱、Cohere、Perplexity、Groq、Together、Fireworks、OpenRouter、Azure、AWS Bedrock、NVIDIA、Stability、Midjourney、Hugging Face、Ollama、DeepInfra、Cloudflare、Jina、ModelScope、Replicate 等）。
+- 管理端「用户中心 → 模型供应商」可新增/编辑/删除供应商，设置名称、品牌色、排序、描述、启用状态并从本地图库选择图标；展示模型数量和模型列表，有模型时不允许删除；改名自动同步模型资料里的供应商值。模型资料编辑器的供应商从自由文本改为供应商下拉选择并预览图标。
+- 新增 35 个**本地化 SVG 供应商图标**（打包进 user/ admin 资源，无外链）；`/api/user/pricing` 为每个模型返回 `vendor_icon`/`vendor_color`，模型广场卡片、表格、详情、供应商筛选项显示图标；无匹配图标时使用本地首字母兜底。
+- 修复 `normalizePortalSettings` 丢失 checkin/invite 字段的问题，管理端设置回显正确。
+
+### Verification
+- 新增测试：`tests/test_user_referral.py`（邀请注册/双方奖励/幂等/管理端概览）、`tests/test_user_call_detail.py`（耗时与安全结果投影）、`tests/test_model_vendors.py`（种子图标/模型计数/改名同步/删除保护）。
+- 修复调用日志详情关联：用户计费行的短 `call_id` 实际在 `call_records.payload.detail.call_id`（`call_records.id` 是更长的记录 UUID）；增强查询同时按两者匹配，线上复测后 `duration_ms`/`outcome`/`result_text` 正常返回。
+- 修复用户端调用日志页面渲染报错（`Cannot read properties of undefined (reading 'duration_ms')`）：展开明细行原先写在 `v-for` 的 `<tr>` 之外，`item` 不在作用域；改为用 `<template v-for>` 包裹主行和展开行。
+- 最终全量 `pytest -q`（含两处 hotfix 后重跑）：**1263 passed, 1 skipped**（122.61s）；`npx tsc --noEmit`、`npm run build` 双入口通过（见上线记录）。
+- 上线：2026-12-26 00:00 CST 首发 **2.0.0**（旧 1.9.99 备份 tag `1.9.99-pre-120-20261225-160052`，DB 快照 `/root/qingmeng_before_120.sql.gz` 83,094,315B）；随后 00:15 / 00:19 两次 hotfix 修正调用日志 JS 作用域与 `call_records` 关联并同步新前端 bundle。**最终运行镜像 `qingmeng/qingmeng-gpt:2.0.0`（原 tag 1.2.0）= `sha256:af5dda5638dc7c595fba7d8382042dbab90f5c5b5cf66a6d5c87ff60c22f2dd8`**；备份 tag `1.2.0-pre-hotfix-20261225-161936`（历史命名保留）；DB 快照 `/root/qingmeng_before_120hotfix.sql.gz`（82,988,723B）；`/version=2.0.0`（当时镜像原值 1.2.0）、healthy、近 1h ERROR/Traceback=0。
+  线上烟测：临时开启邀请（邀请人 120 分 / 新人 80 分，临时关闭邮箱验证以注册测试账号）后，新账号用邀请码注册 200，邀请中心 `invited_count=1/rewarded_count=1/total_reward_cents=120`，邀请人余额 0→120、新人 80；随后设置恢复原值（邀请关闭、奖励 0、邮箱验证恢复 true），两个临时账号与邀请/流水/审计/遗留 Key 全部清理。模型广场 9 个模型 `vendor_icon` 9/9（OpenAI/DeepSeek Harness），管理端 42 个供应商、有模型 2 个；浏览器实测调用日志页（`UsageView-mPFsY0W0.js`）1 条记录显示耗时 3.7s、结果「成功 · 文本响应完成」、无 JS 异常 / console error，展开详情 1 行；模型广场卡片 9 个、供应商图标 9 个、无横向溢出。
+
+## [1.9.99] 2026-12-25 22:24
+
+### Changed — 模型广场对齐 new-api 形态
+- 参考 new-api「模型广场」结构（左侧筛选栏 + 工具栏 + 卡片/表格 + 模型详情），模型 plaza 重新布局：
+  - 左侧筛选：分组、模型类型、**模型供应商**、计费方式、模型标签、端点类型；每项展示数量并可一键重置。供应商来自既有 `vendor` 资料，表格列/筛选名称统一为「模型供应商」。
+  - 顶部「本站当前已启用模型，共 N 个」+ 搜索（模型名/供应商/标签/端点）、排序（新增成功率从高到低）、卡片/表格切换。
+  - 卡片新增**调用成功率（近 24 小时）+ 24 根成功率色条**；表格新增「成功率」列；模型详情新增「概览 / 性能 / API」三标签页，性能页展示成功率、文本提示占比和 24 小时条形。
+  - 成功率口径与用户监控一致：`(success + text_review) / 全部调用`；只展示比率，不展示调用次数。
+- `/api/user/pricing` 为每个模型合并 `health: { success_rate, text_review_pct, state, status_label, history[24] }`，统计来自全平台 24 小时调用，按模型聚合只暴露比率。
+
+### Changed — 用户端监控只保留全平台成功率
+- `/api/user/monitor` 去掉 `summary` 与 `personal`（含个人调用次数等数据），只返回全平台 `public`（overall / 24 小时 history / models health）。
+- 用户端监控页删掉个人用量卡片、个人每日调用条形、个人模型消费和最近调用，只保留 GPT 状态页风格的全平台成功率与模型健康；页面说明「仅展示比率，不显示调用次数」。
+
+### Verification
+- 更新用户监控测试（含文本提示成功率、无计数、无 summary/personal）；此前 1.9.98 的 `/v1/models` 用户过滤、管理员 Key 独立和下架模型测试继续保留。
+- 全量 `pytest -q`：**1260 passed, 1 skipped**（118.95s）；`npx tsc --noEmit`、`npm run build` 双入口通过（见上线记录）。
+- 上线：2026-12-25 22:28 CST，`qingmeng/qingmeng-gpt:1.9.99`（image `sha256:7246b537f2d01e57173e2ab71c8e52f047e4d58da46da01411d0c9191abf6729`），旧镜像备份 tag `1.9.98-pre-199-20261225-142822`，DB 快照 `/root/qingmeng_before_199.sql.gz`（83,262,604B）；`/version=1.9.99`、healthy、上线后 10 分钟 ERROR/Traceback=0。
+  线上烟测：`/api/user/pricing` 9 个在售模型每个都有 `health`（success_rate/text_review_pct/state/status_label/history[24]），无 calls 等计数字段；9 个 model 的 `vendor` 均有值（8 个 OpenAI + auto 的 DeepSeek Harness），且与 `/api/user/monitor?window=24h` 的同模型成功率一致（9/9）。监控响应顶层只有 generated_at/generated_at_label/window/window_label/public，无 summary/personal，`public.overall` 只有 `success_rate=98.8, text_review_pct=4.4, state, status_label`。临时用户已清理。
+
+## [1.9.98] 2026-12-25 22:11
+
+### Changed — 模型广场名称、复制与用户侧模型列表
+- 用户端模型广场的名称改为直接显示模型 ID（与号池系统模型名一致）：卡片标题、表格和详情标题不再用 `display_name` 代替 `model`；排序也按模型 ID。模型卡片/表格/详情旁新增复制图标按钮，复制原始模型名称。
+- `/v1/models` 对 owner-bound 用户 Key 只返回分组可见 + 价格已上架 + 该 Key `model_limits` 允许的模型（因此下架 `auto` 后，用户列表只隐藏被下架模型，不再误导客户端继续请求它）；**管理员 Key 与无 owner 旧 user Key 仍返回完整目录，不受用户侧上/下架与模型限制影响**。
+- 复核并测试：owner-bound 用户调用被下架的模型仍会被拒绝；**管理员 Key / 旧无 owner Key 的 preflight 跳过所有用户侧价格与额度检查，仍可调用下架模型**；用户侧的下架操作不修改管理员 Key、渠道或其它管理操作。
+
+### Changed — 用户端监控（GPT 状态页风格）
+- `/api/user/monitor` 的 `public` 区块重做：**不再返回 `calls/success/failed/limited/text_review` 等调用数量**（避免暴露总调用），只返回 `success_rate`、`text_review_pct`、状态、以及 24 小时汇总和分模型 hourly 成功率；不再返回旧 health_pct 的“不含文本”口径。
+- 新健康口径：`success_rate = (success + text_review) / calls`，**文本提示也计入可用结果**；限流/失败计入分母。24 小时条形按小时汇总全系统成功率。
+- 用户端监控页改为状态页样式：顶部大号系统状态 + 成功率、24 根状态色条（正常 ≥99 / 波动 95–99 / 异常 <95 / 无数据）、模型健康列表；不再展示全站调用数/成功数/异常数。个人用量区保留，并把“已计费调用”文案改为“个人调用”（免费调用现在也有记录）。
+- 公开 `/status` 仍沿用既有口径不变；本次只调整登录后的用户端监控。
+
+### Verification
+- 新增用户监控测试（文本提示计入成功率、public 不含调用计数字段、24 小时历史）以及 `/v1/models` 用户过滤/管理员全量目录/管理员下架模型仍可 preflight 测试。
+- 全量 `pytest -q`：**1260 passed, 1 skipped**（112.70s）；`npx tsc --noEmit`、`npm run build` 双入口通过（见上线记录）。
+- 上线：2026-12-25 22:15 CST，`qingmeng/qingmeng-gpt:1.9.98`（image `sha256:c4d31717919c8bd7f5498e09205fdd44627a798a0156069b7a28354d238e82b0`），旧镜像备份 tag `1.9.97-pre-198-20261225-141529`，DB 快照 `/root/qingmeng_before_198.sql.gz`（82,789,268B）；`/version=1.9.98`、healthy、上线后 10 分钟 ERROR/Traceback=0。
+  线上烟测：临时下架 `auto` 后，owner 用户 `/api/user/pricing` 8 个模型且 `/v1/models` 8 个（无 auto），admin key `/v1/models` 仍 11 个（含 auto）；owner 用户调用 `gpt-6` 仍 200，admin key 调用已下架 `auto` 仍 200；验证后 `auto` 已恢复上架。`/api/user/monitor?window=15m` 返回 `overall={success_rate:100.0,text_review_pct:30.1,state,status_label}`、`history` 24 条、`models` 无计数；临时用户/会话/Key/调用记录/审计/额度用量已清理（0）。
+
+## [1.9.97] 2026-12-25 21:26
+
+### Fixed — 用户端成功调用没有调用日志
+- 根因：当前 11 个上架模型 `price_cents=0`（全部免费），`charge_call` 在 `amount<=0` 或命中免费活动时直接 `return None`，导致 `portal_user_billing_records` 为 0；管理端调用日志正常，但用户端「调用与账单」和监控看不到任何记录。
+- 修复：owner API Key 的**成功**调用在免费模型、免费活动、免费倍率/折扣时，写入 `status=free`、`amount_cents=0` 的调用记录（保留模型/接口/用量/用量说明）；不扣钱包、不写 0 元资金流水。付费调用仍为 `charged` 并写 consume 流水；`calls_30d`、用户监控、最近调用随之可见。已回填当天 28 条历史成功用户调用（28 条 image，`status=free`，保留原 call_id）；另有 1 条成功记录对应无 owner 旧 Key，按既有规则不计费也不归属用户，未回填。
+- 管理端日志、管理员/无 owner 旧 Key 的既有不计费语义不变。
+
+### Added — 本轮对照 new-api 落地的 3 个功能
+- **API Key 总额度**：新增 `portal_user_key_quota_usage` 累计已用表；创建/编辑密钥支持 `quota_cents`（元输入，0 = 不限）。每次成功扣费累计到该 Key；累计已扣费达到总额度后，`preflight_call` 拒绝后续调用（提示「该 API 密钥的总额度已用完」）；免费调用不消耗额度。用户端密钥列表显示「总额度：已用 / 上限」。
+- **API Key IP 白名单**：创建/编辑密钥支持 `allowed_ips`（单个 IP 或 CIDR，逗号/换行分隔，最多 50 条，留空 = 不限）。API 请求进入 `require_identity` 时按当前客户端 IP 校验，不在白名单返回 403；启动/请求中间件绑定 `X-Forwarded-For`/client IP 到上下文，兼容既有管理端与用户端接口。非法 IP 格式保存时返回 400。
+- **用户端审计日志**：新增 `GET /api/user/audit-logs`（只返回本人操作或目标为本人、最多 200 条）；用户端新增「审计日志」页面与侧栏入口，展示时间、操作、详情、IP。补充记录注册、登录（密码/2FA/Passkey）、退出、资料修改、Key 创建/更新/删除、二级密码、2FA、Passkey、会话注销等操作（原有密码修改/重置、兑换码、签到记录继续保留）。
+
+### Verification
+- 新增 `test_user_key_limits.py`（总额度阈值拒绝/免费不耗额度/IP 白名单允许与拒绝/API 字段校验）、`test_user_audit_logs.py`（注册/登录/Key 操作的审计可见）、免费价模型产生 0 元调用日志与钱包不动测试；更新免费活动旧断言。
+- 全量 `pytest -q`：**1258 passed, 1 skipped**（117.70s）；`npx tsc --noEmit`、`npm run build` 双入口通过（见上线记录）。
+- 上线：2026-12-25 21:30 CST，`qingmeng/qingmeng-gpt:1.9.97`（image `sha256:29fd28c73d719b2a52cb5de35c707a73c67f4769381287e0af804a610707347f`），旧镜像备份 tag `1.9.96-pre-197-20261225-132958`，DB 快照 `/root/qingmeng_before_197.sql.gz`（82,790,506B）；`/version=1.9.97`、healthy、上线后 10 分钟 ERROR/Traceback=0。线上烟测：临时用户登录→建 Key（quota 1500 / allowed_ips 203.0.113.1）→`/v1/models` 403→改白名单 `0.0.0.0/0` 后 200→`/v1/chat/completions` gpt-6 成功返回 OK→用户 `/api/user/billing/usage` 由 0 条变 1 条（gpt-6, free, amount 0）→`/api/user/audit-logs` 3 条（key_update/key_create/login）→删 Key；临时用户/会话/Key/审计/额度用量已清理（0）。DB 现存 28 条 free 记录（18:12–21:15 历史回填）。
+
+## [1.9.96] 2026-12-25 21:00
+
+### Added — 对标 new-api 的安全与用户增长能力
+- **忘记密码（邮箱验证码）**：`POST /api/user/auth/reset-password` 请求验证码，`POST /api/user/auth/reset-password/confirm` 验证并设置新登录密码；新增 `password_reset` 验证码用途与专用邮件文案，10 分钟有效、60 秒冷却；未注册邮箱同样返回通用提示，不泄露账号是否存在；重置成功自动注销该用户全部登录会话。用户端 `/forgot` 从占位页升级为「邮箱 → 验证码 + 新密码 → 完成」三步流程。
+- **修改登录密码**：已登录用户在「个人资料 → 密码与安全」新增「修改登录密码」弹窗，校验当前密码与新密码策略；保存后**保留当前会话，注销其他会话**；写入用户审计。新增 `POST /api/user/security/password`。
+- **API Key 有效期**：创建与编辑密钥均可设置「有效期至」（`datetime-local`），后端接收 ISO 时间并拒绝过去时间，清空即恢复永不过期；密钥错误/到期时 `authenticate` 直接拒绝；列表继续显示到期时间。
+- **每日签到领余额**：`GET/POST /api/user/checkin`，每天（北京时间）一次，按管理员设置的金额范围随机奖励并直接入余额；钱包流水新增 `checkin` 类型显示「每日签到」；用户概览新增签到卡片，已签到显示当日奖励。管理入口「用户系统 → 用户端与审计 → 用户端设置」新增「每日签到」开关与奖励上下限（元，默认关闭，默认 0.10–0.50 元）；配置校验下限 ≤ 上限且开启时大于 0。
+
+### Verification
+- 新增密码重置（含未知邮箱、短密码不消耗验证码、旧会话失效、旧密码失效、验证码单次使用）、修改登录密码（含其他会话注销）、API Key 有效期（创建/续期/清空/过去时间拒绝/到期后 authenticate 拒绝）、签到（每日一次/入账/流水/设置校验）测试；`npx tsc --noEmit` 通过，`npm run build` 双入口通过（见上线记录）。
+- 全量 `pytest -q`：**1253 passed, 1 skipped**（119.72s）。
+- 上线：2026-12-25 21:03 CST，`qingmeng/qingmeng-gpt:1.9.96`（image `sha256:dc238e5774c21946624963333c6c1dbe12a39a2a10225cce7d459b2ea2a11025`），旧镜像备份 tag `1.9.95-pre-196-20261225-130340`，DB 快照 `/root/qingmeng_before_196.sql.gz`（81,615,027B）；仅重建 app；`/version=1.9.96`、healthy、上线后 10 分钟 ERROR/Traceback=0。线上烟测：`/user/forgot` 200、未知邮箱重置 200 通用提示；临时用户签到接口 200（`enabled=false` 时 POST 400）；Key 创建返回未来 `expires_at`，清空/删除成功；修改密码 200 且当前会话保留、旧密码 401、新密码 200；临时用户/会话/密钥/审计已清理（0）；门户设置新字段可见（默认签到关闭、0.10–0.50 元）。
+
+## [1.9.95] 2026-12-25 19:27
+
+### Added — 渠道获取模型与模型详情补齐
+- **渠道从上游获取模型**：新增 `POST /api/admin/channels/fetch-models` 与 `ModelChannelService.fetch_models`；按渠道协议调用上游模型列表接口（OpenAI 兼容 `/v1/models`、Gemini `/v1beta/models`、Anthropic `/v1/models`，其他协议尝试 `/models` 与 `/v1/models`），兼容 `data/models/items` 返回结构，支持编辑时自动读取已保存的加密 API Key，不返回密钥。渠道弹窗「模型绑定」增加「从上游获取模型」按钮：获取后与手填模型合并填充。
+- **模型详情：请求参数 + 请求示例**：新增 `portal_model_profile_parameters` 表（不改既有表），`ModelProfileService.get_detail` 返回 `request_parameters`；后台「模型资料」弹窗新增「请求参数」多行编辑，保存/重置会同步参数表；用户端模型广场详情新增「请求参数」和「API 请求示例」区块（示例支持复制）。
+- **默认示例兜底**：未配置请求示例/参数时，按模型类型（chat/image/video/embedding/audio）自动生成可复制的 cURL 示例和参数说明（如 messages、prompt、size、n、stream 等），后台仍可覆盖；端点显示自动补全，例如 `/v1/images/generations`。
+- **模型上下架更直接**：模型价格页每行新增「立即上架 / 立即下架」按钮（已有保存定价时一键生效，对应 `enabled` 立即写入并同步模型广场与调用预检），状态筛选文案改为「已上架 / 已下架」；原勾选「上架」后保存的方式继续保留，未保存改动时提示先保存。
+
+### Verification
+- 新增渠道获取模型服务/API 测试；模型资料测试补充默认参数/示例与自定义参数；`npx tsc --noEmit` 通过，`npm run build` 双入口通过（见上线记录）。
+- 全量 `pytest -q`：**1248 passed, 1 skipped**（114.22s）。
+- 上线：2026-12-25 19:30 CST，`qingmeng/qingmeng-gpt:1.9.95`（image `sha256:c66e61a1104ee25a9f3d643962842348c76a0f503f5033e7e4183adf3cc9fb43`），旧镜像备份 tag `1.9.94-pre-195-20261225-113042`，DB 快照 `/root/qingmeng_before_195.sql.gz`（74,850,759B）；仅重建 app；`/version=1.9.95`、healthy。线上烟测：`POST /api/admin/channels/fetch-models` 对 `https://free.317ak.cc/v1` 返回 200/count 11（gpt-6、auto、gpt-image-2…）；`/api/admin/model-profiles/gpt-6` 默认返回 request_parameters 172字、request_example 242字、endpoint `/v1/chat/completions`；临时用户 `/api/user/pricing` 11条均带 request_parameters/request_example；临时用户/会话/账本/审计已清理（0）；上线后 10 分钟 ERROR/Traceback=0。
+
+## [1.9.94] 2026-12-25 19:18
+
+### Fixed — 用户系统侧栏下拉交互
+- 「用户系统」下的「用户与安全 / 计费与定价 / 支付与通知 / 用户端与审计」现在**点击整行一级菜单即可展开/收起二级菜单**，不再需要点击右侧独立箭头；箭头并入同一按钮并随展开状态旋转，按钮带 `aria-expanded` / `aria-controls`。
+- 折叠侧栏（图标栏）时点击一级菜单图标仍直接进入该分组首个子页，保持原行为；移动端展开下拉后可点二级菜单进入。
+- `ModelProfileService.get_detail` 补充返回 `model` 字段（此前缺省时只有内置字面资料，接口类型与前端预期不一致）。
+- 同步修正两处旧导航指引：渠道编辑弹窗、用户端设置面板里的「用户设置 →」更新为「用户系统 →」。
+
+### Verification
+- 全量 `pytest -q`：**1246 passed, 1 skipped**（120.35s）；`npx tsc --noEmit` 通过；`npm run build` 双入口通过（见下方上线记录）。
+- 上线：2026-12-25 19:23 CST，`qingmeng/qingmeng-gpt:1.9.94`（image `sha256:b8bcfc17a9dac450515e08eb8e196fac1087e6138cbfa22150e063b861914c9b`），旧镜像备份 tag `1.9.93-pre-194-20261225-112356`，DB 快照 `/root/qingmeng_before_194.sql.gz`（75,001,253B）；仅重建 app，`/version=1.9.94`、healthy。
+
+## [1.9.93] 2026-12-25 16:20
+
+### Added — 模型广场与模型资料
+- **模型广场升级**：用户端 `/pricing` 改名「模型广场」；新增 **分组价格预览**（`GET /api/user/pricing/groups` + `/api/user/pricing?group_id=...`，`pricing_for_group` 支持任意启用分组）；新增厂商筛选、排序（名称/价格升/降）、卡片/表格双视图、重置筛选；分组、类型（对话/图像/视频）、供应商、标签、搜索继续可用；模型卡片与详情显示 `channel_count`、免费/限时免费状态与原价。`/api/user/pricing` 只返回已上架且启用调用的模型，按 `sort_order`、显示名排序。
+- **可编辑模型资料**：新增 `portal_model_profiles`、`ModelProfileService` 与 `GET/PUT/DELETE /api/admin/model-profiles/{model}`；可覆盖显示名称、供应商、简介、标签、端点类型、上下文/参考图、模型类型（chat/image/video/embedding/audio/other）、排序值与 **API 请求示例**（含 endpoint）。模型价格每行新增「模型资料」编辑弹窗（`ModelProfileEditorModal.vue`），保存后用户端模型广场详情立即读取最新资料。
+- **模型上架/下架**：模型价格表的「启用」改为「上架」，`/api/user/pricing` 过滤下架模型，preflight 调用返回“模型已下架或暂不可用”，下架后 API 调用与模型广场都不再可用；重新勾选上架并保存恢复。模型资料弹窗中同时说明上架与定价分离。
+
+### Added — 免费与临时免费活动
+- 新增 `portal_model_promotions` / `ModelPromotionService` / `GET/POST/PUT/DELETE /api/admin/promotions`；支持 **单个模型（所有用户）** 或 **整分组模型（该分组用户）** 两种范围，支持 `enabled`、`starts_at`、`ends_at`（北京时间，留空=立即/长期），后台「免费活动」面板（用户设置 → 计费与定价）可创建、编辑、启停、删除；`list_all` 返回 `active` 实时状态。
+- `pricing_for_user` / `pricing_for_group` 合并活动：`effective_price_cents=0`、`free_active=true`、`original_effective_price_cents`、`promotion_id/name/ends_at`；模型广场显示「限时免费」、活动名/截止时间/原价、顶部活动提示。
+- 计费：`charge_call` 命中活动直接跳过扣费（0 元）；`preflight_call` 对免费（价格为 0、活动、倍率/特殊倍率/套餐折扣为 0）不要求钱包有余额，对下架/未定价模型拒绝调用。
+- 说明：长期免费直接把模型单价设为 0；临时免费通过活动实现，到期自动恢复原价。
+
+### Added — 渠道管理
+- 新增 `portal_model_channels` / `ModelChannelService` / `GET/POST/PUT/DELETE /api/admin/channels`；后台主菜单新增「渠道管理」（`/channels`，`ChannelsView.vue` + `ChannelEditorModal.vue`）。
+- 参考 media2api 的上游渠道模型：渠道名称、协议（OpenAI 兼容 / Gemini / Anthropic / FLUX / Seedream / 即梦 / 千问 / 豆包 / Grok / Ideogram / Recraft / 自定义）、能力（文本 / 绘画 / 视频）、上游地址、API Key（`seal_user_key` 加密、列表只返回掩码预览）、模型绑定、默认优先级、权重、并发上限、超时、启用状态、备注；支持搜索、状态筛选、统计卡片、增删改。
+- 上游渠道记录用于配置管理，不替代现有网关执行链路；模型是否可调用/用户端是否展示仍由模型价格的上架与定价控制（页面中有说明）。
+
+### Added — 用户端监控
+- 新增 `GET /api/user/monitor?window=15m|1h|24h`（需登录）：复用公开模型健康聚合（overall、各模型调用/成功/失败/限流/健康度）+ 用户 `summary` + `monitor_data`（近 24 小时及 30 天调用/消费、近 14 天每日序列、按模型消费、最近 20 条已计费调用）；`UserBillingService.monitor_data` 新增。
+- 用户端路由 `/monitor` 与侧栏「监控」入口；`MonitorView.vue` 展示平台健康、个人统计、14 天柱状趋势、模型健康、个人模型消费与最近调用，每 30 秒自动刷新，支持 15m/1h/24h 切换。
+
+### Changed — 用户系统导航重建
+- 后台导航新增「用户系统」分组：包含「用户管理」「用户与安全」「计费与定价」「支付与通知」「用户端与审计」「渠道管理」；四个设置分类为带下拉的一级菜单，二级菜单直接进入各设置页。
+- 移除用户设置页内左侧二级导航，`UserSettings.vue` 只渲染当前分类内容；子菜单支持按叶子路由高亮、分组图标激活、自动展开和当前页标题显示，外层 `/user-settings` 仍兼容重定向到 `model-prices`。
+
+### Verification
+- 新增 `tests/test_user_model_management.py`（4：模型资料覆盖/重置、模型/整分组活动与免费预检、下架拦截+渠道 CRUD、分组预览+监控数据）、`tests/test_user_model_admin_api.py`（1：模型资料/活动/渠道管理接口）；现有 `tests/test_user_billing.py` 等回归通过。
+- 全量 `pytest -q`：**1246 passed, 1 skipped**（112.58s）。`npx tsc --noEmit` 通过；`npm run build` 双入口通过（见下方上线记录）。
+- 上线：2026-12-25 16:25 CST，`qingmeng/qingmeng-gpt:1.9.93`（image `sha256:ce0e9add9aa5ccc175a65c9fd5365ee583086d5c824cab779b22f5a8333bf81b`），旧镜像备份 tag `1.9.92-pre-193-20261225-082536`，DB 快照 `/root/qingmeng_before_193.sql.gz`（59,156,141B）；仅重建 app；`/version=1.9.93`、healthy，`/admin`、`/user`、`/status` 200。线上烟测：模型广场 11 条含 display_name/request_example/free_active/promotion_name/channel_count/sort_order 等；`pricing/groups` 1 个分组且按分组预览 11 条；monitor 200（public overall+8 个模型、个人 daily 14 天）；模型资料保存后 pricing 立即显示新名称/请求示例，随后重置成功；免费活动创建后 promotion_name 生效、删除成功；渠道创建返回掩码预览、列表不含明文 Key、删除成功；临时用户/会话/模型资料/活动/渠道/审计已清理（DB 残留 0），上线后 10 分钟 ERROR/Traceback=0。注：线上 11 个模型价格仍为 0（沿用上一轮现状，未改动）。
+
+## [1.9.92] 2026-12-25 16:06
+
+### Added — 用户设置重新整理
+- **用户设置改为分组设置工作台**：`/user-settings/:section?` 内左侧二级导航分为「用户与认证 / 计费与定价 / 支付与通知 / 用户端与审计」四组，共 16 个设置页；外层侧栏保留「用户设置」可展开子菜单但只显示四个分组入口，点击后由内页导航切换具体页，支持移动端和粘性侧栏。去除界面中所有“模仿 new-api”文案。
+- **计费与定价补充**：模型价格页新增搜索（模型名/备注）、计价单位筛选、定价状态筛选与结果计数；用户分组页新增搜索（名称/编码/模型）与启用状态筛选、结果计数；新增「用户专属倍率」「充值倍率」「兑换码」三个设置页，统一归入「计费与定价」。
+- **用户与认证补充**：注册设置、行为验证、用户默认分组统一归组；「用户端与审计」下新增公告管理与审计日志页。
+
+### Added — 兑换码 / 倍率 / 公告 / 审计
+- **兑换码**：新增 `portal_redemption_codes` 与 `UserRedemptionService`；后台 `GET/POST /api/admin/redemptions`、`POST .../{id}/enabled`、`DELETE .../{id}` 支持批量生成（1–100 个）、备注、过期时间、启用/停用/删除；用户端钱包页新增「兑换码充值」，`POST /api/user/redemptions/redeem` 一次性到账并写入 `redemption` 钱包流水，已用/停用/过期/不存在均明确报错。
+- **用户专属倍率**：新增 `portal_user_rate_overrides` 与 `GET/PUT/DELETE /api/admin/user-rate-overrides`；为单个用户设置覆盖分组倍率的专属倍率（0–10，0 为免费）。`pricing_for_user` 返回 `user_multiplier_bp/effective_multiplier_bp`，用户端价格页显示「用户专属倍率」与当前生效倍率；实际计费按专属倍率替换分组倍率、继续叠加分组特殊倍率与套餐折扣。
+- **充值倍率（TopupGroupRatio）**：新增 `portal_user_group_topup_rates` 与 `GET/PUT/DELETE /api/admin/group-topup-rates`；按用户分组设置充值到账倍率（例如 0.95 → 100 元到账 95 元），在 `mark_recharge_order_paid` 的 topup 入账时应用并写入流水描述；未设置默认 1 倍，已支付订单不重算；后台「充值倍率」页逐组分输入保存/恢复 1 倍。
+- **公告**：新增 `portal_announcements`、`UserAnnouncementService`、`GET/POST/PUT/DELETE /api/admin/announcements`；支持标题/正文、info/success/warning 样式、启用、置顶；用户端 `GET /api/user/announcements` 返回启用中的公告，概览页顶部显示公告卡片（可多条，保留换行）。
+- **审计日志**：新增 `portal_audit_logs`、`UserAuditService` 与 `GET /api/admin/audit-logs`（query/action/limit）；记录兑换码、用户专属倍率、充值倍率、公告等写操作（含操作者、目标、摘要、IP、时间）及用户兑换入账；新增管理员写请求审计中间件，覆盖所有 `/api/admin/*` 的 POST/PUT/PATCH/DELETE 成功请求，设置页有只读日志表与筛选。
+
+### Added — API key 限额与模型限制
+- **用户端 API 密钥限制**：`UserKeyCreateRequest/UpdateRequest` 新增 `image_daily_limit`、`image_monthly_limit`、`model_limits`；用户端密钥列表/创建/编辑看到今日/本月图片用量与限额、模型白名单。模型白名单接入 `preflight_call`，不在白名单的模型返回 403；图片日/月限额沿用 `auth_service.reserve_image_quota` 的原子配额扣减。`AuthService` 的 key 记录新增 `model_limits` 持久化与公共视图。
+
+### Added — 登录会话 / 2FA / Passkey
+- **登录会话管理**：`GET /api/user/security/sessions` 列出当前用户未失效会话（当前设备标识、创建/最近活跃/到期时间）；`POST .../sessions/revoke-others` 退出其他会话；`POST .../sessions/{id}/revoke` 退出指定会话（当前会话请走退出登录）。个人资料页新增「登录会话」卡片。
+- **TOTP 两步验证**：新增 `portal_user_two_factor` 与 `UserTwoFactorService`（stdlib 实现 RFC 6238，SHA-1、30 秒、6 位）；`GET/POST /api/user/security/two-factor*` 提供状态、setup（密钥+otpauth URI）、enable、disable（校验登录密码）。开启后 `/api/user/auth/login` 不直接建会话，返回 `requires_2fa + challenge_token`；`POST /api/user/auth/login/2fa` 校验动态码后建会话。登录页新增 6 位动态码步骤；个人资料页可设置/关闭并显示状态。
+- **Passkey（WebAuthn）**：新增 `portal_user_passkeys`、`portal_user_passkey_challenges` 与纯标准库 `UserPasskeyService`（P-256 ES256 校验、CBOR 解析、challenge/origin/rpIdHash/signCount 校验）；`GET/POST/DELETE /api/user/security/passkeys*` 管理已绑定设备，`POST /api/user/auth/passkey/options` + `/verify` 无密码登录。个人资料页新增「通行密钥」卡片（添加/删除），登录页新增「使用通行密钥登录」按钮；`webauthn.ts` 负责浏览器 options 编码/credential 序列化。仅支持 ES256。
+
+### Verification
+- 新增/扩展测试：`tests/test_user_passkey.py`（1：本地模拟认证器注册+断言+防篡改）、`tests/test_user_growth.py`（2：公告生命周期/审计）、`tests/test_user_growth_api.py`（2：管理接口/用户端公告/兑换码 API）、`tests/test_user_billing.py`（用户专属倍率、分组充值倍率、兑换码、密钥模型限制）、`tests/test_user_security.py`（TOTP 登录挑战）；`tests/test_user_portal_auth.py` 更新密钥视图字段。全量 `pytest -q`：**1241 passed, 1 skipped**（110.98s）。
+- `npx tsc --noEmit` 通过；`npm run build` admin→user 两遍构建通过。
+- 上线：2026-12-25 16:07 CST，`qingmeng/qingmeng-gpt:1.9.92`（image `sha256:b33ff50bfbc0c8a0e4d8d803d63a236a350326755bbf398c46aa1729ad15bf06`），旧镜像备份 tag `1.9.91-pre-192-20261225-080724`，DB 快照 `/root/qingmeng_before_192.sql.gz`（50,892,345B）；仅重建 app，`/version=1.9.92`、healthy。线上验证：admin 新接口 200；临时用户登录、2FA setup→enable→密码登录 challenge→动态码通过→disable 全链路成功；会话列表 2 条→revoke-others revoked=1；passkey options 200 返回 rp_id=free.317ak.cc；用户专属倍率 0.5→pricing user_multiplier_bp/effective_multiplier_bp=5000→DELETE；公告创建→用户端可见→删除；兑换码创建→兑换 100 分到账→重复兑换 400→删除；audit-logs 含 7 类操作；临时用户、会话、2FA、passkey challenge、钱包账本及测试公告/兑换码/审计已清理（DB 残留 0），错误日志 0。注：线上当前注册规则已开启邮箱验证码、域名白名单 `qq.com`、禁止别名，临时烟测用户经容器内 service 创建并激活，未改动这些站点设置。
+
+## [1.9.91] 2026-12-25 15:35
+
+### Added — new-api 对照功能
+- **充值面额与支付方式**：`epay_settings` 新增 `amount_options_cents`（默认 10/20/50/100/200/500 元），后台「支付配置」可编辑「快捷充值面额」；用户端新增 `GET /api/user/wallet/payment-options`，钱包页显示后台启用的支付宝/微信支付选项，选中后 `POST /api/user/wallet/topup {amount_cents, channel}` 生成对应渠道的易支付链接；最低金额/快捷面额双端校验。
+- **用户端模型价格页重做**：卡片式模型广场 + 分类筛选（全部/对话/图像）+ 搜索；后端 `/api/user/pricing` 合并模型详情（`display_name/vendor/description/tags/endpoint_types/context_length/kind`）并返回 `group_multiplier_bp`、`special_multiplier_bp`、`effective_price_cents`；卡片可打开模型详情对话框，查看能力/兼容接口/计费公式与当前实际单价。
+- **倍率直接数字输入**：用户分组价格倍率改为直接输入 `0.1`、`1`、`1.5` 等数字（后台存储仍为 bp，0.1 倍=1000bp），不再让运营填 10000/15000；展示同步数字倍率。
+- **分组特殊倍率**：新增 `portal_user_group_special_rates` + `GET/PUT/DELETE /api/admin/group-special-rates`，按「用户分组 × 模型」配置叠加倍率（`base × 分组倍率 × 特殊倍率 × 套餐折扣`），用户端实际价与 `charge_call` 均应用；「用户设置 → 分组特殊倍率」管理页（标注这是按本站 token key 架构对齐 new-api GroupGroupRatio 的实现）。
+- **二级密码（模仿 new-api 安全验证）**：新增 `portal_user_security` / `portal_user_security_tokens`、`UserSecurityService`、`/api/user/security/*`；用户可在个人资料设置/修改/关闭二级密码（PBKDF2，与登录密码不同），`/verify` 发放 5 分钟一次性 token；创建删除 API key、订阅套餐需 `X-Secondary-Token`，未验证返回 403 `secondary_password_required`（前端自动提示输入二级密码并重试）。连续输错 5 次锁 5 分钟。未设置的账号不受影响。
+- **行为验证**：新增 `services/behavior_verification_service.py` + `/api/admin/verification-settings`，支持 **极验4**（`gcaptcha4.geetest.com/validate`，`HMAC-SHA256(captcha_key, lot_number)`）、**极验3**（`api.geetest.com/register.php` + `validate.php`）、**Cloudflare Turnstile**（siteverify）；后台选择服务商、验证方式（float/popup/bind）、填写密钥（只写不回显）与保护场景（注册/登录/发邮箱验证码），默认关闭。用户端 `CaptchaBox.vue` 集成到 Register/Login；`/api/user/auth/captcha/geetest3/challenge` 提供极验3 challenge；captcha 二次校验失败/上游异常均拒绝受保护动作。
+- **注册设置 + 邮箱验证码注册**：`user_portal.json` 增加 `email_domain_restriction_enabled`、`email_domain_whitelist`、`email_alias_restriction_enabled`；后台新增「注册设置」页（注册开关、必须邮箱验证码、域名白名单、禁止别名、密码最短长度、会话有效期）。新增 `user_email_code_service.py` 与 `/api/user/auth/email-code`（6 位、10 分钟有效、60 秒冷却、一次使用）；`POST /api/user/auth/register` 接收 `email_code`，验证通过后直接 active 并写 `email_verified_at`。
+- **用户设置改为侧栏下拉**：移除页内 `<select>`；`/user-settings/:section?` + `AppShell` 可折叠侧栏子菜单（模型价格/分组设置/分组特殊倍率/默认分组/套餐/邮箱/支付/行为验证/注册/通知/用户端），进入子菜单自动展开；保留原 `/user-settings` 兼容并重定向到 model-prices。
+- 新增 `migration_20261220/newapi_parity_spec.md`：new-api 对照、GroupGroupRatio 语义与后续可借鉴项（兑换码、用户专属倍率、充值倍率、公告、会话/2FA/Passkey、key 限额等）。
+
+### Verification
+- 新增 `tests/test_user_security.py`（2）、`tests/test_behavior_verification.py`（4）、`tests/test_epay_amount_options.py`（2）、`tests/test_user_registration_email.py`（2）、`tests/test_user_billing.py` 增加分组特殊倍率（1）；全量 `pytest -q`：**1231 passed, 1 skipped**（109.70s）。
+- `npx tsc --noEmit` 通过；`npm run build`（admin→user 两遍）通过。`GET /api/user/auth/config` 已含 `captcha`、域名/别名规则字段；`/api/admin/verification-settings` 只返回 `has_*`，不回显密钥。
+- 上线：2026-12-25 15:38 CST，从 1.9.90 派生构建 `qingmeng/qingmeng-gpt:1.9.91`（image `sha256:fd14fa6f1c710deacd6a5706ade1b99d8de591ea155b2efe63270a8e63a90367`），旧 tag 备份 `1.9.90-pre-191-20261225-073825`，DB 快照 `/root/qingmeng_before_191.sql.gz`（49,549,807B）；仅重建 app。上线后 `/version=1.9.91`、healthy、`/admin` 200、`/user` 200、`/` 404；`/api/admin/payment-settings` 返回 amount_options_cents 默认面额、channels=alipay/wxpay；`/api/admin/verification-settings` 默认关闭且密钥未配置；模型价格接口 11 条、当前 price_cents=0（后台 at 14:49 保存过，保持用户设置未回改）；临时用户线上验证：注册成功、`/api/user/pricing` 11 条含 display_name/vendor/description/tags/effective_price_cents、`/api/user/wallet/payment-options` 返回支付宝/微信与面额、二级密码设置及 verify token 成功；烟测用户/会话/邮箱码已清理。部署后 `/api/system/load` tracked=ready=9809、inflight6、breaker 无，ERROR/Traceback=0。
+
+## [1.9.90] 2026-12-25 14:45
+
+### Added — 用户设置页、用户详情与通知开关
+- 后台新增独立菜单「用户设置」（`/user-settings`，`views/user-settings/UserSettings.vue`）：顶部用**下拉菜单**切换设置类别，统一管理「模型价格 / 分组设置 / 用户默认分组 / 套餐设置 / 邮箱配置 / 支付配置 / 通知配置 / 用户端设置」。复用 `views/user-center` 现有面板，新增 `UserSettingsDefaultGroupPanel.vue`（选择默认分组，新注册用户自动加入；已有用户不变）和 `UserSettingsNotificationPanel.vue`。
+- 用户管理每行新增「详情」（邮箱也可点开）→ `UserCenterUserDetailDrawer.vue`：用户信息、钱包余额/冻结、套餐/到期/折扣/赠送、近30天调用/消费（服务端 `usage_summary` 精确汇总）、**用户密钥**（前缀、启停、创建/最近使用/到期、按需查看原文/复制，旧密钥无密文时提示）、钱包流水、调用账单、充值订单；加载/错误/重试/空态及 390px 全屏可读。原「设置 → 用户密钥与额度」系统密钥页保持不动。
+- 新增管理接口 `GET /api/admin/users/{user_id}/detail`（admin）：`user`、`wallet`、`plan`、`subscription`、`group`、`usage_summary`、`keys`、`ledger`、`usage`（billing records）、`orders`；密钥仅返回前缀，原文仍由现有 admin-only `GET /api/auth/users/{key_id}/secret` 按需提供。
+- 新增 `services/user_notification_service.py` + `api/user_notification_admin.py`（`GET/PUT /api/admin/notification-settings`）：四个事件开关 `welcome_enabled`、`order_paid_enabled`、`subscription_started_enabled`、`verification_code_enabled`；`user_email_service._notify` 发送前读取开关，关闭只停止后续通知，不影响邮件总开关/测试发送。配置存 `/data/user_notification_settings.json`（0600）。
+
+### Fixed — 计价、保存与移动端
+- **token 改为按 M（百万）计价**：`UserBillingService.charge_call` token 分母 1,000 → **1,000,000**；10 分/M tokens = 0.1 元/M。金额仍以整数分入账，不足 1 分按 1 分向上取整；`quantity` 仍为原始 token 数。更新模型价格页、用户端定价页/单位标签与 `userCenterFormat.ts`（“每 1M tokens”），新增四舍五入测试并重算既有计费测试。
+- 后台模型价格页增加明显 **「保存全部更改（N）」**（未保存修改 + 未定价模型计数）、逐行「保存」保留、表格底部 sticky 保存条；整体先校验再按序保存，部分失败保留失败行草稿可重试；移动端不需要滚到最右的操作列即可保存。不改后端价格 API。
+- **修正多入口构建的 CSS 顺序回归**：`vite.config.ts` 改为单入口两遍构建（`npm run build` = `vite build --mode admin` → `vite build --mode user`，第二遍不清空 dist）。原因是 Rollup 多 input 会把共享 CSS 提前，导致 admin-only 的 nanocat-ui `.fixed`/`.flex-col` 等覆盖 `.lg:static` 等响应式规则，1440px 侧栏压住主内容。两遍构建恢复原 import 顺序；admin 与 user 仍各自独立入口。
+- **系统日志手机端**：`Logs.vue` 顶部操作区/筛选在 390px 下换行可点；`LogsSystemTable.vue` 在窄屏改为卡片列表（新增 `LogsMobileCard.vue`），不再让 1080px 宽表把 9 列挤到 331px 互相覆盖 / 产生页面级横向溢出；桌面保留原表格与选择/详情/删除功能。
+- 用户端 UI 布局优化（`web-vue/src/user/**`）：统一 1200px 内容容器与响应式 gutter、`PageHead` 页面标题/操作区；顶部面包屑+余额+主题+头像；概览套餐卡重构（到期/折扣/赠送/周期进度）；钱包、套餐、密钥表格对齐与按钮宽统一。
+- **用户密钥名称按 owner 范围判重**：`AuthService` 的 `owner_scope` 只比较同一 `owner_user_id` 下的 user key；同一账号内重名仍 400（创建或改名），不同账号可同名（如两个用户都可叫「测试」）。旧的 admin 系统密钥/admin key 全局命名逻辑不变。用户端密钥页加说明与本地重复校验，后端 400 中文错误原样展示。
+
+### Verification
+- 新增 `tests/test_user_notification.py`（2 个）；`test_user_portal_auth.py` 新增跨账号同名/同账号改名重复回归；`test_user_billing.py` 改按 M 断言并新增百万分之一四舍五入用例。`pytest -q`：**1220 passed, 1 skipped**（107.53s）；前端 `npm run build` 双入口通过（admin 一遍 + user 一遍）。
+- 本地 TestClient：管理员详情接口返回 keys/ledger/usage_summary/orders 且未授权 401；用户端 1440/1024/390 + 亮暗截图无 console error、无页面级横向溢出；后台模型价格移动端保存按钮可见、可保存；日志 390px 卡片列表。
+- 上线：2026-12-25 14:42 CST，构建 `qingmeng/qingmeng-gpt:1.9.90`（image `sha256:a0f7b3837149de9b6779cb45f40ec9122909f0f059eb9e1ed7d7f6e51ce19548`），旧 tag 备份 `1.9.89-pre-190-20261225-064208`，DB 快照 `/root/qingmeng_before_190.sql.gz`；仅重建 `app`。上线后 `/version=1.9.90`、healthy；`/admin` 200、`/user` 200、`/` 404、`/status` 200；admin 单 CSS `index-D8H8ZagP.css` 中 `.fixed` 位于 `.lg:static` 前（侧栏/内容重叠回归已消除）；`/api/admin/model-prices` 仍 11 个 × 10 分、`/api/admin/notification-settings` 200 默认全开、支付/邮件 ready=true；`/api/system/load` tracked=ready=9843。线上真实用户详情接口 200（钱包/密钥/流水/账单/订单/`usage_summary` 均返回）。
+
+## [1.9.89] 2026-12-24 07:10
+
+### Added — 独立用户端与用户账号
+- 新增独立 Vue 多入口用户端（`web-vue/user/index.html` → `web-vue/dist/user/index.html`、`web-vue/src/user/**`）：自带 hash 路由、独立 store/client/guard/用户壳，不引入 admin 的 `AppShell`、`stores/auth` 或 `api/client`，未登录不会进入 admin 登录。页面包含登录、注册、忘记密码入口、概览、钱包充值、套餐订阅、模型价格（token/图片/视频/秒视频四类单位）、API 密钥、调用账单、个人资料。
+- 新增用户端账号体系：`portal_users`（邮箱唯一、PBKDF2 密码、分组、状态、邮箱验证字段）、`portal_user_sessions`（HttpOnly/SameSite=Lax cookie + CSRF header）、`portal_user_email_codes`、用户分组、模型价格、钱包/流水/计费记录、套餐/订阅、充值订单、支付事件等表（`services/storage/user_center_models.py`）。`api/user_portal.py` 提供注册/登录/退出/状态/资料/我的密钥；`api/user_admin.py` 与 `api/user_admin_billing.py` 提供管理员用户、分组、模型价格、套餐、订单接口。
+- 用户端入口路径与后台路径分开：`data/user_portal.json` 保存 `enabled/path/registration_enabled/email_verification_required/password_min_length/session_ttl_hours`，默认 `/user`；后台「用户中心 → 用户端设置」可改。后台 admin 路径和用户端路径不能相同或互为前缀；保存冲突拒绝，保留路径扩展 `/v1`、`/auth`、`/api/user`、`/docs`、`/openapi.json`、`/redoc` 等。`api/app.py` 的 `serve_web` 按 admin_path 只发 admin shell、按 user path 只发 `dist/user/index.html`，其余 dot-less 路径 404；旧路径不重定向。`/` 仍只在后台设置了首页 HTML 时返回，否则保持原有 404。
+- 用户密钥：`auth_keys` 新增可选 `owner_user_id`（旧记录兼容为空）；用户可在用户端创建/停用/删除自己名下的 API key（原文只在创建时显示一次，数据库中仍按现有加密格式保存，管理员仍可回显/管理）。管理员原「用户密钥与额度」页面继续可用；无 owner 的旧用户 key 保持原来的 `/studio` 与不扣费行为。
+- 管理员新增「用户中心」（admin 菜单与 `/api/admin/...`）：用户管理（搜索、分组、状态、余额调整）、用户分组（倍率 `multiplier_bp`/可见模型）、模型价格、套餐、充值订单（手动标记已支付）、支付设置、邮件通知、用户端设置；`web-vue/src/views/user-center/**` 与 `web-vue/src/api/userCenterAdmin.ts`。模型价格默认由 `POST /api/admin/model-prices/seed-defaults` 把当前模型目录全部设为 **0.1 元**，自动单位：图片模型=image、名称含 video=video_second、其余=token。价格列显示「元 / 1K tokens」「元 / 张」「元 / 个视频」「元 / 秒视频」。
+
+### Added — 钱包、计费、易支付与邮件
+- `services/user_billing_service.py` + `api/user_billing.py`：钱包余额、不可变 `portal_user_wallet_ledger`（充值/扣费/退款/赠送/调整）、`portal_user_billing_records`、用户分组倍率、套餐/订阅（钱包购买、到期顺延、`included_cents` 赠送、`discount_bp` 折扣）、充值订单。金额一律整数 cents（0.1 元 = 10）。套餐订阅从钱包扣款并立即生效。
+- 调用扣费挂入 `services/log_service.py::LoggedCall.log()`（成功后才结算，call_id 在 `portal_user_billing_records.call_id` 唯一幂等；异常/失败/`text_review` 不扣费）：image 按实际成功张数，token 按 usage 总 token ÷1000（上游/本地 usage；无 usage 不猜），video 按个，video_second 按秒；组倍率与套餐折扣相乘。`LoggedCall.run()` 先做 owner 账户状态、余额>0 与分组可见模型的 preflight，余额不足返回 402；**管理员密钥（legacy admin key/admin session/role=admin）完全跳过 preflight 与扣费**，无 owner 旧用户 key 也不扣。`api/support.require_identity` 对 owner-bound key 额外校验用户状态，管理员用户管理里禁用后 session 与 API key 都不能继续用。
+- 易支付：`services/epay_service.py`、`api/payment_epay.py`、`api/epay_admin.py`（GET/PUT `/api/admin/payment-settings`）。支持 `disabled/manual/epay` 模式、`gateway_url/pid/merchant_key/notify_url/return_url/channels/default_channel/min_amount_cents/sign_type`；`merchant_key` 只写不回显。`POST /api/user/wallet/topup` 在启用时生成 `submit.php` 支付链接；notify 验 MD5、pid、金额、订单，失败拒绝，成功后 `mark_recharge_order_paid` 幂等入账，重复 notify 不重复加钱；`api/payment_epay.py` 同时提供 return 路由。
+- 邮件通知：`services/user_email_service.py`、`api/email_admin.py`（GET/PUT `/api/admin/email-settings`、POST `/api/admin/email-settings/test`）；SMTP 配置密码只写、留空不改。注册成功、充值到账、订阅开始触发 best-effort 邮件（daemon 线程，SMTP 未启用/未配置时静默跳过，不阻塞注册或支付回调）。本期未启用邮箱验证码强制验证，未做邮件找回密码。
+
+### Changed / Compatibility
+- `api/app.py` 挂载 `user_portal/user_billing/user_admin/user_admin_billing/payment_epay/epay_admin/email_admin` 路由；`api/support.py` 的 `require_identity` 身份透传 `owner_user_id` 并校验用户状态；`services/auth_service.py` 的 key 创建/读取/列表增加 `owner_user_id`（管理员列表/回显/更新接口兼容）。
+- 新表由既有 `initialize_application_database()` 在启动时自动创建（无破坏性 ALTER）；`user_portal.json`、`epay_settings.json`、`email_settings.json` 在 `/data`（0600），随数据目录备份。`/` 首页逻辑不改；`/status` 公共状态页不改。
+
+### Verification
+- 新增 `tests/test_user_portal_auth.py`、`tests/test_user_billing.py`、`tests/test_epay.py`、`tests/test_user_email.py`（覆盖注册/会话/CSRF/密钥归属、seed/扣费/幂等/管理员与旧 key 免扣/组倍率/订阅、易支付验签与幂等、SMTP 脱敏与模板）；`pytest` 全量 **1216 passed, 1 skipped**；前端 `npm run build`（admin + user 两个入口）通过，用户端与用户中心已做 1440/390 明暗主题 CDP/design_audit 检查。
+- 本地 TestClient 端到端：注册→seed 9 个模型 0.1 元→管理员调账→创建用户 key→购买套餐→充值→手动标记已支付→流水/用量；`/user` 200、`/admin` 200、`/` 404、未知路径 404、改路径后旧路径 404、与 admin 路径冲突 400。
+- 上线：2026-12-24 07:12 CST 在新机从 1.9.88 派生镜像构建 `qingmeng/qingmeng-gpt:1.9.89`（image `sha256:b0a2bdd3d54c26cab7406da72a0913f62f31d2e9d4e3b791bcacd247e3dd38d2`；旧 tag 备份 `1.9.88-pre-189-20261223-231154`）；DB 快照 `/root/qingmeng_before_189.sql.gz`（57,901,798B）；仅重建 `app`。上线后 `/version=1.9.89`、healthy；`/` 404（未设首页）、`/admin` 200、`/user` 200（user 入口，非 admin bundle）、`/user/overview` 200、`/old-admin` 404、`/status` 200。管理员 `POST /api/admin/model-prices/seed-defaults` 建立 **11 个模型 × 10 cents**（token 的 `auto`/`gpt-6`，其余 9 个图片模型 = image）；线上公开烟测：注册→用户 key→`/v1/models` 200→`POST /api/user/wallet/topup` 1000 cents 生成 `https://pay.ffxthvxfrfhj.vip/submit.php?...money=10.00&pid=297227...` 的易支付链接（测试账号/订单已清理）；`/api/admin/payment-settings` ready=true、available=true（复用 newapi 的商户配置，key 仅后端）；`/api/admin/email-settings` ready=true（复用 newapi 的 SMTP，password 不回显）。
+
+## [1.9.88] 2026-12-23 23:40
+
+### Added — 公开 API 状态页 `/status`
+- `web-vue/src/views/Status.vue`、`web-vue/src/api/publicStatus.ts`、`api/public_status.py`、`services/public_status_service.py`：新增无需登录/密钥的 `/status` 页面与 `GET /api/public/status?window=15m|1h|24h` 聚合接口；按模型展示健康度、24 小时逐小时健康条、近期失败/限流列表和最近调用。健康度 = 成功/(成功+失败+限流)，文本审核单列且不计为失败；无数据模型不伪造健康率。
+- 数据只读 `call_records`：`CallRecordRepository.aggregate_public_status_outcomes()` 按 `model/outcome/(hour)` 分组计数，`recent_call_payloads()` 读取少量最新记录；页面投影只保留时间、模型、类型、结果、耗时、错误码/固定中文错误标签，**不输出账号、密钥、会话、摘要、提示词、原始上游错误**。
+- 公开面防护：路由只接受 `window` 白名单；限流 60 次/IP/分钟 + 300 次/分钟进程级上限；快照缓存 10s；响应 `Cache-Control: public, max-age=10, stale-while-revalidate=30`；异常时固定 503 文案不泄露堆栈。`/status` HTML 带 CSP（`script-src 'self'` 等）、`nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` 与 `Permissions-Policy`；客户端只用 Vue 模板转义，不用 `v-html`。`/status` 加入保留后台路径，防止与 admin path 冲突。
+- 路由接入：`api/app.py` 显式提供 `/status`（在 admin 路径 SPA 门禁之外），`web-vue/src/router/index.ts` 在空 hash 的 `/status` 上补 `/status` hash；控制台“实时监控”页新增“公开状态页”链接。
+
+### Changed — 用户密钥可重复查看/复制
+- `services/auth_service.py`、`services/user_key_secret.py`、`api/accounts.py`、`contracts/auth.py`：`create_key`/`update_key({key})` 将原始用户密钥用安装级随机密钥加密后存入 `key_secret`（安装密钥独立存于 `user_key_secrets.key`，权限 0600，与 auth 记录分离）；`list_keys` 只新增 `key_available` 布尔值，不返回密文或原文；新增管理员端点 `GET /api/auth/users/{key_id}/secret`（`Cache-Control: no-store`）按需回显。旧记录没有 `key_secret` 时返回 409，前端提示编辑并更换密钥后再查看。
+- `SettingsUserKeysPanel.vue`：密钥行常驻“显示密钥/隐藏/复制”操作（新密钥横幅保留 2 分钟后仍可在列表查看）；`userKeysApi.secret()` 只在点击时拉取。`settingsUserKeysRuntime.ts` 的到期时间改成浏览器本地 `datetime-local` 输入，提交时转 ISO；清空时发送 `''` 以真正清除到期时间（null 会被更新端点过滤）。
+
+### Fixed — 手机端日期时间选择
+- `SettingsUserKeyModals.vue` 的到期时间从 ISO 纯文本输入改为原生 `type=datetime-local`，新增“选择时间”（`showPicker()`，失败回退 focus）和“清除”按钮；`DateRangeInputs.vue` 的日期输入点击时调用 `showPicker()`，手机端/内嵌 WebView 可直接打开系统日历。
+
+### Verification
+- 新增 `tests/test_public_status.py`（含匿名访问、时间窗口、XSS/错误码清洗、敏感字段最小化投影、限流器）与 `test_auth_key_quota.py` 密钥回显/轮换/重启读取回归。
+- 全量 `pytest -q`：**1142 passed, 1 skipped**（201.43s）。
+- `npm run build`（含 `tsc`）成功，产出 `Status-*.js` 与新的 `web_dist`。
+- `design_audit` 1440/390（light + 390 dark CDP）：无 contrast/tap-target/横向溢出；保留的 3 项中等 advisories（type-scale/spacing-grid/palette）已记录在 `docs/design/signal-ui.md`。
+- 上线：2026-12-23 23:56 CST 在新机从 1.9.87 派生镜像构建 `qingmeng/qingmeng-gpt:1.9.88`（旧 tag 备份 `1.9.87-pre-188-20261223-155646`），把 `1.1.7.2` 指向新镜像并仅重建 `app`；旧数据库快照 `/root/qingmeng_before_188.sql.gz`。上线后 `/version=1.9.88`、healthy；公网 `/status` 200（CSP 生效）、`/api/public/status?window=1h` 匿名 200 且无账号/密钥/提示词字段；管理员创建临时密钥→`/secret` 回显一致→无管理员鉴权 401→删除 200；`user_key_secrets.key` 位于 bind-mount `/data`（host 0600，10001:10001）。
+
+### Compatibility / Migration
+- 新增 `/status` 公共路由与 `/api/public/status` 公共读接口（`include_in_schema=False`）；`/status` 不能再被设为 admin path。无数据库迁移。
+- `user_key_secrets.key` 必须与 `auth_keys` 一起备份/恢复，否则旧密钥仍能通过哈希鉴权，但无法回显；更换 admin 登录密码不影响该文件。旧版已创建的密钥不可回显，需要编辑并更换密钥。
+- 公开状态页只返回聚合统计和固定错误标签；`window` 仅允许 `15m/1h/24h`，新增参数前须重新做白名单与注入面评审。
+
+## [1.9.87] 2026-12-22 00:55
+
+### Fixed — 账号导入时不再重算全池 token 指纹，消除 account_lock_slow
+- 2026-12-21 23:38–23:40 旧运营机（189.24.105.217）的注册机 exporter 大量 `POST /api/accounts` 并发导入；账号锁出现 `slow_waits 269 / max_wait 5932ms / max_hold 1224ms / slow_holds 4`，`blocked_by` 全是 `_add_account_payloads_impl:5885`。
+- `services/account_service.py`：`_add_account_payloads_impl` 构造 `token_fingerprint_owners` 时不再对全池 8.4k 个账号逐个调用 `_normalize_access_token_fingerprints()`（每次 SHA-256 + 64位hex校验）；账号在 `_normalize_account` 时已把该列表规范化，直接读取 `access_token_fingerprints` 即可。保留现有同指纹去重/轮换语义，不改返回字段。
+- 新增回归 `tests/test_bulk_import.py::test_single_add_uses_stored_fingerprints_without_rescanning_the_pool`，断言单号新增只对本次新号做指纹归一化，不会按全池规模重算。
+- 基准（本地 SQLite，8400 账号池）：单号 `add_accounts` 中位 **88.4ms → 25.1ms**；cProfile 单次 0.338s→0.066s，`_normalize_access_token_fingerprints` 热点 264ms 消失。
+- 验证：全量 `pytest -q` **1136 passed, 1 skipped**（96.63s）。
+- 上线：2026-12-22 00:57 CST 在新机用 1.9.85 镜像 + 本次源码文件构建派生镜像 `qingmeng/qingmeng-gpt:1.9.87`，旧 tag 备份为 `1.9.85-pre-187-20261221-165723`，把 `qingmeng/qingmeng-gpt:1.1.7.2` 指向新镜像并仅重建 `app`（`docker compose ... up -d --force-recreate --no-deps app`）。上线后 `/version=1.9.87`、healthy；`/api/system/load` 显示 account_lock 计数器已重置：slow_waits 0 / slow_holds 0 / max_hold 78ms。部署前数据库快照 `/root/qingmeng_before_187.sql.gz`。
 
 ## [1.9.86] 2026-12-20 02:40
 

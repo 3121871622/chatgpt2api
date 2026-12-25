@@ -8,7 +8,7 @@
   >
     <ModalHeader
       title="创建用户密钥"
-      subtitle="名称只是备注；创建后会生成一条只展示一次的原始密钥。"
+      subtitle="名称只是备注；创建后会生成一条密钥，之后可在列表里查看和复制。"
       :close-disabled="busy === 'create'"
       :bordered="false"
       @close="$emit('close')"
@@ -25,8 +25,39 @@
           <Input v-model.number="form.image_monthly_limit" type="number" min="0" block />
         </FormField>
       </div>
-      <FormField label="到期时间（可选，ISO 时间）">
-        <Input v-model.trim="form.expires_at" block placeholder="例如：2026-12-31T23:59:59+08:00" />
+      <FormField label="到期时间（可选，本地时间）">
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            ref="createExpiryInput"
+            v-model="form.expires_at"
+            type="datetime-local"
+            step="60"
+            class="ui-input-sm min-h-10 min-w-0 flex-1 basis-56"
+            aria-label="到期时间（可选，本地时间）"
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            type="button"
+            root-class="min-h-10"
+            @click="openNativePicker(createExpiryInput)"
+          >
+            选择时间
+          </Button>
+          <Button
+            v-if="form.expires_at"
+            size="sm"
+            variant="ghost"
+            type="button"
+            root-class="min-h-10"
+            @click="form.expires_at = ''"
+          >
+            清除
+          </Button>
+        </div>
+        <p class="mt-1.5 text-[11px] leading-4 text-muted-foreground">
+          按当前设备时区选择，留空表示不过期；手机端会打开系统日期时间选择器。
+        </p>
       </FormField>
     </ModalBody>
     <ModalFooter :bordered="false">
@@ -66,8 +97,39 @@
           <Input v-model.number="form.image_monthly_limit" type="number" min="0" block />
         </FormField>
       </div>
-      <FormField label="到期时间（可选，ISO 时间）">
-        <Input v-model.trim="form.expires_at" block placeholder="例如：2026-12-31T23:59:59+08:00" />
+      <FormField label="到期时间（可选，本地时间）">
+        <div class="flex flex-wrap items-center gap-2">
+          <input
+            ref="editExpiryInput"
+            v-model="form.expires_at"
+            type="datetime-local"
+            step="60"
+            class="ui-input-sm min-h-10 min-w-0 flex-1 basis-56"
+            aria-label="到期时间（可选，本地时间）"
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            type="button"
+            root-class="min-h-10"
+            @click="openNativePicker(editExpiryInput)"
+          >
+            选择时间
+          </Button>
+          <Button
+            v-if="form.expires_at"
+            size="sm"
+            variant="ghost"
+            type="button"
+            root-class="min-h-10"
+            @click="form.expires_at = ''"
+          >
+            清除
+          </Button>
+        </div>
+        <p class="mt-1.5 text-[11px] leading-4 text-muted-foreground">
+          按当前设备时区选择，留空表示不过期；手机端会打开系统日期时间选择器。
+        </p>
       </FormField>
     </ModalBody>
     <ModalFooter :bordered="false">
@@ -80,7 +142,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref } from 'vue'
 import { Button, FormField, Input } from 'nanocat-ui'
 import type { UserKey } from '@/api/userKeys'
 import ModalBody from '@/components/ai/ModalBody.vue'
@@ -103,4 +165,21 @@ defineEmits<{
 }>()
 
 const isEditBusy = computed(() => Boolean(props.editingUserKey && props.busy === props.editingUserKey.id))
+const createExpiryInput = ref<HTMLInputElement | null>(null)
+const editExpiryInput = ref<HTMLInputElement | null>(null)
+
+function openNativePicker(input: HTMLInputElement | null) {
+  if (!input) return
+  const picker = input as HTMLInputElement & { showPicker?: () => void }
+  try {
+    if (typeof picker.showPicker === 'function') {
+      picker.showPicker()
+      return
+    }
+  } catch {
+    // Some embedded browsers reject showPicker; focusing the native field is
+    // the closest fallback and still opens their own picker on tap.
+  }
+  input.focus()
+}
 </script>

@@ -5900,14 +5900,21 @@ class AccountService:
             # account made bulk import O(n^2) and was the reason a 200k import
             # never finished.
             used_management_ids = set(management_id_owners)
-            token_fingerprint_owners = {
-                fingerprint: token
-                for token, account in self._accounts.items()
-                for fingerprint in self._normalize_access_token_fingerprints(
-                    account.get("access_token_fingerprints"),
-                    token,
-                )
-            }
+            # Every account in the store has already passed through
+            # ``_normalize_account`` (including rows loaded at startup), so its
+            # ``access_token_fingerprints`` list is canonical.  Re-normalising
+            # each list here used to dominate the lock hold for a one-account
+            # import: 8.4k accounts x SHA-256 + hex validation, all while
+            # blocking every account reader.  Keep the same "any stored
+            # fingerprint claims this token" semantics without recomputing it.
+            token_fingerprint_owners: dict[str, str] = {}
+            for token, account in self._accounts.items():
+                fingerprints = account.get("access_token_fingerprints")
+                if not isinstance(fingerprints, list):
+                    continue
+                for fingerprint in fingerprints:
+                    if isinstance(fingerprint, str) and fingerprint:
+                        token_fingerprint_owners[fingerprint] = token
             for access_token, payload in deduped.items():
                 resolved_token = self._resolve_access_token_locked(access_token)
                 if resolved_token != access_token and resolved_token in self._accounts:

@@ -4,6 +4,7 @@
       :model-value="start"
       type="date"
       :root-class="['date-range-input', inputRootClass].filter(Boolean).join(' ')"
+      @click="openNativePicker"
       @update:model-value="emit('update:start', String($event || ''))"
     />
     <span class="date-range-separator">{{ separator }}</span>
@@ -11,6 +12,7 @@
       :model-value="end"
       type="date"
       :root-class="['date-range-input', inputRootClass].filter(Boolean).join(' ')"
+      @click="openNativePicker"
       @update:model-value="emit('update:end', String($event || ''))"
     />
   </div>
@@ -35,6 +37,18 @@ const emit = defineEmits<{
   'update:start': [value: string]
   'update:end': [value: string]
 }>()
+
+function openNativePicker(event: MouseEvent) {
+  const input = event.currentTarget as HTMLInputElement | null
+  if (!input) return
+  const picker = input as HTMLInputElement & { showPicker?: () => void }
+  try {
+    if (typeof picker.showPicker === 'function') picker.showPicker()
+  } catch {
+    // An already-open native picker or an unsupported embedded WebView can
+    // reject showPicker; the input itself remains a normal type=date control.
+  }
+}
 </script>
 
 <style scoped>

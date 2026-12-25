@@ -477,6 +477,60 @@ def _next_item(items):
         return False, None
 
 
+def _collect_billing_usage(item: object, depth: int = 0) -> dict[str, int]:
+    """Extract LLM usage counters from a streaming item (best effort).
+
+    Providers differ: OpenAI chat chunks normally omit usage (the final chunk
+    may include it with stream_options), Anthropic sends input tokens in
+    ``message_start`` and output tokens in ``message_delta`` and Responses
+    sends a completed response with usage.  We only read counters that the
+    producer already emitted; nothing is estimated.
+    """
+    if depth > 6:
+        return {}
+    best: dict[str, int] = {}
+
+    def merge(usage: object) -> None:
+        if not isinstance(usage, dict):
+            return
+
+        def number(value: object) -> int:
+            try:
+                return max(0, int(value or 0))
+            except (TypeError, ValueError):
+                return 0
+
+        inp = number(
+            usage.get("input_tokens", usage.get("prompt_tokens", usage.get("input", 0)))
+        )
+        out = number(
+            usage.get("output_tokens", usage.get("completion_tokens", usage.get("output", 0)))
+        )
+        total = number(usage.get("total_tokens", usage.get("total", 0))) or (inp + out)
+        best["input"] = max(best.get("input", 0), inp)
+        best["output"] = max(best.get("output", 0), out)
+        best["total"] = max(best.get("total", 0), total)
+
+    if isinstance(item, dict):
+        merge(item.get("usage"))
+        response = item.get("response")
+        if isinstance(response, dict):
+            merge(response.get("usage"))
+        for value in item.values():
+            if isinstance(value, (dict, list)):
+                child = _collect_billing_usage(value, depth + 1)
+                if child:
+                    for key, value in child.items():
+                        best[key] = max(best.get(key, 0), value)
+    elif isinstance(item, (list, tuple)):
+        for value in item:
+            child = _collect_billing_usage(value, depth + 1)
+            if child:
+                for key, value in child.items():
+                    best[key] = max(best.get(key, 0), value)
+    return best
+
+
 @dataclass
 class LoggedCall:
     identity: dict[str, object]
@@ -490,6 +544,8 @@ class LoggedCall:
     call_id: str = field(default_factory=lambda: uuid4().hex[:16])
     perf_timings: dict[str, int] = field(default_factory=dict)
     trace_metadata: dict[str, object] = field(default_factory=dict)
+    # Usage counters collected from stream items (never estimated).
+    _billing_usage: dict[str, int] = field(default_factory=dict)
 
     async def run(self, handler, *args, sse: str = "openai"):
         if args and isinstance(args[0], dict):
@@ -506,6 +562,32 @@ class LoggedCall:
                 key_name=str(self.identity.get("name") or ""),
             )
         handler_submitted = time.perf_counter()
+
+        # Owner-bound portal users must have an active account, a positive
+        # wallet balance and a model visible to their group before an upstream
+        # call is admitted.  Admin and legacy unowned keys skip this check
+        # entirely and keep the historical free-mode behaviour.
+        try:
+            from services.user_billing_service import preflight_call
+
+            await run_in_threadpool(preflight_call, self.identity, self.model)
+        except Exception as exc:
+            code = str(getattr(exc, "code", "") or "")
+            if code == "insufficient_balance":
+                raise HTTPException(
+                    status_code=402,
+                    detail={"error": str(exc), "code": "insufficient_balance"},
+                ) from exc
+            if code in {"billing_error", "billing_conflict"}:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"error": str(exc), "code": code},
+                ) from exc
+            logger.warning({
+                "event": "user_billing_preflight_skipped",
+                "call_id": self.call_id,
+                "error_type": type(exc).__name__,
+            })
 
         # ---- admission gate: bound in-flight request count so a burst queues
         # instead of flooding the thread pool (and potentially the container).
@@ -789,6 +871,9 @@ class LoggedCall:
                 account_emails.extend(_collect_account_emails(item))
                 conversation_ids.extend(_collect_conversation_ids(item))
                 image_attempts = collect_image_attempts([image_attempts, item])
+                usage = _collect_billing_usage(item)
+                for key, value in usage.items():
+                    self._billing_usage[key] = max(self._billing_usage.get(key, 0), value)
                 yield _strip_internal_response_fields(item)
         except Exception as exc:
             failed = True
@@ -935,4 +1020,34 @@ class LoggedCall:
                 detail.update(image_metrics)
         if self._trace_image_perf():
             realtime_monitor_service.finish(detail)
+        # User-center billing: best effort, after the outcome is known.  A
+        # billing failure must never turn a completed response into an error
+        # (and a failed/text-review call is skipped inside the service).
+        try:
+            from services.user_billing_service import charge_logged_call
+
+            hint = dict(self._billing_usage or {})
+            if not hint.get("total") and (hint.get("input") or hint.get("output")):
+                hint["total"] = int(hint.get("input", 0)) + int(hint.get("output", 0))
+            charge_logged_call(
+                self.identity,
+                call_id=self.call_id,
+                endpoint=self.endpoint,
+                model=self.model,
+                status=status,
+                detail=detail,
+                result=result,
+                extra=extra,
+                usage_hint=hint or None,
+            )
+        except Exception as exc:  # noqa: BLE001 - billing must not break the response
+            try:
+                logger.warning({
+                    "event": "user_billing_hook_failed",
+                    "call_id": self.call_id,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc)[:300],
+                })
+            except Exception:
+                pass
         log_service.add(LOG_TYPE_CALL, f"{self.summary}{suffix}", detail)

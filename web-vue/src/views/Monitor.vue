@@ -11,6 +11,14 @@
           </p>
         </template>
         <template #actions>
+          <a
+            class="ui-btn ui-btn-sm ui-btn-outline"
+            href="/status"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            公开状态页
+          </a>
           <StateBadge :tone="autoRefresh ? 'success' : 'muted'" shape="rounded">
             {{ autoRefresh ? '自动刷新' : '已暂停' }}
           </StateBadge>

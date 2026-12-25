@@ -1,0 +1,500 @@
+import axios, { type AxiosRequestConfig } from 'axios'
+import type {
+  ApiKeyItem,
+  AuditLogItem,
+  AuthConfig,
+  AuthSessionPayload,
+  CaptchaPayload,
+  CheckinStatus,
+  LedgerItem,
+  ListResult,
+  LoginSession,
+  PasskeyAssertionOptions,
+  PasskeyItem,
+  PasskeyRegistrationOptions,
+  PortalAnnouncement,
+  PortalMonitorData,
+  PortalPlan,
+  PortalSummary,
+  PortalUser,
+  PriceItem,
+  PricingGroup,
+  RechargeOrder,
+  ReferralCenter,
+  SecurityStatus,
+  SubscribeResult,
+  TopupResult,
+  TwoFactorSetup,
+  TwoFactorStatus,
+  UsageItem,
+  WalletPaymentOptions,
+  WalletInfo,
+  WorkshopGenerateResult,
+  WorkshopItem,
+} from './types'
+
+/**
+ * User-portal-only HTTP client. It never reads the admin token and never uses
+ * the admin API client; authentication is the HttpOnly `qm_user_session`
+ * cookie, plus `X-CSRF-Token` on mutating requests.
+ */
+export const http = axios.create({
+  baseURL: '',
+  timeout: 25000,
+  withCredentials: true,
+  headers: { Accept: 'application/json' },
+})
+
+let csrfToken = ''
+export function setCsrfToken(token: string | null | undefined): void {
+  csrfToken = (token || '').trim()
+}
+
+http.interceptors.request.use((config) => {
+  const method = (config.method || 'get').toUpperCase()
+  if (csrfToken && !['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    config.headers.set('X-CSRF-Token', csrfToken)
+  }
+  return config
+})
+
+let unauthorizedHandler: (() => void) | null = null
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  unauthorizedHandler = handler
+}
+
+http.interceptors.response.use(
+  (response) => response,
+  (error: unknown) => {
+    if (axios.isAxiosError(error)) {
+      const status = error.response?.status
+      const url = String(error.config?.url || '')
+      // Login / register / status failures are part of the auth flow itself:
+      // the page shows the inline error and must not trigger a redirect loop.
+      if (status === 401 && !url.startsWith('/api/user/auth/')) unauthorizedHandler?.()
+    }
+    return Promise.reject(error)
+  },
+)
+
+async function request<T>(config: AxiosRequestConfig): Promise<T> {
+  const response = await http.request<T>(config)
+  return response.data
+}
+
+export const authApi = {
+  config: () => request<AuthConfig>({ url: '/api/user/auth/config', method: 'GET' }),
+  status: () => request<AuthSessionPayload>({ url: '/api/user/auth/status', method: 'GET' }),
+  login: (email: string, password: string, captcha?: CaptchaPayload) =>
+    request<AuthSessionPayload>({
+      url: '/api/user/auth/login',
+      method: 'POST',
+      data: { email, password, ...(captcha ? { captcha } : {}) },
+    }),
+  register: (data: {
+    email: string
+    password: string
+    display_name?: string
+    email_code?: string
+    invite_code?: string
+    captcha?: CaptchaPayload
+  }) =>
+    request<AuthSessionPayload>({ url: '/api/user/auth/register', method: 'POST', data }),
+  sendEmailCode: (email: string, captcha?: CaptchaPayload) =>
+    request<{ sent?: boolean; expires_in?: number; retry_after?: number }>({
+      url: '/api/user/auth/email-code',
+      method: 'POST',
+      data: { email, purpose: 'register', ...(captcha ? { captcha } : {}) },
+    }),
+  geetest3Challenge: () =>
+    request<{ success: number; gt: string; challenge: string; new_captcha: boolean }>({
+      url: '/api/user/auth/captcha/geetest3/challenge',
+      method: 'POST',
+    }),
+  verifyLogin2fa: (challengeToken: string, code: string) =>
+    request<AuthSessionPayload>({
+      url: '/api/user/auth/login/2fa',
+      method: 'POST',
+      data: { challenge_token: challengeToken, code },
+    }),
+  passkeyOptions: (email: string) =>
+    request<PasskeyAssertionOptions>({
+      url: '/api/user/auth/passkey/options',
+      method: 'POST',
+      data: { email },
+    }),
+  passkeyVerify: (challengeToken: string, credential: Record<string, unknown>) =>
+    request<AuthSessionPayload>({
+      url: '/api/user/auth/passkey/verify',
+      method: 'POST',
+      data: { challenge_token: challengeToken, credential },
+    }),
+  logout: () => request<unknown>({ url: '/api/user/auth/logout', method: 'POST' }),
+  requestPasswordReset: (email: string) =>
+    request<{ message?: string; sent?: boolean; expires_in?: number; retry_after?: number }>({
+      url: '/api/user/auth/reset-password',
+      method: 'POST',
+      data: { email },
+    }),
+  confirmPasswordReset: (email: string, code: string, password: string) =>
+    request<{ success?: boolean; message?: string }>({
+      url: '/api/user/auth/reset-password/confirm',
+      method: 'POST',
+      data: { email, code, password },
+    }),
+}
+
+export const profileApi = {
+  get: () => request<PortalUser | { user?: PortalUser }>({ url: '/api/user/profile', method: 'GET' }),
+  update: (data: { display_name?: string }) =>
+    request<PortalUser | { user?: PortalUser }>({
+      url: '/api/user/profile',
+      method: 'PATCH',
+      data,
+    }),
+}
+
+export const referralApi = {
+  center: () => request<ReferralCenter>({ url: '/api/user/referral', method: 'GET' }),
+}
+
+export const workshopApi = {
+  items: () => request<{ items: WorkshopItem[] }>({ url: '/api/user/workshop/items', method: 'GET' }),
+  item: (id: number | string) =>
+    request<{ item: WorkshopItem }>({ url: `/api/user/workshop/items/${encodeURIComponent(String(id))}`, method: 'GET' }),
+  generate: (data: { prompt: string; model: string; n: number; size?: string | null; quality: string }) =>
+    request<WorkshopGenerateResult>({
+      url: '/api/user/workshop/generate',
+      method: 'POST',
+      data,
+      timeout: 240_000,
+    }),
+}
+
+export const billingApi = {
+  summary: () => request<PortalSummary>({ url: '/api/user/billing/summary', method: 'GET' }),
+  ledger: (limit = 50) =>
+    request<ListResult<LedgerItem>>({ url: '/api/user/billing/ledger', method: 'GET', params: { limit } }),
+  usage: (limit = 50) =>
+    request<ListResult<UsageItem>>({ url: '/api/user/billing/usage', method: 'GET', params: { limit } }),
+  pricing: (groupId?: number | string | null) =>
+    request<ListResult<PriceItem>>({
+      url: '/api/user/pricing',
+      method: 'GET',
+      ...(groupId ? { params: { group_id: groupId } } : {}),
+    }),
+  pricingGroups: () =>
+    request<{ items?: PricingGroup[]; current_group_id?: number | null }>({
+      url: '/api/user/pricing/groups',
+      method: 'GET',
+    }),
+  plans: () => request<ListResult<PortalPlan>>({ url: '/api/user/plans', method: 'GET' }),
+  subscribe: (planId: number | string) =>
+    request<SubscribeResult>({
+      url: `/api/user/plans/${encodeURIComponent(String(planId))}/subscribe`,
+      method: 'POST',
+    }),
+  subscribeWithSecurity: (planId: number | string, secondaryToken?: string) =>
+    request<SubscribeResult>({
+      url: `/api/user/plans/${encodeURIComponent(String(planId))}/subscribe`,
+      method: 'POST',
+      ...(secondaryToken ? { headers: { 'X-Secondary-Token': secondaryToken } } : {}),
+    }),
+  topup: (amountCents: number, channel = '') =>
+    request<TopupResult>({
+      url: '/api/user/wallet/topup',
+      method: 'POST',
+      data: { amount_cents: amountCents, ...(channel ? { channel } : {}) },
+    }),
+  paymentOptions: () =>
+    request<WalletPaymentOptions>({ url: '/api/user/wallet/payment-options', method: 'GET' }),
+  orders: (limit = 20) =>
+    request<ListResult<RechargeOrder>>({
+      url: '/api/user/wallet/orders',
+      method: 'GET',
+      params: { limit },
+    }),
+}
+
+export const keysApi = {
+  list: () => request<ListResult<ApiKeyItem>>({ url: '/api/user/keys', method: 'GET' }),
+  create: (
+    input: string | {
+      name: string
+      image_daily_limit?: number
+      image_monthly_limit?: number
+      model_limits?: string[]
+      expires_at?: string | null
+      quota_cents?: number
+      allowed_ips?: string[] | string
+    },
+    secondaryToken?: string,
+  ) =>
+    request<{ item?: ApiKeyItem; raw_key?: string }>({
+      url: '/api/user/keys',
+      method: 'POST',
+      data: typeof input === 'string' ? { name: input } : input,
+      ...(secondaryToken ? { headers: { 'X-Secondary-Token': secondaryToken } } : {}),
+    }),
+  update: (id: string, data: {
+    name?: string
+    enabled?: boolean
+    image_daily_limit?: number
+    image_monthly_limit?: number
+    model_limits?: string[]
+    expires_at?: string | null
+    quota_cents?: number
+    allowed_ips?: string[] | string
+  }) =>
+    request<{ item?: ApiKeyItem } | ApiKeyItem>({
+      url: `/api/user/keys/${encodeURIComponent(id)}`,
+      method: 'PATCH',
+      data,
+    }),
+  remove: (id: string, secondaryToken?: string) =>
+    request<{ deleted_id?: string }>({
+      url: `/api/user/keys/${encodeURIComponent(id)}`,
+      method: 'DELETE',
+      ...(secondaryToken ? { headers: { 'X-Secondary-Token': secondaryToken } } : {}),
+    }),
+}
+
+export const securityApi = {
+  status: () => request<SecurityStatus>({ url: '/api/user/security/status', method: 'GET' }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    request<{ changed?: boolean; revoked_sessions?: number }>({
+      url: '/api/user/security/password',
+      method: 'POST',
+      data: { current_password: currentPassword, new_password: newPassword },
+    }),
+  setSecondaryPassword: (data: {
+    login_password: string
+    new_password: string
+    current_password?: string
+  }) =>
+    request<SecurityStatus>({
+      url: '/api/user/security/secondary-password',
+      method: 'POST',
+      data,
+    }),
+  disableSecondaryPassword: (data: { login_password: string; current_password: string }) =>
+    request<SecurityStatus>({
+      url: '/api/user/security/secondary-password/disable',
+      method: 'POST',
+      data,
+    }),
+  verifySecondaryPassword: (password: string) =>
+    request<{ token: string; expires_in: number }>({
+      url: '/api/user/security/verify',
+      method: 'POST',
+      data: { password },
+    }),
+  sessions: () =>
+    request<{ items?: LoginSession[] }>({ url: '/api/user/security/sessions', method: 'GET' }),
+  revokeOtherSessions: () =>
+    request<{ revoked?: number }>({
+      url: '/api/user/security/sessions/revoke-others',
+      method: 'POST',
+    }),
+  revokeSession: (sessionId: string) =>
+    request<{ revoked?: boolean }>({
+      url: `/api/user/security/sessions/${encodeURIComponent(sessionId)}/revoke`,
+      method: 'POST',
+    }),
+  twoFactorStatus: () =>
+    request<TwoFactorStatus>({ url: '/api/user/security/two-factor', method: 'GET' }),
+  beginTwoFactorSetup: () =>
+    request<TwoFactorSetup>({ url: '/api/user/security/two-factor/setup', method: 'POST' }),
+  enableTwoFactor: (code: string) =>
+    request<TwoFactorStatus>({
+      url: '/api/user/security/two-factor/enable',
+      method: 'POST',
+      data: { code },
+    }),
+  disableTwoFactor: (loginPassword: string) =>
+    request<TwoFactorStatus>({
+      url: '/api/user/security/two-factor/disable',
+      method: 'POST',
+      data: { login_password: loginPassword },
+    }),
+  passkeys: () =>
+    request<{ items?: PasskeyItem[] }>({ url: '/api/user/security/passkeys', method: 'GET' }),
+  passkeyRegistrationOptions: () =>
+    request<PasskeyRegistrationOptions>({
+      url: '/api/user/security/passkeys/options',
+      method: 'POST',
+    }),
+  registerPasskey: (challengeToken: string, credential: Record<string, unknown>, label: string) =>
+    request<{ item?: PasskeyItem }>({
+      url: '/api/user/security/passkeys/verify',
+      method: 'POST',
+      data: { challenge_token: challengeToken, credential, label },
+    }),
+  deletePasskey: (passkeyId: number) =>
+    request<{ deleted?: boolean }>({
+      url: `/api/user/security/passkeys/${passkeyId}`,
+      method: 'DELETE',
+    }),
+}
+
+export const growthApi = {
+  announcements: () =>
+    request<ListResult<PortalAnnouncement>>({ url: '/api/user/announcements', method: 'GET' }),
+  redeem: (code: string) =>
+    request<{ amount_cents: number; balance_cents: number }>({
+      url: '/api/user/redemptions/redeem',
+      method: 'POST',
+      data: { code },
+    }),
+  checkinStatus: () => request<CheckinStatus>({ url: '/api/user/checkin', method: 'GET' }),
+  checkin: () => request<CheckinStatus>({ url: '/api/user/checkin', method: 'POST' }),
+}
+
+export const auditApi = {
+  list: (limit = 100) =>
+    request<{ items?: AuditLogItem[] }>({
+      url: '/api/user/audit-logs',
+      method: 'GET',
+      params: { limit },
+    }),
+}
+
+export const monitorApi = {
+  load: (window: '15m' | '1h' | '24h' = '1h') =>
+    request<PortalMonitorData>({ url: '/api/user/monitor', method: 'GET', params: { window } }),
+}
+
+export type WalletSnapshot = WalletInfo
+
+const CODE_TEXT: Record<string, string> = {
+  invalid_credentials: '邮箱或密码不正确',
+  invalid_password: '邮箱或密码不正确',
+  invalid_email: '请输入有效的邮箱地址',
+  email_exists: '该邮箱已注册，请直接登录或找回密码',
+  email_taken: '该邮箱已注册，请直接登录或找回密码',
+  registration_disabled: '注册暂未开放',
+  registration_closed: '注册暂未开放',
+  password_too_short: '密码长度不符合要求',
+  password_too_long: '密码长度超出限制',
+  weak_password: '密码强度不足，请增加长度或复杂度',
+  email_not_verified: '邮箱尚未验证，请先完成邮箱验证后再登录',
+  account_disabled: '账号已停用，请联系站点管理员',
+  user_disabled: '账号已停用，请联系站点管理员',
+  csrf_invalid: '登录状态校验失败，请刷新页面后重试',
+  invalid_csrf: '登录状态校验失败，请刷新页面后重试',
+  unauthorized: '登录状态已失效，请重新登录',
+  not_authenticated: '请先登录',
+  payment_disabled: '在线支付暂未开通，请联系站点管理员处理充值',
+  insufficient_balance: '钱包余额不足，请先充值',
+  plan_not_found: '套餐不存在或已下架',
+  not_found: '数据不存在或已被删除',
+  too_many_requests: '操作过于频繁，请稍后再试',
+  rate_limited: '操作过于频繁，请稍后再试',
+  invalid_amount: '充值金额不合法，请检查后重试',
+  amount_invalid: '充值金额不合法，请检查后重试',
+  payment_failed: '支付订单创建失败，请稍后重试',
+  key_not_found: '密钥不存在或已被删除',
+  secondary_password_required: '请先完成二级密码验证',
+  captcha_failed: '请先完成行为验证',
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function readError(error: unknown): { status: number; code: string; message: string } {
+  if (axios.isAxiosError(error)) {
+    const status = error.response?.status ?? 0
+    const data = asRecord(error.response?.data)
+    const detail = data?.detail
+    const detailRecord = asRecord(detail)
+    let code = ''
+    let message = ''
+    if (detailRecord) {
+      if (typeof detailRecord.error === 'string') {
+        const raw = detailRecord.error.trim()
+        // The backend uses `detail.error` both for machine codes and for
+        // short Chinese messages. Only the former belongs in CODE_TEXT.
+        if (/^[a-z0-9_.-]+$/i.test(raw)) code = raw
+        else if (raw) message = raw
+      }
+      if (typeof detailRecord.code === 'string' && !code) code = detailRecord.code
+      if (typeof detailRecord.message === 'string' && detailRecord.message.trim()) message = detailRecord.message
+    } else if (typeof detail === 'string') {
+      if (/^[a-z0-9_.-]+$/i.test(detail) && detail.length < 64) code = detail
+      else message = detail
+    } else if (Array.isArray(detail)) {
+      const first = asRecord(detail[0])
+      if (first && typeof first.msg === 'string') message = first.msg
+    }
+    if (!code && !message && typeof data?.error === 'string') {
+      const raw = data.error.trim()
+      if (/^[a-z0-9_.-]+$/i.test(raw)) code = raw
+      else message = raw
+    }
+    if (!code && typeof data?.code === 'string') code = data.code
+    if (!message && typeof data?.message === 'string' && data.message.trim()) message = data.message
+    return { status, code, message }
+  }
+  if (error instanceof Error) return { status: 0, code: '', message: error.message || '' }
+  return { status: 0, code: '', message: '' }
+}
+
+export function errorStatus(error: unknown): number {
+  return readError(error).status
+}
+
+export function errorCode(error: unknown): string {
+  return readError(error).code
+}
+
+export function errorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+  const { status, code, message } = readError(error)
+  if (code && CODE_TEXT[code]) return CODE_TEXT[code]
+  if (message && /[\u3400-\u9fff]/.test(message)) return message.trim()
+  if (status === 0) return '无法连接服务器，请检查网络后重试'
+  if (status === 401) return '登录状态已失效，请重新登录'
+  if (status === 402) return '钱包余额不足，请先充值'
+  if (status === 403) return '当前操作没有权限'
+  if (status === 404) return '请求的内容不存在或暂未开放'
+  if (status === 405) return '当前操作暂未开放'
+  if (status === 409) return '数据已发生变化，请刷新后重试'
+  if (status === 422) return '提交的信息不符合要求，请检查后重试'
+  if (status === 429) return '操作过于频繁，请稍后再试'
+  if (status >= 500) return '服务器暂时不可用，请稍后重试'
+  return fallback
+}
+
+export function isUnauthorizedError(error: unknown): boolean {
+  return readError(error).status === 401
+}
+
+export function isMissingEndpointError(error: unknown): boolean {
+  const status = readError(error).status
+  return status === 404 || status === 405
+}
+
+export function isSecondaryPasswordRequired(error: unknown): boolean {
+  return readError(error).code === 'secondary_password_required'
+}
+
+/**
+ * Run a sensitive call; when the account has a secondary password, verify it
+ * and retry once with the one-shot X-Secondary-Token header.  The prompt is
+ * only shown for users who explicitly turned on the extra password.
+ */
+export async function withSecondaryVerification<T>(
+  action: (token?: string) => Promise<T>,
+): Promise<T> {
+  try {
+    return await action()
+  } catch (err) {
+    if (!isSecondaryPasswordRequired(err)) throw err
+    const password = window.prompt('此操作需要二级密码，请输入二级密码：')
+    if (!password) throw new Error('已取消二级密码验证')
+    const verified = await securityApi.verifySecondaryPassword(password)
+    return await action(verified.token)
+  }
+}

@@ -30,6 +30,27 @@ function createUserKeyForm(): UserKeyForm {
   }
 }
 
+function pad2(value: number) {
+  return String(value).padStart(2, '0')
+}
+
+function toLocalDateTimeInput(value: string | null | undefined) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  const date = new Date(raw)
+  if (Number.isNaN(date.getTime())) return raw.slice(0, 16).replace(' ', 'T')
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}T${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+}
+
+function toExpiresAtIso(value: string) {
+  const raw = value.trim()
+  // The update endpoint filters out null values. Send an empty string when
+  // the operator clears an expiry so the backend can persist None.
+  if (!raw) return ''
+  const date = new Date(raw)
+  return Number.isNaN(date.getTime()) ? raw : date.toISOString()
+}
+
 export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptions) {
   const userKeys = ref<UserKey[]>([])
   const userKeysLoaded = ref(false)
@@ -106,7 +127,7 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
       key: '',
       image_daily_limit: Number(item.image_daily_limit || 0),
       image_monthly_limit: Number(item.image_monthly_limit || 0),
-      expires_at: item.expires_at || '',
+      expires_at: toLocalDateTimeInput(item.expires_at),
     }
     userKeyModal.value = 'edit'
   }
@@ -141,7 +162,7 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
         name: userKeyForm.value.name.trim(),
         image_daily_limit: Math.max(0, Number(userKeyForm.value.image_daily_limit || 0)),
         image_monthly_limit: Math.max(0, Number(userKeyForm.value.image_monthly_limit || 0)),
-        expires_at: userKeyForm.value.expires_at.trim() || null,
+        expires_at: toExpiresAtIso(userKeyForm.value.expires_at),
       })
       upsertUserKey(response.item)
       revealNewUserKey(response.raw_key)
@@ -173,8 +194,10 @@ export function useSettingsUserKeysRuntime(options: SettingsUserKeysRuntimeOptio
     const monthly = Math.max(0, Number(userKeyForm.value.image_monthly_limit || 0))
     if (daily !== Number(item.image_daily_limit || 0)) updates.image_daily_limit = daily
     if (monthly !== Number(item.image_monthly_limit || 0)) updates.image_monthly_limit = monthly
-    const expiresAt = userKeyForm.value.expires_at.trim()
-    if (expiresAt !== (item.expires_at || '')) updates.expires_at = expiresAt
+    const expiresAtInput = userKeyForm.value.expires_at.trim()
+    if (expiresAtInput !== toLocalDateTimeInput(item.expires_at)) {
+      updates.expires_at = toExpiresAtIso(expiresAtInput)
+    }
     if (!Object.keys(updates).length) {
       closeUserKeyModal()
       return

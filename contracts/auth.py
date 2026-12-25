@@ -91,6 +91,8 @@ class UserKeyView(_StrictModel):
     image_quota_day: str = ""
     image_quota_month: str = ""
     expires_at: str | None = None
+    key_available: bool = False
+    owner_user_id: str = ""
 
 
 class UserKeyListView(_StrictModel):

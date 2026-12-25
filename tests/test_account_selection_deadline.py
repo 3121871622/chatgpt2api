@@ -151,5 +151,7 @@ def test_nearly_expired_window_skips_the_remote_call(
     assert info.value.kind == "unavailable"
     assert "timed out" in str(info.value)
     assert fetched == []
-    assert released == ["tok-a"]
+    # The helper acquires the same candidate three times; all three acquired
+    # slots must be handed back (1.9.59 duplicate-candidate release fix).
+    assert released == ["tok-a", "tok-a", "tok-a"]
     assert elapsed < 1.0

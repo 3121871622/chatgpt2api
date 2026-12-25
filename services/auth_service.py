@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import secrets
 import uuid
 from datetime import datetime, timezone
+from ipaddress import ip_address, ip_network
 from threading import Lock
 from time import monotonic
 from typing import Literal
@@ -14,11 +16,60 @@ from services.storage.base import (
     StorageMutation,
     StorageRevisionConflictError,
 )
+from services.user_key_secret import seal_user_key, unseal_user_key
 
 AuthRole = Literal["admin", "user"]
 _CAS_ATTEMPTS = 4
 _AUTH_SNAPSHOT_REFRESH_INTERVAL_SECONDS = 5.0
 _AUTH_SNAPSHOT_MAX_STALE_SECONDS = 30.0
+
+
+def normalize_allowed_ips(value: object) -> list[str]:
+    """Normalize a user-entered IP/CIDR whitelist; empty means unrestricted."""
+    if isinstance(value, str):
+        raw: list[object] = re.split(r"[\s,，;；]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw = list(value)
+    else:
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        try:
+            network = ip_network(text, strict=False)
+        except ValueError:
+            raise ValueError("IP 白名单格式无效，请填写 IP 或 CIDR，例如 1.2.3.4 或 10.0.0.0/24") from None
+        normalized = (
+            str(network.network_address) if network.num_addresses == 1 else str(network)
+        )
+        if normalized not in out:
+            out.append(normalized)
+        if len(out) >= 50:
+            break
+    return out
+
+
+def client_ip_allowed(client_ip: object, allowed_ips: object) -> bool:
+    if not allowed_ips:
+        return True
+    try:
+        address = ip_address(str(client_ip or "").strip())
+    except ValueError:
+        return False
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    entries = allowed_ips if isinstance(allowed_ips, (list, tuple, set)) else [allowed_ips]
+    for item in entries:
+        try:
+            network = ip_network(str(item), strict=False)
+        except ValueError:
+            continue
+        if address.version == network.version and address in network:
+            return True
+    return False
 
 
 def _now_iso() -> str:
@@ -69,6 +120,8 @@ class AuthService:
             "name": name,
             "role": role,
             "key_hash": key_hash,
+            "key_secret": self._clean(raw.get("key_secret")),
+            "owner_user_id": self._clean(raw.get("owner_user_id")),
             "enabled": bool(raw.get("enabled", True)),
             "created_at": created_at,
             "last_used_at": last_used_at,
@@ -78,7 +131,10 @@ class AuthService:
             "image_monthly_used": self._limit_value(raw.get("image_monthly_used")),
             "image_quota_day": self._clean(raw.get("image_quota_day")),
             "image_quota_month": self._clean(raw.get("image_quota_month")),
+            "model_limits": self._model_limits(raw.get("model_limits")),
             "expires_at": self._clean(raw.get("expires_at")) or None,
+            "quota_cents": self._limit_value(raw.get("quota_cents")),
+            "allowed_ips": self._allowed_ips(raw.get("allowed_ips")),
             "image_usage_events": self._usage_events(raw.get("image_usage_events")),
         }
 
@@ -105,6 +161,28 @@ class AuthService:
             return max(0, int(value or 0))
         except (TypeError, ValueError):
             return 0
+
+    @staticmethod
+    def _model_limits(value: object) -> list[str]:
+        if isinstance(value, str):
+            raw = value.split(",")
+        elif isinstance(value, (list, tuple, set)):
+            raw = list(value)
+        else:
+            return []
+        limits: list[str] = []
+        for item in raw:
+            text = str(item or "").strip()
+            if text and text not in limits and len(text) <= 200:
+                limits.append(text)
+        return limits[:100]
+
+    @staticmethod
+    def _allowed_ips(value: object) -> list[str]:
+        try:
+            return normalize_allowed_ips(value)
+        except ValueError:
+            return []
 
     @staticmethod
     def _item_expired(item: dict[str, object], now: datetime) -> bool:
@@ -245,13 +323,31 @@ class AuthService:
             "image_monthly_used": self._limit_value(item.get("image_monthly_used")),
             "image_quota_day": self._clean(item.get("image_quota_day")),
             "image_quota_month": self._clean(item.get("image_quota_month")),
+            "model_limits": list(item.get("model_limits") or []),
             "expires_at": item.get("expires_at"),
+            "quota_cents": self._limit_value(item.get("quota_cents")),
+            "allowed_ips": list(item.get("allowed_ips") or []),
+            "key_available": bool(self._clean(item.get("key_secret"))),
+            "owner_user_id": self._clean(item.get("owner_user_id")),
         }
 
-    def list_keys(self, role: AuthRole | None = None) -> list[dict[str, object]]:
+    def list_keys(
+        self,
+        role: AuthRole | None = None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[dict[str, object]]:
         with self._lock:
             self._reload_locked(suppress_errors=True)
-            items = [item for item in self._items if role is None or item.get("role") == role]
+            items = [
+                item
+                for item in self._items
+                if (role is None or item.get("role") == role)
+                and (
+                    owner_user_id is None
+                    or self._clean(item.get("owner_user_id")) == self._clean(owner_user_id)
+                )
+            ]
             return [self._public_item(item) for item in items]
 
     def get_key_usage(self, key_id: str) -> dict[str, object] | None:
@@ -270,6 +366,34 @@ class AuthService:
                 "image_monthly_used": self._limit_value(item.get("image_monthly_used")),
                 "events": self._usage_events(item.get("image_usage_events")),
             }
+
+    def get_key_secret(
+        self,
+        key_id: str,
+        *,
+        role: AuthRole | None = None,
+    ) -> str | None:
+        """Return the recoverable raw key for an explicit admin reveal action.
+
+        Legacy records only have a one-way hash. They return a clear ValueError
+        so the UI can ask the operator to reset that key instead of pretending
+        it is recoverable.
+        """
+        normalized_id = self._clean(key_id)
+        if not normalized_id:
+            return None
+        with self._lock:
+            self._reload_locked(suppress_errors=True)
+            index = self._find_item_index_locked(normalized_id, role=role)
+            if index is None:
+                return None
+            sealed = self._clean(self._items[index].get("key_secret"))
+        if not sealed:
+            raise ValueError("旧密钥只保存了校验指纹；请编辑并更换密钥后，才能再次查看。")
+        raw_key = unseal_user_key(sealed)
+        if not raw_key:
+            raise ValueError("密钥密文无法解密；请编辑并更换密钥后重试。")
+        return raw_key
 
     def _has_key_hash_locked(self, key_hash: str, *, exclude_id: str = "") -> bool:
         for item in self._items:
@@ -293,7 +417,14 @@ class AuthService:
             raise ValueError("这个专用密钥已经存在，请换一个新的密钥")
         return key_hash
 
-    def _has_name_locked(self, name: str, *, role: AuthRole | None = None, exclude_id: str = "") -> bool:
+    def _has_name_locked(
+        self,
+        name: str,
+        *,
+        role: AuthRole | None = None,
+        exclude_id: str = "",
+        owner_scope: str | None = None,
+    ) -> bool:
         candidate = self._clean(name)
         if not candidate:
             return False
@@ -303,26 +434,49 @@ class AuthService:
                 continue
             if role is not None and item.get("role") != role:
                 continue
+            if owner_scope is not None and self._clean(item.get("owner_user_id")) != owner_scope:
+                continue
             if self._clean(item.get("name")) == candidate:
                 return True
         return False
 
-    def _build_default_name_locked(self, role: AuthRole, *, exclude_id: str = "") -> str:
+    def _build_default_name_locked(
+        self,
+        role: AuthRole,
+        *,
+        exclude_id: str = "",
+        owner_scope: str | None = None,
+    ) -> str:
         base_name = self._default_name(role)
-        if not self._has_name_locked(base_name, role=role, exclude_id=exclude_id):
+        if not self._has_name_locked(
+            base_name, role=role, exclude_id=exclude_id, owner_scope=owner_scope
+        ):
             return base_name
         suffix = 2
         while True:
             candidate = f"{base_name} {suffix}"
-            if not self._has_name_locked(candidate, role=role, exclude_id=exclude_id):
+            if not self._has_name_locked(
+                candidate, role=role, exclude_id=exclude_id, owner_scope=owner_scope
+            ):
                 return candidate
             suffix += 1
 
-    def _build_name_locked(self, name: str, *, role: AuthRole, exclude_id: str = "") -> str:
+    def _build_name_locked(
+        self,
+        name: str,
+        *,
+        role: AuthRole,
+        exclude_id: str = "",
+        owner_scope: str | None = None,
+    ) -> str:
         candidate = self._clean(name)
         if not candidate:
-            return self._build_default_name_locked(role, exclude_id=exclude_id)
-        if self._has_name_locked(candidate, role=role, exclude_id=exclude_id):
+            return self._build_default_name_locked(
+                role, exclude_id=exclude_id, owner_scope=owner_scope
+            )
+        if self._has_name_locked(
+            candidate, role=role, exclude_id=exclude_id, owner_scope=owner_scope
+        ):
             raise ValueError("这个名称已经在使用中了，换一个更容易区分的名称吧")
         return candidate
 
@@ -333,12 +487,22 @@ class AuthService:
         name: str = "",
         image_daily_limit: int = 0,
         image_monthly_limit: int = 0,
+        model_limits: object = None,
         expires_at: str | None = None,
+        quota_cents: int = 0,
+        allowed_ips: object = None,
+        owner_user_id: str = "",
     ) -> tuple[dict[str, object], str]:
+        # User portal keys are named per account: two accounts may both have a
+        # "测试" key, but one account may not own two keys with that name.
+        # Admin/role-only callers keep the historical global-per-role naming.
+        owner_scope = self._clean(owner_user_id) if role == "user" else None
         with self._lock:
             for attempt in range(_CAS_ATTEMPTS):
                 self._reload_locked()
-                normalized_name = self._build_name_locked(name, role=role)
+                normalized_name = self._build_name_locked(
+                    name, role=role, owner_scope=owner_scope
+                )
                 while True:
                     raw_key = f"sk-{secrets.token_urlsafe(24)}"
                     try:
@@ -356,6 +520,8 @@ class AuthService:
                     "name": normalized_name,
                     "role": role,
                     "key_hash": key_hash,
+                    "key_secret": seal_user_key(raw_key),
+                    "owner_user_id": self._clean(owner_user_id),
                     "enabled": True,
                     "created_at": _now_iso(),
                     "last_used_at": None,
@@ -365,7 +531,10 @@ class AuthService:
                     "image_monthly_used": 0,
                     "image_quota_day": "",
                     "image_quota_month": "",
+                    "model_limits": self._model_limits(model_limits),
                     "expires_at": self._clean(expires_at) or None,
+                    "quota_cents": self._limit_value(quota_cents),
+                    "allowed_ips": normalize_allowed_ips(allowed_ips),
                 }
                 try:
                     result = self.storage.mutate_auth_keys(
@@ -401,20 +570,33 @@ class AuthService:
                 next_item = dict(self._items[index])
                 next_role = "admin" if str(next_item.get("role") or "").strip().lower() == "admin" else "user"
                 if "name" in updates and updates.get("name") is not None:
+                    owner_scope = (
+                        self._clean(next_item.get("owner_user_id"))
+                        if next_role == "user"
+                        else None
+                    )
                     next_item["name"] = self._build_name_locked(
                         str(updates.get("name") or ""),
                         role=next_role,
                         exclude_id=normalized_id,
+                        owner_scope=owner_scope,
                     )
                 if "enabled" in updates and updates.get("enabled") is not None:
                     next_item["enabled"] = bool(updates.get("enabled"))
                 if "key" in updates and updates.get("key") is not None:
                     next_item["key_hash"] = self._build_key_hash_locked(str(updates.get("key") or ""), exclude_id=normalized_id)
+                    next_item["key_secret"] = seal_user_key(str(updates.get("key") or ""))
                 for field in ("image_daily_limit", "image_monthly_limit"):
                     if field in updates and updates.get(field) is not None:
                         next_item[field] = self._limit_value(updates.get(field))
+                if "model_limits" in updates:
+                    next_item["model_limits"] = self._model_limits(updates.get("model_limits"))
                 if "expires_at" in updates:
                     next_item["expires_at"] = self._clean(updates.get("expires_at")) or None
+                if "quota_cents" in updates and updates.get("quota_cents") is not None:
+                    next_item["quota_cents"] = self._limit_value(updates.get("quota_cents"))
+                if "allowed_ips" in updates:
+                    next_item["allowed_ips"] = normalize_allowed_ips(updates.get("allowed_ips"))
                 try:
                     result = self.storage.mutate_auth_keys(
                         StorageMutation(

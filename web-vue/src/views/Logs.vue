@@ -22,6 +22,7 @@
                 max="300"
                 step="1"
                 root-class="w-16"
+                aria-label="自动刷新间隔（秒）"
                 @update:model-value="setLogsRefreshIntervalInput"
                 @blur="applyLogsRefreshInterval()"
                 @change="applyLogsRefreshInterval()"
@@ -748,8 +749,13 @@ pageRuntime.onHide(() => {
 </script>
 
 <style scoped>
+.logs-page {
+  min-width: 0;
+}
+
 .log-control-panel {
   display: flex;
+  min-width: 0;
   flex: 0 0 auto;
   flex-direction: column;
   gap: 16px;
@@ -770,4 +776,40 @@ pageRuntime.onHide(() => {
   flex: 0 0 auto;
 }
 
+@media (max-width: 639px) {
+  .log-control-panel :deep(.panel-header-actions) {
+    min-width: 0;
+  }
+
+  .log-control-panel :deep(.panel-header-actions > *) {
+    min-width: 0;
+  }
+
+  /* Phone: all toolbar inputs / selects get a 40px touch target and share a
+     row; the two select menus stretch so their labels are not clipped. */
+  .log-control-panel :deep(.ui-input-sm) {
+    min-height: 40px;
+  }
+
+  .log-toolbar {
+    gap: 8px;
+  }
+
+  .log-filter-select {
+    flex: 1 1 7rem;
+  }
+
+  .log-filter-select :deep(.relative.inline-block) {
+    display: block;
+    width: 100%;
+  }
+
+  .log-filter-select :deep(.grouped-select-trigger) {
+    width: 100%;
+  }
+
+  .log-toolbar :deep(.ui-btn) {
+    flex: 1 1 auto;
+  }
+}
 </style>

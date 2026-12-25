@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN" data-palette="default" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>用户中心 · 倾梦GPT</title>
+    <script>
+      ;(function () {
+        try {
+          var stored = localStorage.getItem('qm.user.theme')
+          var dark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches
+          document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+          document.documentElement.style.colorScheme = dark ? 'dark' : 'light'
+        } catch (error) {
+          /* theme preference is optional */
+        }
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="/src/user/main.ts"></script>
+  </body>
+</html>

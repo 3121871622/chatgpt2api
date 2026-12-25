@@ -2,6 +2,14 @@ import type { RouteRecordRaw } from 'vue-router'
 
 export const appRoutes: RouteRecordRaw[] = [
   {
+    // Public status page: the server serves the SPA shell at /status without
+    // requiring the admin path; the hash is bootstrapped in router/index.ts.
+    path: '/status',
+    name: 'status',
+    component: () => import('@/views/Status.vue'),
+    meta: { requiresAuth: false },
+  },
+  {
     path: '/login',
     name: 'login',
     component: () => import('@/views/Login.vue'),
@@ -28,6 +36,12 @@ export const appRoutes: RouteRecordRaw[] = [
         name: 'accounts',
         component: () => import('@/views/Accounts.vue'),
         meta: { requiredCapability: 'admin_console', management: true },
+      },
+      {
+        path: 'channels',
+        name: 'channels',
+        component: () => import('@/views/ChannelsView.vue'),
+        meta: { requiredCapability: 'admin_console' },
       },
       {
         path: 'settings',
@@ -57,6 +71,18 @@ export const appRoutes: RouteRecordRaw[] = [
         path: 'monitor',
         name: 'monitor',
         component: () => import('@/views/Monitor.vue'),
+        meta: { requiredCapability: 'admin_console' },
+      },
+      {
+        path: 'user-center',
+        name: 'user-center',
+        component: () => import('@/views/user-center/UserCenter.vue'),
+        meta: { requiredCapability: 'admin_console' },
+      },
+      {
+        path: 'user-settings/:section?',
+        name: 'user-settings',
+        component: () => import('@/views/user-settings/UserSettings.vue'),
         meta: { requiredCapability: 'admin_console' },
       },
       {

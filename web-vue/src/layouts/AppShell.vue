@@ -72,21 +72,98 @@
                 {{ group.label }}
               </p>
               <div class="shell-nav-group-items">
-                <RouterLink
-                  v-for="item in group.items"
-                  :key="item.path"
-                  :to="item.path"
-                  class="shell-nav-item group flex items-center overflow-hidden rounded-lg border border-transparent py-1.5 text-sm font-medium transition-colors"
-                  :class="navItemClassMap[item.path]"
-                  :aria-label="item.label"
-                  :aria-current="isNavActive(item.path) ? 'page' : undefined"
-                  :aria-busy="isNavPending(item.path) ? 'true' : undefined"
-                  @mouseenter="prefetchRouteView(item.path)"
-                  @focus="prefetchRouteView(item.path)"
-                  @click="handleNavClick(item.path)"
-                >
-                  <Tooltip v-if="isSidebarRail" :text="item.label" placement="right">
+                <template v-for="item in group.items" :key="item.path">
+                  <div v-if="item.children?.length" class="shell-nav-parent">
+                    <button
+                      type="button"
+                      class="shell-nav-item shell-nav-parent-button group flex min-w-0 w-full items-center overflow-hidden rounded-lg border border-transparent py-1.5 text-left text-sm font-medium transition-colors"
+                      :class="navItemClassMap[item.path]"
+                      :aria-label="item.label"
+                      :aria-expanded="isSubmenuOpen(item.path)"
+                      :aria-controls="`nav-submenu-${item.path.replace(/[^a-zA-Z0-9]/g, '-')}`"
+                      @mouseenter="prefetchRouteView(item.children[0].path)"
+                      @focus="prefetchRouteView(item.children[0].path)"
+                      @click="toggleSidebarParent(item)"
+                    >
+                      <Tooltip v-if="isSidebarRail" :text="item.label" placement="right">
+                        <span
+                          class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
+                          :class="navIconClassMap[item.path]"
+                        >
+                          <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
+                            <path :d="item.icon" />
+                          </svg>
+                        </span>
+                      </Tooltip>
+                      <span
+                        v-else
+                        class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
+                        :class="navIconClassMap[item.path]"
+                      >
+                        <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
+                          <path :d="item.icon" />
+                        </svg>
+                      </span>
+                      <span class="sidebar-label">{{ item.label }}</span>
+                      <svg
+                        v-if="!isSidebarRail"
+                        aria-hidden="true"
+                        viewBox="0 0 24 24"
+                        class="ml-auto mr-2 h-4 w-4 shrink-0 transition-transform"
+                        :class="{ 'rotate-90': isSubmenuOpen(item.path) }"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                      >
+                        <path d="m9 18 6-6-6-6" />
+                      </svg>
+                    </button>
+                    <div
+                      v-if="!isSidebarRail && isSubmenuOpen(item.path)"
+                      :id="`nav-submenu-${item.path.replace(/[^a-zA-Z0-9]/g, '-')}`"
+                      class="shell-nav-subitems"
+                    >
+                      <RouterLink
+                        v-for="child in item.children"
+                        :key="child.path"
+                        :to="child.path"
+                        class="shell-nav-subitem"
+                        :class="{ 'is-active': isSidebarChildActive(child) }"
+                        :aria-current="isSidebarChildActive(child) ? 'page' : undefined"
+                        @mouseenter="prefetchRouteView(child.path)"
+                        @focus="prefetchRouteView(child.path)"
+                        @click="handleNavClick(child.path)"
+                      >
+                        {{ child.label }}
+                      </RouterLink>
+                    </div>
+                  </div>
+                  <RouterLink
+                    v-else
+                    :to="item.path"
+                    class="shell-nav-item group flex items-center overflow-hidden rounded-lg border border-transparent py-1.5 text-sm font-medium transition-colors"
+                    :class="navItemClassMap[item.path]"
+                    :aria-label="item.label"
+                    :aria-current="isNavActive(item.path) ? 'page' : undefined"
+                    :aria-busy="isNavPending(item.path) ? 'true' : undefined"
+                    @mouseenter="prefetchRouteView(item.path)"
+                    @focus="prefetchRouteView(item.path)"
+                    @click="handleNavClick(item.path)"
+                  >
+                    <Tooltip v-if="isSidebarRail" :text="item.label" placement="right">
+                      <span
+                        class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
+                        :class="navIconClassMap[item.path]"
+                      >
+                        <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
+                          <path :d="item.icon" />
+                        </svg>
+                      </span>
+                    </Tooltip>
                     <span
+                      v-else
                       class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
                       :class="navIconClassMap[item.path]"
                     >
@@ -94,18 +171,9 @@
                         <path :d="item.icon" />
                       </svg>
                     </span>
-                  </Tooltip>
-                  <span
-                    v-else
-                    class="shell-nav-icon inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors"
-                    :class="navIconClassMap[item.path]"
-                  >
-                    <svg aria-hidden="true" viewBox="0 0 24 24" class="h-4 w-4" fill="currentColor">
-                      <path :d="item.icon" />
-                    </svg>
-                  </span>
-                  <span class="sidebar-label">{{ item.label }}</span>
-                </RouterLink>
+                    <span class="sidebar-label">{{ item.label }}</span>
+                  </RouterLink>
+                </template>
               </div>
             </section>
           </div>
@@ -560,6 +628,7 @@ const currentAuthToken = ref('')
 const themeMode = ref<ThemeMode>(getStoredThemeMode())
 type RouteProgressPhase = 'idle' | 'running' | 'finishing'
 const pendingNavigationPath = ref('')
+const expandedSubmenus = ref<Record<string, boolean>>({})
 const routeProgressPhase = ref<RouteProgressPhase>('idle')
 const cachedRouteNames = ['Dashboard', 'Studio', 'Accounts', 'Logs', 'Monitor', 'Gallery', 'Proxy', 'Settings']
 const cachedRouteMax = cachedRouteNames.length
@@ -584,6 +653,7 @@ type NavigationItem = {
   label: string
   icon: string
   capability: AuthCapability
+  children?: { path: string; label: string; match?: string[] }[]
 }
 
 const menuItems: NavigationItem[] = [
@@ -636,6 +706,67 @@ const menuItems: NavigationItem[] = [
     capability: 'admin_console',
   },
   {
+    path: '/user-center',
+    label: '用户管理',
+    icon: 'M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm7 1a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM2 20v-1c0-3.3 3.1-5.5 7-5.5s7 2.2 7 5.5v1H2zm15-6.5c2.8.2 5 2.1 5 4.8V20h-3v-1.7c0-1.8-.8-3.5-2-4.8z',
+    capability: 'admin_console',
+  },
+  {
+    path: '/user-settings/registration',
+    label: '用户与安全',
+    icon: 'M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1zM9 12l2 2 4-4',
+    capability: 'admin_console',
+    children: [
+      { path: '/user-settings/registration', label: '注册设置' },
+      { path: '/user-settings/verification', label: '行为验证' },
+      { path: '/user-settings/default-group', label: '用户默认分组' },
+    ],
+  },
+  {
+    path: '/user-settings/model-prices',
+    label: '计费与定价',
+    icon: 'M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 16.9V20h-2v-1.1c-1.7-.3-3-1.4-3-3.1h2c0 .8.7 1.2 2 1.2s2-.4 2-1.2c0-.7-.5-1.1-2.2-1.5-1.8-.4-3.6-1-3.6-3.2 0-1.6 1.2-2.7 2.8-3V6h2v1.1c1.7.3 2.8 1.4 2.8 3h-2c0-.8-.6-1.2-1.8-1.2s-1.8.4-1.8 1.1c0 .7.5 1 2.2 1.4 1.8.4 3.6 1.1 3.6 3.3 0 1.7-1.2 2.8-3 3.2z',
+    capability: 'admin_console',
+    children: [
+      { path: '/user-settings/model-prices', label: '模型价格' },
+      { path: '/user-settings/groups', label: '用户分组' },
+      { path: '/user-settings/group-special-rates', label: '分组特殊倍率' },
+      { path: '/user-settings/user-rates', label: '用户专属倍率' },
+      { path: '/user-settings/topup-rates', label: '充值倍率' },
+      { path: '/user-settings/promotions', label: '免费活动' },
+      { path: '/user-settings/plans', label: '套餐设置' },
+      { path: '/user-settings/redemptions', label: '兑换码' },
+    ],
+  },
+  {
+    path: '/user-settings/payment',
+    label: '支付与通知',
+    icon: 'M3 5h18a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm0 4v2h18V9H3zm0 5v4h18v-4H3z',
+    capability: 'admin_console',
+    children: [
+      { path: '/user-settings/payment', label: '支付配置' },
+      { path: '/user-settings/email', label: '邮箱配置' },
+      { path: '/user-settings/notifications', label: '通知配置' },
+    ],
+  },
+  {
+    path: '/user-settings/announcements',
+    label: '用户端与审计',
+    icon: 'M6 2h9l5 5v15H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zm8 1.5V8h4.5L14 3.5zM8 11h8v2H8v-2zm0 4h8v2H8v-2z',
+    capability: 'admin_console',
+    children: [
+      { path: '/user-settings/announcements', label: '公告管理' },
+      { path: '/user-settings/portal', label: '用户端设置' },
+      { path: '/user-settings/audit-logs', label: '审计日志' },
+    ],
+  },
+  {
+    path: '/channels',
+    label: '渠道管理',
+    icon: 'M4 5h16v5H4V5zm0 9h7v5H4v-5zm9 0h7v5h-7v-5zM7 8h.01M7 17h.01M17 17h.01',
+    capability: 'admin_console',
+  },
+  {
     path: '/api-docs',
     label: 'API 文档',
     icon: 'M8.6 6.2 3 12l5.6 5.8v-2.2L5.5 12l3.1-3.6V6.2zm6.8 0v2.2l3.1 3.6-3.1 3.6v2.2L21 12l-5.6-5.8zM13.2 4h2.1L11 20h-2.1L13.2 4z',
@@ -646,11 +777,14 @@ const menuItems: NavigationItem[] = [
 const routeTitleMap: Record<string, string> = {
   dashboard: '概览中心',
   accounts: '账号管理',
+  channels: '渠道管理',
   logs: '日志管理',
   gallery: '图片管理',
   proxy: '代理管理',
   settings: '系统设置',
   monitor: '实时监控',
+  'user-center': '用户中心',
+  'user-settings': '用户设置',
   studio: '对话画图',
   'api-docs': 'API 文档',
 }
@@ -664,6 +798,8 @@ const routeEyebrowMap: Record<string, string> = {
   gallery: 'LIBRARY / IMAGE GALLERY',
   proxy: 'NETWORK / EGRESS PROXY',
   settings: 'SYSTEM / SETTINGS',
+  'user-center': 'COMMERCE / USER CENTER',
+  'user-settings': 'COMMERCE / USER SETTINGS',
   'api-docs': 'DEVELOPER / API REFERENCE',
 }
 
@@ -676,10 +812,17 @@ const navigationGroupByPath: Record<string, string> = {
   '/gallery': '运营',
   '/proxy': '运营',
   '/settings': '系统',
+  '/user-center': '用户系统',
+  '/channels': '用户系统',
+  '/user-settings': '用户系统',
+  '/user-settings/registration': '用户系统',
+  '/user-settings/model-prices': '用户系统',
+  '/user-settings/payment': '用户系统',
+  '/user-settings/announcements': '用户系统',
   '/api-docs': '系统',
 }
 
-const navigationGroupOrder = ['总览', '运营', '系统']
+const navigationGroupOrder = ['总览', '运营', '用户系统', '系统']
 
 const visibleMenuItems = computed(() => {
   return menuItems.filter(item => authStore.hasCapability(item.capability))
@@ -696,8 +839,14 @@ const visibleMenuGroups = computed(() => {
 
 const currentPageTitle = computed(() => {
   const routeName = String(route.name || '')
-  const item = visibleMenuItems.value.find(item => isNavActive(item.path))
-  return item?.label || routeTitleMap[routeName] || '概览中心'
+  const item = visibleMenuItems.value.find(
+    entry => isNavActive(entry.path) || entry.children?.some(child => isSidebarChildActive(child)),
+  )
+  if (item) {
+    const child = item.children?.find(entry => isSidebarChildActive(entry))
+    return child?.label || item.label
+  }
+  return routeTitleMap[routeName] || '概览中心'
 })
 
 const currentPageEyebrow = computed(() => {
@@ -734,6 +883,7 @@ const activeNavPathSet = computed(() => {
 function isRoutePathActive(path: string, name: string, currentPath: string) {
   const normalized = path.replace(/^\/+/, '')
   if (!normalized) return name === 'dashboard' || currentPath === '/'
+  if (path === '/user-settings') return currentPath === '/user-settings'
   return currentPath === path || name === normalized
 }
 
@@ -741,38 +891,91 @@ const isNavActive = (path: string) => {
   return activeNavPathSet.value.has(path)
 }
 
+function isSidebarChildActive(child: { path: string; match?: string[] }) {
+  return isNavActive(child.path)
+    || (child.match || []).some((path) => isNavActive(path))
+    || route.path === child.path
+    || (child.match || []).includes(route.path)
+}
+
+function isMenuItemActive(item: NavigationItem) {
+  return isNavVisuallyActive(item.path) || (item.children || []).some((child) => isSidebarChildActive(child))
+}
+
 function isNavPending(path: string) {
   return Boolean(pendingNavigationPath.value)
     && normalizedRoutePath(path) === pendingNavigationPath.value
 }
+
+function isSubmenuOpen(path: string) {
+  return Boolean(expandedSubmenus.value[path])
+}
+
+function toggleSubmenu(path: string) {
+  expandedSubmenus.value = {
+    ...expandedSubmenus.value,
+    [path]: !expandedSubmenus.value[path],
+  }
+}
+
+function toggleSidebarParent(item: NavigationItem) {
+  if (isSidebarRail.value) {
+    const target = item.children?.[0]?.path || item.path
+    beginRouteNavigation(target)
+    void router.push(target)
+    closeSidebar()
+    return
+  }
+  toggleSubmenu(item.path)
+}
+
+watch(
+  () => route.path,
+  (path) => {
+    const next = { ...expandedSubmenus.value }
+    for (const item of visibleMenuItems.value) {
+      if (
+        item.children?.length
+        && (
+          item.path === path
+          || item.children.some(child => path === child.path || (child.match || []).includes(path))
+        )
+      ) {
+        next[item.path] = true
+      }
+    }
+    expandedSubmenus.value = next
+  },
+  { immediate: true },
+)
 
 function isNavVisuallyActive(path: string) {
   if (pendingNavigationPath.value) return isNavPending(path)
   return isNavActive(path)
 }
 
-function buildNavItemClass(path: string) {
+function buildNavItemClass(path: string, active = isNavVisuallyActive(path)) {
   const base = navItemBaseClass
-  if (isNavVisuallyActive(path)) {
+  if (active) {
     return `${base} rounded-[0.9rem] border-[hsl(var(--primary)_/_0.28)] bg-[hsl(var(--primary)_/_0.08)] font-semibold text-foreground shadow-[inset_0_0_0_1px_hsl(var(--primary)_/_0.08)]`
   }
   return `${base} rounded-[0.9rem] border-transparent text-muted-foreground hover:border-border hover:bg-[hsl(var(--secondary)_/_0.55)] hover:text-foreground`
 }
 
-function buildNavIconClass(path: string) {
-  if (isNavVisuallyActive(path)) {
+function buildNavIconClass(path: string, active = isNavVisuallyActive(path)) {
+  if (active) {
     return 'border-[hsl(var(--primary)_/_0.28)] bg-[hsl(var(--card))] text-foreground shadow-sm'
   }
   return 'border-border bg-[hsl(var(--card))] text-muted-foreground group-hover:border-[hsl(var(--foreground)_/_0.28)] group-hover:text-foreground'
 }
 
 const navItemClassMap = computed<Record<string, string>>(() => {
-  const entries = visibleMenuItems.value.map((item) => [item.path, buildNavItemClass(item.path)])
+  const entries = visibleMenuItems.value.map((item) => [item.path, buildNavItemClass(item.path, isMenuItemActive(item))])
   return Object.fromEntries(entries)
 })
 
 const navIconClassMap = computed<Record<string, string>>(() => {
-  const entries = visibleMenuItems.value.map((item) => [item.path, buildNavIconClass(item.path)])
+  const entries = visibleMenuItems.value.map((item) => [item.path, buildNavIconClass(item.path, isMenuItemActive(item))])
   return Object.fromEntries(entries)
 })
 
@@ -1196,6 +1399,60 @@ onBeforeUnmount(() => {
     margin-inline-start 0.2s ease,
     opacity 0.12s ease 0.04s,
     transform 0.2s ease;
+}
+
+.shell-nav-parent {
+  min-width: 0;
+}
+
+.shell-nav-submenu-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  color: hsl(var(--muted-foreground));
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.shell-nav-submenu-toggle:hover {
+  border-color: hsl(var(--border));
+  background: hsl(var(--secondary) / 0.55);
+  color: hsl(var(--foreground));
+}
+
+.shell-nav-subitems {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin: 2px 0 8px 1.1rem;
+  padding-left: 0.9rem;
+  border-left: 1px solid hsl(var(--border));
+}
+
+.shell-nav-subitem {
+  display: block;
+  padding: 5px 8px;
+  border-radius: 0.45rem;
+  color: hsl(var(--muted-foreground));
+  font-size: 0.75rem;
+  line-height: 1.35;
+  text-decoration: none;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.shell-nav-subitem:hover {
+  background: hsl(var(--secondary) / 0.55);
+  color: hsl(var(--foreground));
+}
+
+.shell-nav-subitem.is-active {
+  background: hsl(var(--primary) / 0.08);
+  color: hsl(var(--foreground));
+  font-weight: 600;
 }
 
 .sidebar-brand-label {

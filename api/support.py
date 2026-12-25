@@ -2,16 +2,38 @@ from __future__ import annotations
 
 from pathlib import Path
 from threading import Event, Thread
+from contextvars import ContextVar
 
 from fastapi import HTTPException, Request
 
 from services.account_service import account_service
 from services.admin_auth_service import admin_auth_service
-from services.auth_service import auth_service
+from services.auth_service import auth_service, client_ip_allowed
 from services.config import config
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 WEB_DIST_DIR = BASE_DIR / "web_dist"
+
+_request_client_ip: ContextVar[str] = ContextVar("request_client_ip", default="")
+
+
+def get_request_client_ip() -> str:
+    return _request_client_ip.get()
+
+
+def set_request_client_ip(value: str) -> object:
+    return _request_client_ip.set(str(value or ""))
+
+
+def reset_request_client_ip(token: object) -> None:
+    _request_client_ip.reset(token)  # type: ignore[arg-type]
+
+
+def request_client_ip(request: Request) -> str:
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if forwarded:
+        return forwarded.split(",", 1)[0].strip()
+    return str(request.client.host if request.client else "")
 
 
 def extract_bearer_token(authorization: str | None) -> str:
@@ -37,6 +59,22 @@ def require_identity(authorization: str | None) -> dict[str, object]:
     )
     if identity is None:
         raise HTTPException(status_code=401, detail={"error": "密钥无效或已失效，请重新登录"})
+    # Owner-bound portal API keys follow the portal account status.  Legacy
+    # admin-issued keys have no owner and are unaffected.
+    owner_user_id = str(identity.get("owner_user_id") or "").strip()
+    if owner_user_id and str(identity.get("role") or "") != "admin":
+        from services.user_portal_service import user_portal_service
+
+        owner = user_portal_service.get_user(owner_user_id)
+        if owner is None or str(owner.get("status") or "") != "active":
+            raise HTTPException(status_code=403, detail={"error": "用户账号已停用"})
+    if identity.get("allowed_ips") and not client_ip_allowed(
+        get_request_client_ip(), identity.get("allowed_ips")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail={"error": "当前 IP 不在该 API 密钥的白名单内"},
+        )
     return identity
 
 

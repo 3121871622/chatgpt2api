@@ -26,10 +26,18 @@ _RESERVED_ADMIN_PATHS = {
     "/api",
     "/assets",
     "/images",
+    "/image-thumbnails",
     "/login",
+    "/auth",
+    "/v1",
+    "/api/user",
+    "/status",
     "/admin-recover",
     "/favicon.ico",
     "/version",
+    "/docs",
+    "/openapi.json",
+    "/redoc",
 }
 
 
@@ -49,6 +57,22 @@ def normalize_admin_path(value: object) -> str:
         if segment in {".", ".."}:
             raise AdminAuthError("后台路径不能包含 . 或 ..")
     return raw
+
+
+def _ensure_user_portal_does_not_conflict(admin_path: str) -> None:
+    """Reject an admin path that equals/prefixes the live user portal path.
+
+    The check is lazy so the admin auth module keeps working before the portal
+    service has ever been imported; a disabled portal has no active path.
+    """
+    try:
+        from services import user_portal_service as portal
+
+        active = portal.user_portal_service.current_portal_path(admin_path="")
+    except Exception:
+        return
+    if active and portal.paths_overlap(admin_path, active):
+        raise AdminAuthError("后台路径不能与用户端路径相同或互为前缀")
 
 
 def _now() -> int:
@@ -186,12 +210,15 @@ class AdminAuthService:
             state["mode"] = normalized_mode
             state["username"] = normalized_username
             if admin_path is not None:
-                state["admin_path"] = normalize_admin_path(admin_path)
+                normalized_admin_path = normalize_admin_path(admin_path)
+                _ensure_user_portal_does_not_conflict(normalized_admin_path)
+                state["admin_path"] = normalized_admin_path
             self._write(state)
         return self.view(include_admin_path=True)
 
     def reset_admin_path(self, admin_path: object) -> dict[str, Any]:
         normalized = normalize_admin_path(admin_path)
+        _ensure_user_portal_does_not_conflict(normalized)
         with self._lock:
             state = self._read()
             state["admin_path"] = normalized

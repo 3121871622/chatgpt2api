@@ -71,3 +71,40 @@ def test_oversized_access_token_is_rejected_before_storage(
     result = service.add_accounts(["ok-token-" + "b" * 24], return_items=False)
     assert result["added"] == 1
     assert service.account_count() == 1
+
+
+def test_single_add_uses_stored_fingerprints_without_rescanning_the_pool(
+    service: AccountService,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A one-account import must stay O(1) with respect to fingerprint hashing.
+
+    Production 2026-12-21 23:39: several concurrent POST /api/accounts from the
+    registration exporter queued behind ``_add_account_payloads_impl`` for up
+    to 5.9s (269 slow waits).  The hot loop re-normalised the already-canonical
+    ``access_token_fingerprints`` of all 8.4k existing accounts (8.4k SHA-256
+    calls per import), so each import held the global account lock for ~1.2s.
+    The store keeps these lists normalized; the add path must just read them.
+    """
+    existing = [f"fingerprint-pool-{index}-{'c' * 24}" for index in range(200)]
+    service.add_accounts(existing, return_items=False)
+
+    original = AccountService._normalize_access_token_fingerprints
+    calls = 0
+
+    def counting(value: object, access_token: str) -> list[str]:
+        nonlocal calls
+        calls += 1
+        return original(value, access_token)
+
+    monkeypatch.setattr(
+        AccountService,
+        "_normalize_access_token_fingerprints",
+        staticmethod(counting),
+    )
+    result = service.add_accounts(["fingerprint-new-" + "d" * 24], return_items=False)
+
+    assert result["added"] == 1
+    # Only the newly normalised account should be hashed; the previous
+    # implementation called this once for every existing account (200+).
+    assert calls <= 5, f"add_accounts rescanned stored fingerprints ({calls} calls)"

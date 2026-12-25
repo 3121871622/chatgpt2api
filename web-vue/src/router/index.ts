@@ -3,6 +3,20 @@ import type { AuthCapability } from '@/api/auth'
 import { appRoutes, matchedRoutesRequireAuth, resolveLoginRedirect } from '@/router/routes'
 import { useAuthStore } from '@/stores/auth'
 
+// `/status` is a real server path for the anonymous status page, while the
+// console still uses hash routing. Bootstrap an empty hash so the router
+// resolves the public route instead of treating `/` as an admin page.
+if (typeof window !== 'undefined') {
+  const pathname = window.location.pathname.replace(/\/+$/, '') || '/'
+  if (pathname === '/status' && (!window.location.hash || window.location.hash === '#')) {
+    window.history.replaceState(
+      null,
+      '',
+      `${window.location.pathname}${window.location.search}#/status`,
+    )
+  }
+}
+
 function routeCapability(value: unknown): AuthCapability | null {
   return value === 'admin_console' || value === 'studio' ? value : null
 }

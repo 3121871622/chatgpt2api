@@ -340,6 +340,102 @@ class CallRecordRepository:
         finally:
             session.close()
 
+    def aggregate_public_status_outcomes(
+        self,
+        *,
+        since: str,
+        hourly: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Aggregate call outcomes only by model (and optionally UTC+8 hour).
+
+        The public status endpoint has no caller-controlled filter or sort
+        expression: the service passes server-generated timestamps and this
+        method keeps the projection to non-sensitive aggregate columns.
+        """
+        filters = [
+            CallRecordModel.type == "call",
+            CallRecordModel.event_time >= self._clean(since),
+        ]
+        count = func.count(CallRecordModel.sequence)
+        hour = func.substr(CallRecordModel.event_time, 1, 13)
+        if hourly:
+            statement = (
+                select(
+                    CallRecordModel.model,
+                    hour.label("hour"),
+                    CallRecordModel.outcome,
+                    count.label("count"),
+                )
+                .where(*filters)
+                .group_by(CallRecordModel.model, hour, CallRecordModel.outcome)
+            )
+        else:
+            statement = (
+                select(
+                    CallRecordModel.model,
+                    CallRecordModel.outcome,
+                    count.label("count"),
+                )
+                .where(*filters)
+                .group_by(CallRecordModel.model, CallRecordModel.outcome)
+            )
+        session = self.Session()
+        try:
+            rows = session.execute(statement).all()
+        finally:
+            session.close()
+        values: list[dict[str, Any]] = []
+        for row in rows:
+            if hourly:
+                model, hour_key, outcome, amount = row
+                values.append({
+                    "model": str(model or ""),
+                    "hour": str(hour_key or ""),
+                    "outcome": str(outcome or ""),
+                    "count": int(amount or 0),
+                })
+            else:
+                model, outcome, amount = row
+                values.append({
+                    "model": str(model or ""),
+                    "hour": "",
+                    "outcome": str(outcome or ""),
+                    "count": int(amount or 0),
+                })
+        return values
+
+    def recent_call_payloads(
+        self,
+        *,
+        since: str,
+        limit: int = 20,
+        outcomes: Sequence[str] = (),
+    ) -> list[dict[str, Any]]:
+        """Read a small newest-first batch for the anonymous status projection.
+
+        Only the caller-projected fields are returned to the browser (see
+        ``services.public_status_service``); raw payloads never leave this
+        module. ``outcomes`` is an internal allowlist, not request input.
+        """
+        safe_limit = max(1, min(int(limit or 20), 200))
+        filters = [
+            CallRecordModel.type == "call",
+            CallRecordModel.event_time >= self._clean(since),
+        ]
+        if outcomes:
+            filters.append(CallRecordModel.outcome.in_(tuple(outcomes)))
+        session = self.Session()
+        try:
+            payloads = session.scalars(
+                select(CallRecordModel.payload)
+                .where(*filters)
+                .order_by(CallRecordModel.sequence.desc())
+                .limit(safe_limit)
+            ).all()
+        finally:
+            session.close()
+        return [value if isinstance(value, dict) else {} for value in payloads]
+
     def state_fingerprint(self) -> tuple[int, int, str]:
         """Cheap (count, max sequence, cursor generation) token for read caches.
 
