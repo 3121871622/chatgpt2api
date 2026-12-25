@@ -25,7 +25,7 @@
               <strong>当前参考图</strong>
               <span>本节点将调用图片编辑接口，保留原图并应用新提示词。</span>
             </div>
-            <button type="button" class="up-linkbtn" @click="referenceUrl = ''">移除</button>
+            <button type="button" class="up-linkbtn" @click="clearReference">移除</button>
           </div>
           <label for="studio-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
           <textarea id="studio-prompt" v-model="newPrompt" class="up-textarea up-studio__prompt" rows="4" maxlength="50000" placeholder="描述画面、风格和构图；也可以把右侧助手的提示词带到这里"></textarea>
@@ -93,6 +93,10 @@
         </div>
         <div ref="canvasEl" v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @pointerdown="startPan" @wheel="onWheel">
           <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
+          <svg v-if="edges.length" class="up-studioedges" :width="canvasWidth" :height="canvasHeight" :viewBox="`0 0 ${canvasWidth} ${canvasHeight}`" aria-hidden="true">
+            <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
+            <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
+          </svg>
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="`is-${round.status}`" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <span class="up-kicker">PROMPT {{ index + 1 }}</span>
@@ -112,7 +116,7 @@
               <figure v-for="(url, imageIndex) in round.images" :key="url">
                 <img :src="url" :alt="`节点 ${index + 1} 生成结果 ${imageIndex + 1}`" loading="lazy" />
                 <figcaption>
-                  <button type="button" class="up-linkbtn" @click="useAsReference(url)">作为参考图</button>
+                  <button type="button" class="up-linkbtn" @click="useAsReference(url, round.id)">作为参考图</button>
                   <a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a>
                 </figcaption>
               </figure>
@@ -185,6 +189,7 @@ type CanvasRound = {
   error: string
   x: number
   y: number
+  parentId?: string
 }
 type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; prompt: string }
 
@@ -204,6 +209,7 @@ const newSize = ref('')
 const newCount = ref(1)
 const newQuality = ref('auto')
 const referenceUrl = ref('')
+const referenceSourceId = ref('')
 const creating = ref(false)
 const assistantText = ref('')
 const assistantError = ref('')
@@ -226,6 +232,15 @@ let pan: { sx: number; sy: number; sl: number; st: number } | null = null
 
 const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
 const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390)))
+const edges = computed(() => {
+  const byId = new Map(rounds.value.map((round) => [round.id, round]))
+  return rounds.value
+    .filter((round) => round.parentId && byId.has(round.parentId))
+    .map((round) => {
+      const parent = byId.get(round.parentId as string) as CanvasRound
+      return { id: `${parent.id}->${round.id}`, x1: parent.x + 177, y1: parent.y + 145, x2: round.x + 177, y2: round.y + 25 }
+    })
+})
 function id(): string { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
 function loadArray<T>(key: string): T[] {
   try {
@@ -282,6 +297,7 @@ function makeRound(prompt: string, refUrl = ''): CanvasRound {
   return {
     id: id(), prompt, model: newModel.value, n: newCount.value, size: newSize.value,
     quality: newQuality.value, refUrl, images: [], status: 'running', error: '',
+    parentId: refUrl ? referenceSourceId.value : '',
     x: 30 + (index % 2) * 386, y: 24 + Math.floor(index / 2) * 384,
   }
 }
@@ -319,6 +335,7 @@ async function createRound(): Promise<void> {
   rounds.value.push(round)
   newPrompt.value = ''
   referenceUrl.value = ''
+  referenceSourceId.value = ''
   try { await runRound(round) } finally { creating.value = false; saveState() }
 }
 
@@ -333,6 +350,7 @@ function newCanvas(): void {
   chat.value = []
   newPrompt.value = ''
   referenceUrl.value = ''
+  referenceSourceId.value = ''
   assistantText.value = ''
   assistantError.value = ''
   saveState()
@@ -456,6 +474,7 @@ async function importCanvas(event: Event): Promise<void> {
         error: r.status === 'running' ? '导入时这个节点正在生成，请点重试' : String(r.error || ''),
         x: Number(r.x) || 30,
         y: Number(r.y) || 30,
+        parentId: typeof r.parentId === 'string' ? r.parentId : '',
       }))
     const rawChat = Array.isArray(parsed?.chat) ? parsed.chat : []
     chat.value = rawChat
@@ -464,6 +483,7 @@ async function importCanvas(event: Event): Promise<void> {
       .map((m: ChatItem) => ({ id: typeof m.id === 'string' ? m.id : id(), role: m.role, content: String(m.content || ''), prompt: String(m.prompt || '') }))
     newPrompt.value = ''
     referenceUrl.value = ''
+    referenceSourceId.value = ''
     assistantError.value = ''
     saveState()
     toastSuccess(`已导入 ${rounds.value.length} 个节点`)
@@ -476,8 +496,14 @@ function absoluteUrl(url: string): string {
   try { return new URL(url, window.location.origin).href } catch { return url }
 }
 
-async function useAsReference(url: string): Promise<void> {
+function clearReference(): void {
+  referenceUrl.value = ''
+  referenceSourceId.value = ''
+}
+
+async function useAsReference(url: string, sourceRoundId = ''): Promise<void> {
   referenceUrl.value = absoluteUrl(url)
+  referenceSourceId.value = sourceRoundId
   newPrompt.value = ''
   toastSuccess('已设为参考图，填好修改要求后生成新节点')
   await nextTick()
@@ -629,9 +655,11 @@ onBeforeUnmount(() => {
 .up-studiocanvas { cursor: grab; }
 .up-studiocanvas:active { cursor: grabbing; }
 .up-studiocanvas__inner { position: relative; transform-origin: top left; }
+.up-studioedges { position: absolute; inset: 0; pointer-events: none; z-index: 0; color: hsl(var(--primary)); overflow: visible; }
+.up-studioedges line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; opacity: .55; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }
-.up-canvasnode { position: absolute; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
+.up-canvasnode { position: absolute; z-index: 1; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
 .up-canvasnode.is-running { border-color: hsl(var(--primary) / 0.5); }
 .up-canvasnode.is-error { border-color: hsl(var(--tone-warning-strong, 35 90% 45%) / 0.5); }
 .up-canvasnode__head { display: flex; justify-content: space-between; align-items: center; cursor: grab; user-select: none; touch-action: none; }
