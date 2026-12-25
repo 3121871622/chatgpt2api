@@ -6,7 +6,7 @@
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/workshop" class="up-btn">创意工坊</RouterLink>
       </template>
-      上传一张底图，描述要怎么改；生成后保留「原图 / 结果」并排版本。批注画笔、扩图、抠图与更多 GenBox 能力继续迁入本菜单。
+      上传一张底图，描述要怎么改；生成后保留「原图 / 结果」并排版本。可打开「编号批注」在图上点选修改位置。箭头/矩形等绘图批注、扩图、抠图继续迁入本菜单。
     </PageHead>
 
     <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div></div>
@@ -14,14 +14,28 @@
     <div class="up-genboxedit__grid">
       <section class="up-card up-genboxedit__form">
         <div class="up-sectionhead"><div><p class="up-kicker">SOURCE IMAGE</p><h2>底图与修改要求</h2></div><span class="up-field__hint">单张图片 ≤50MB</span></div>
-        <div class="up-genboxedit__drop">
-          <img v-if="sourcePreview" :src="sourcePreview" alt="待修改的底图" />
+        <div class="up-genboxedit__drop" :class="{ 'is-annotating': annotationMode }" @click="addAnnotation">
+          <div v-if="sourcePreview" class="up-genboxedit__stage">
+            <img :src="sourcePreview" alt="待修改的底图" />
+            <div v-if="annotations.length" class="up-genboxedit__pins" aria-hidden="true">
+              <span v-for="(annotation, index) in annotations" :key="annotation.id" :style="{ left: `${annotation.x}%`, top: `${annotation.y}%` }">{{ index + 1 }}</span>
+            </div>
+          </div>
           <div v-if="!sourcePreview" class="up-genboxedit__placeholder"><UiIcon name="image" :size="28" /><span>还没有底图</span></div>
         </div>
         <div class="up-genboxedit__pickrow">
           <label class="up-btn up-btn--sm up-genboxedit__pick" for="genbox-edit-file"><UiIcon name="image" :size="14" />选择底图</label>
           <input id="genbox-edit-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-genboxedit__file" @change="pickFile" />
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': annotationMode }" :disabled="!sourcePreview" @click.stop="annotationMode = !annotationMode"><UiIcon name="plus" :size="14" />{{ annotationMode ? '退出批注' : '编号批注' }}</button>
           <span class="up-field__hint">{{ sourceName || (sourceUrl ? '当前底图来自上一张结果' : '支持 PNG / JPG / WebP / GIF') }}</span>
+        </div>
+        <div v-if="annotations.length" class="up-genboxedit__annotationlist">
+          <div v-for="(annotation, index) in annotations" :key="annotation.id" class="up-genboxedit__annotationrow">
+            <span class="up-genboxedit__pin">{{ index + 1 }}</span>
+            <input v-model="annotation.text" class="up-input" maxlength="240" :placeholder="`第 ${index + 1} 处要怎么改？`" />
+            <button type="button" class="up-linkbtn" @click="removeAnnotation(annotation.id)">移除</button>
+          </div>
+          <button type="button" class="up-linkbtn" @click="annotations = []">清除全部批注</button>
         </div>
         <div class="up-genboxedit__prompthead">
           <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
@@ -85,6 +99,7 @@ import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
 type EditVersion = { id: string; before: string; after: string; prompt: string; model: string; at: number }
+type Annotation = { id: string; x: number; y: number; text: string }
 const imageModels = ref<PriceItem[]>([])
 const modelsError = ref('')
 const model = ref('')
@@ -102,6 +117,8 @@ const versions = ref<EditVersion[]>([])
 const activeId = ref('')
 const running = ref(false)
 const error = ref('')
+const annotations = ref<Annotation[]>([])
+const annotationMode = ref(false)
 const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
 const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 
@@ -118,6 +135,8 @@ function pickFile(event: Event): void {
   sourceObjectUrl.value = URL.createObjectURL(file)
   createdObjectUrls.add(sourceObjectUrl.value)
   sourcePreview.value = sourceObjectUrl.value
+  annotations.value = []
+  annotationMode.value = false
   error.value = ''
 }
 function useAsSource(url: string): void {
@@ -127,8 +146,57 @@ function useAsSource(url: string): void {
   sourcePreview.value = url
   sourceName.value = '来自上一个改图结果'
   prompt.value = ''
+  annotations.value = []
+  annotationMode.value = false
   document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   document.getElementById('genbox-edit-prompt')?.focus()
+}
+function addAnnotation(event: MouseEvent): void {
+  if (!annotationMode.value) return
+  const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
+  if (!img || !img.naturalWidth) return
+  const rect = img.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  annotations.value.push({
+    id: uid(),
+    x: Math.round(Math.min(100, Math.max(0, ((event.clientX - rect.left) / rect.width) * 100)) * 10) / 10,
+    y: Math.round(Math.min(100, Math.max(0, ((event.clientY - rect.top) / rect.height) * 100)) * 10) / 10,
+    text: '',
+  })
+  event.stopPropagation()
+}
+function removeAnnotation(annotationId: string): void {
+  annotations.value = annotations.value.filter((item) => item.id !== annotationId)
+}
+async function annotatedFile(): Promise<File | null> {
+  const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
+  if (!img || !img.naturalWidth) return null
+  const scale = Math.min(1, 1600 / Math.max(img.naturalWidth, img.naturalHeight))
+  const canvas = document.createElement('canvas')
+  canvas.width = Math.max(1, Math.round(img.naturalWidth * scale))
+  canvas.height = Math.max(1, Math.round(img.naturalHeight * scale))
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return null
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+  const r = Math.max(11, Math.floor(Math.min(canvas.width, canvas.height) * 0.022))
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  annotations.value.forEach((annotation, index) => {
+    const x = (annotation.x / 100) * canvas.width
+    const y = (annotation.y / 100) * canvas.height
+    ctx.beginPath()
+    ctx.arc(x, y, r, 0, Math.PI * 2)
+    ctx.fillStyle = '#e11d48'
+    ctx.fill()
+    ctx.strokeStyle = '#ffffff'
+    ctx.lineWidth = Math.max(2, r * 0.16)
+    ctx.stroke()
+    ctx.fillStyle = '#ffffff'
+    ctx.font = `bold ${Math.round(r * 1.2)}px sans-serif`
+    ctx.fillText(String(index + 1), x, y + 1)
+  })
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+  return blob ? new File([blob], 'genbox-annotated.png', { type: 'image/png' }) : null
 }
 function normalizedSource(): string {
   const url = sourcePreview.value || sourceUrl.value
@@ -144,24 +212,32 @@ async function generate(): Promise<void> {
   running.value = true
   error.value = ''
   try {
+    const annotationNotes = annotations.value.length
+      ? '\n\n请优先按图片中红色编号标出的位置修改：\n' + annotations.value.map((item, index) => `${index + 1}. ${item.text.trim() || '按该位置调整画面'}`).join('\n')
+      : ''
+    const finalPrompt = text + annotationNotes
     let result
-    if (sourceFile.value) {
+    let sendFile = sourceFile.value
+    if (annotations.value.length) sendFile = await annotatedFile()
+    if (sendFile) {
       const form = new FormData()
-      form.append('prompt', text)
+      form.append('prompt', finalPrompt)
       form.append('model', model.value)
       form.append('n', '1')
       form.append('quality', quality.value)
       form.append('response_format', 'url')
-      form.append('images', sourceFile.value, sourceFile.value.name)
+      form.append('images', sendFile, sendFile.name)
       result = await workshopApi.edit(form)
     } else {
-      result = await workshopApi.editByUrl({ prompt: text, model: model.value, n: 1, size: null, quality: quality.value, image_url: normalizedSource() })
+      result = await workshopApi.editByUrl({ prompt: finalPrompt, model: model.value, n: 1, size: null, quality: quality.value, image_url: normalizedSource() })
     }
     const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
     const version: EditVersion = { id: uid(), before, after: images[0], prompt: text, model: model.value, at: Date.now() }
     versions.value.unshift(version)
     activeId.value = version.id
+    annotations.value = []
+    annotationMode.value = false
     toastSuccess('已生成新版本')
   } catch (err) {
     error.value = errorMessage(err, '改图失败，请稍后重试')
@@ -207,11 +283,19 @@ onBeforeUnmount(() => { for (const url of createdObjectUrls) URL.revokeObjectURL
 .up-genboxedit__grid { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: 14px; align-items: start; }
 .up-genboxedit__form, .up-genboxedit__versions { padding: 17px; display: flex; flex-direction: column; gap: 9px; }
 .up-genboxedit__drop { min-height: 200px; border-radius: 10px; border: 1px dashed hsl(var(--border)); background: hsl(var(--muted) / .35); display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.up-genboxedit__stage { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
+.up-genboxedit__drop.is-annotating .up-genboxedit__stage { cursor: crosshair; }
+.up-genboxedit__pins { position: absolute; inset: 0; pointer-events: none; }
+.up-genboxedit__pins span { position: absolute; transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: #e11d48; color: white; border: 2px solid white; font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 5px rgb(0 0 0 / .35); }
 .up-genboxedit__drop img { max-width: 100%; max-height: 330px; display: block; object-fit: contain; }
 .up-genboxedit__placeholder { display: flex; flex-direction: column; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-genboxedit__pickrow { display: flex; align-items: center; gap: 8px; }
 .up-genboxedit__file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 .up-genboxedit__pick { cursor: pointer; }
+.up-genboxedit__annotationlist { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 8px; }
+.up-genboxedit__annotationrow { display: flex; align-items: center; gap: 6px; }
+.up-genboxedit__annotationrow .up-input { min-width: 0; flex: 1; }
+.up-genboxedit__pin { flex: none; width: 21px; height: 21px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; background: #e11d48; color: #fff; font-size: 11px; font-weight: 700; }
 .up-genboxedit__controls { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .up-genboxedit__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .up-genboxedit__controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
