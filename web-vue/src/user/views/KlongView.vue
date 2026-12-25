@@ -63,6 +63,17 @@
         <div class="up-klong__options">
           <label>尺寸 <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select></label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
+          <label>张数 <select v-model.number="count" class="up-input"><option :value="1">1 张</option><option :value="2">2 张</option><option :value="3">3 张</option><option :value="4">4 张</option></select></label>
+        </div>
+        <div class="up-klong__refbox">
+          <label for="klong-reference" class="up-btn up-btn--sm up-klong__pick">选择参考图（可选）</label>
+          <input id="klong-reference" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-klong__file" @change="pickReference" />
+          <div v-if="referencePreview" class="up-klong__refpreview">
+            <img :src="referencePreview" alt="Klong 参考图" />
+            <div><strong>{{ referenceName }}</strong><span>生成时会改用图片编辑接口</span></div>
+            <button type="button" class="up-linkbtn" @click="clearReference">移除</button>
+          </div>
+          <p v-else class="up-field__hint">上传一张图后，Agent 的提示词会用于「基于参考图」的图片编辑；不传则按文生图。</p>
         </div>
         <p class="up-field__hint">Agent 只负责理解和改写提示词；点击「生成图片」后才会调用图像模型并按当前账号钱包计费。</p>
         <p v-if="modelsError" class="up-klong__err">{{ modelsError }}</p>
@@ -103,7 +114,34 @@ const imageModel = ref('')
 const chatModel = ref('')
 const size = ref('')
 const quality = ref('auto')
+const count = ref(1)
+const referenceFile = ref<File | null>(null)
+const referencePreview = ref('')
+const referenceName = ref('')
+let referenceObjectUrl = ''
 const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+function pickReference(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为参考图'; return }
+  if (file.size > 50 * 1024 * 1024) { error.value = '参考图不能超过 50MB'; return }
+  if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)
+  referenceObjectUrl = URL.createObjectURL(file)
+  referenceFile.value = file
+  referencePreview.value = referenceObjectUrl
+  referenceName.value = file.name
+  error.value = ''
+}
+function clearReference(): void {
+  if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)
+  referenceObjectUrl = ''
+  referenceFile.value = null
+  referencePreview.value = ''
+  referenceName.value = ''
+}
 
 function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }
 function restore(): void {
@@ -135,7 +173,10 @@ async function send(): Promise<void> {
   error.value = ''
   busy.value = true
   try {
-    const result = await workshopApi.assistant({ message: text, model: chatModel.value, history })
+  const messageForAgent = referenceFile.value
+    ? `${text}\n\n（补充：我会上传一张参考图；请给基于参考图进行编辑的提示词，写清保留与要修改的部分。）`
+    : text
+  const result = await workshopApi.assistant({ message: messageForAgent, model: chatModel.value, history })
     messages.value.push({ id: id(), role: 'assistant', content: result.reply || '已整理完成。', prompt: result.prompt || '', images: [], error: '', generating: false })
     if (!result.prompt) error.value = 'Agent 这次没有给出绘画提示词，可以继续让它「整理成提示词」。'
   } catch (err) {
@@ -150,7 +191,20 @@ async function generate(message: KlongMessage): Promise<void> {
   message.generating = true
   message.error = ''
   try {
-    const result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: 1, size: size.value || null, quality: quality.value })
+    let result
+    if (referenceFile.value) {
+      const form = new FormData()
+      form.append('prompt', message.prompt)
+      form.append('model', imageModel.value)
+      form.append('n', String(count.value))
+      form.append('quality', quality.value)
+      if (size.value) form.append('size', size.value)
+      form.append('response_format', 'url')
+      form.append('images', referenceFile.value, referenceFile.value.name)
+      result = await workshopApi.edit(form)
+    } else {
+      result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: count.value, size: size.value || null, quality: quality.value })
+    }
     message.images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!message.images.length) message.error = result.message || '生成完成，但没有返回图片'
     else toastSuccess('Agent 已生成图片')
@@ -179,7 +233,7 @@ onMounted(async () => {
   } catch { /* noop */ }
   await loadModels()
 })
-onBeforeUnmount(save)
+onBeforeUnmount(() => { save(); clearReference() })
 </script>
 
 <style scoped>
@@ -211,6 +265,13 @@ onBeforeUnmount(save)
 .up-klong__settings h2 { margin: 2px 0 5px; }
 .up-klong__settings label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
 .up-klong__options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.up-klong__file { display: none; }
+.up-klong__pick { cursor: pointer; flex-direction: row !important; align-items: center; justify-content: center; }
+.up-klong__refbox { display: flex; flex-direction: column; gap: 5px; }
+.up-klong__refpreview { display: flex; align-items: center; gap: 7px; border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 5px; }
+.up-klong__refpreview img { width: 48px; height: 48px; object-fit: cover; border-radius: 5px; }
+.up-klong__refpreview div { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.up-klong__refpreview strong { color: hsl(var(--foreground)); overflow-wrap: anywhere; }
 .up-klong__err { color: hsl(var(--tone-warning-strong, 35 90% 45%)); font-size: 12px; }
 @media (max-width: 1000px) { .up-klong__grid { grid-template-columns: 1fr; } }
 </style>
