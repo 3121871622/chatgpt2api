@@ -57,6 +57,7 @@ class ChannelFetchModelsPayload(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     protocol: str | None = None
+    mode: str | None = None
     base_url: str | None = None
     api_key: str | None = None
     channel_id: int | None = None

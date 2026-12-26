@@ -159,6 +159,9 @@ class ModelChannelService:
         parsed = urlsplit(base_url)
         if parsed.scheme not in {"http", "https"} or not parsed.hostname:
             raise ChannelError("上游地址格式无效")
+        mode = _clean(payload.get("mode") or "auto").lower()
+        if mode not in {"auto", "openai", "gemini", "newapi"}:
+            raise ChannelError("获取模型方式无效，可选 auto / openai / gemini / newapi")
 
         api_key = _clean(payload.get("api_key"))
         channel_id = payload.get("channel_id")
@@ -171,74 +174,100 @@ class ModelChannelService:
             except Exception:
                 api_key = ""
 
-        headers = {"Accept": "application/json", "User-Agent": "QingMeng-Console/1.9.95"}
-        candidates: list[str] = []
-        if protocol == "gemini":
-            root = base_url[:-7] if base_url.endswith("/v1beta") else base_url
-            candidates.append(root + "/v1beta/models")
+        root = base_url
+        for suffix in ("/v1/models", "/v1beta/models", "/api/pricing", "/models", "/v1beta", "/v1"):
+            if root.endswith(suffix):
+                root = root[: -len(suffix)].rstrip("/")
+                break
+
+        base_headers = {"Accept": "application/json", "User-Agent": "QingMeng-Console/1.9.95"}
+
+        def headers_for(style: str) -> dict[str, str]:
+            headers = dict(base_headers)
             if api_key:
-                headers["x-goog-api-key"] = api_key
-        elif protocol == "anthropic":
-            root = base_url[:-3] if base_url.endswith("/v1") else base_url
-            candidates.append(root + "/v1/models")
-            if api_key:
-                headers["x-api-key"] = api_key
-                headers["anthropic-version"] = "2023-06-01"
+                if style == "gemini":
+                    headers["x-goog-api-key"] = api_key
+                elif style == "anthropic":
+                    headers["x-api-key"] = api_key
+                    headers["anthropic-version"] = "2023-06-01"
+                    headers["Authorization"] = "Bearer " + api_key
+                else:
+                    headers["Authorization"] = "Bearer " + api_key
+            return headers
+
+        primary = "gemini" if protocol == "gemini" else ("anthropic" if protocol == "anthropic" else "openai")
+        if mode == "auto":
+            styles = [primary] + [style for style in ("openai", "gemini", "newapi", "anthropic") if style != primary]
         else:
-            root = base_url[:-3] if base_url.endswith("/v1") else base_url
-            candidates.append(root + "/v1/models" if root != base_url else base_url + "/models")
-            if base_url.endswith("/models"):
-                candidates = [base_url]
-            if api_key:
-                headers["Authorization"] = "Bearer " + api_key
-            if protocol not in {"openai"} and root == base_url:
-                candidates.append(base_url + "/v1/models")
+            styles = [mode]
+        candidates: list[tuple[str, dict[str, str], str]] = []
+
+        def add(url: str, style: str) -> None:
+            candidates.append((url, headers_for(style), style))
+
+        for style in styles:
+            if style == "gemini":
+                add(root + "/v1beta/models", "gemini")
+            elif style == "anthropic":
+                add(root + "/v1/models", "anthropic")
+            elif style == "newapi":
+                add(root + "/api/pricing", "newapi")
+            else:
+                add(root + "/v1/models", "openai")
+                if base_url.endswith("/models"):
+                    add(base_url, "openai")
+                if protocol not in {"openai", "gemini", "anthropic"} and root == base_url:
+                    add(base_url + "/models", "openai")
 
         last_error = ""
-        raw: bytes | None = None
-        for url in dict.fromkeys(candidates):
+        seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+        for url, headers, style in candidates:
+            dedupe = (url, tuple(sorted(headers.items())))
+            if dedupe in seen:
+                continue
+            seen.add(dedupe)
             try:
                 request = urllib.request.Request(url, headers=headers, method="GET")
                 with urllib.request.urlopen(request, timeout=12) as response:
                     raw = response.read(4_000_000)
-                    break
             except urllib.error.HTTPError as exc:
                 last_error = f"上游返回 HTTP {exc.code}"
                 continue
             except Exception as exc:
                 last_error = f"连接上游失败：{type(exc).__name__}"
                 continue
-        if raw is None:
-            raise ChannelError(last_error or "获取模型失败")
-        try:
-            data = json.loads(raw.decode("utf-8", "replace"))
-        except Exception:
-            raise ChannelError("上游返回的不是有效 JSON") from None
-        items: list[object] = []
-        if isinstance(data, dict):
-            if isinstance(data.get("data"), list):
-                items = data["data"]
-            elif isinstance(data.get("models"), list):
-                items = data["models"]
-            elif isinstance(data.get("items"), list):
-                items = data["items"]
-        elif isinstance(data, list):
-            items = data
-        models: list[str] = []
-        for item in items:
-            if isinstance(item, str):
-                name = item
-            elif isinstance(item, dict):
-                name = _clean(item.get("id") or item.get("name") or item.get("model") or "")
-            else:
-                name = ""
-            if protocol == "gemini" and name.startswith("models/"):
-                name = name.split("/", 1)[1]
-            if name and name not in models:
-                models.append(name[:200])
-        if not models:
-            raise ChannelError("上游没有返回可用模型（请确认地址和 API Key）")
-        return {"models": models, "count": len(models)}
+            try:
+                data = json.loads(raw.decode("utf-8", "replace"))
+            except Exception:
+                last_error = "上游返回的不是有效 JSON"
+                continue
+            items: list[object] = []
+            if isinstance(data, dict):
+                for key in ("data", "models", "items"):
+                    if isinstance(data.get(key), list):
+                        items = data[key]
+                        break
+            elif isinstance(data, list):
+                items = data
+            models: list[str] = []
+            for item in items:
+                if isinstance(item, str):
+                    name = item
+                elif isinstance(item, dict):
+                    name = _clean(item.get("id") or item.get("name") or item.get("model") or item.get("model_name") or "")
+                else:
+                    name = ""
+                if style == "gemini" and name.startswith("models/"):
+                    name = name.split("/", 1)[1]
+                if name and name not in models:
+                    models.append(name[:200])
+            if models:
+                result: dict[str, Any] = {"models": models, "count": len(models), "source": style}
+                if style == "newapi" and last_error:
+                    result["warning"] = f"API Key 鉴权接口上一次失败（{last_error}）；已从 NewAPI 公开目录获取，调用前请确认 Key 有效。"
+                return result
+            last_error = "上游没有返回可用模型（请确认地址和 API Key）"
+        raise ChannelError(last_error or "获取模型失败")
 
     def _validated(self, payload: dict[str, Any], existing: ModelChannelModel | None = None) -> tuple[dict[str, Any], str | None]:
         if not isinstance(payload, dict):

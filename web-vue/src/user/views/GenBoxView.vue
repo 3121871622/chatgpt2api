@@ -72,7 +72,7 @@
           <div v-if="run.status === 'running'" class="up-genboxcard__wait"><UiIcon name="loader" :size="20" /><span>生成中…</span></div>
           <div v-else-if="run.status === 'error'" class="up-genboxcard__error">{{ run.error }}</div>
           <div v-else class="up-genboxcard__images">
-            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a></figcaption></figure>
+            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a><RouterLink :to="{ path: '/genbox/edit', query: { from: url } }" class="up-link">去改图</RouterLink></figcaption></figure>
           </div>
           <footer class="up-genboxcard__foot">
             <span class="up-field__hint">{{ run.status === 'done' ? `用时 ${(run.ms / 1000).toFixed(1)}s` : run.status === 'running' ? '等待结果' : '本次失败' }}</span>

@@ -8,6 +8,23 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.9] 2026-12-26 12:33 — GenBox 对比结果「去改图」+ 渠道获取模型多协议自动探测（正式版）
+
+### Added — 对比 → 改图
+- GenBox 多模型对比结果每张图 figcaption 新增 `/genbox/edit?from=<url>` RouterLink；复用改图页 from query 自动回填底图。
+- 与媒体库「去改图」一致，无新接口、不计费；进入改图页仍需用户自行点生成。本批 2.8.8 后累积至 2.8.9 再升版。
+
+### Fixed — 渠道获取模型失败（NewAPI / Gemini / GPT 兼容）
+- 修复 OpenAI 渠道只填域名（不带 `/v1`）时只试 `/models` 拿到 HTML 而失败：根地址归一化后优先 `/v1/models`；Gemini 的 base_url 带 `/v1` 或 `/v1beta` 也会正确归一到 `/v1beta/models`。
+- `POST /api/admin/channels/fetch-models` 新增 `mode`：`auto`（默认）/ `openai` / `gemini` / `newapi`。auto 先按渠道协议，再依次探测 OpenAI `/v1/models`、Gemini `/v1beta/models`、NewAPI 公开 `/api/pricing`、Anthropic `/v1/models`；返回 `source`，NewAPI fallback 会在 `warning` 带上一次鉴权错误。
+- 渠道编辑弹窗「从上游获取模型」旁新增「获取模型方式」下拉（自动探测/OpenAI/Gemini/NewAPI），提示中显示实际来源；NewAPI `/api/pricing` 支持 `model_name` 字段解析。
+- 测试：新增 OpenAI 裸域名→`/v1/models`、Gemini `/v1` 归一 + 401 后 NewAPI `/api/pricing` 回退；渠道相关 9 passed。
+
+### Verification — 2.8.9
+- Edge 实测 `/user/#/genbox`：只勾1个模型生成 → 对比卡 figcaption 出现「原图 / 去改图」→ 点「去改图」→ hash `/genbox/edit?from=...png`、底图 naturalWidth 1278；无 JS 异常/控制台错误。
+- 线上实测 `POST /api/admin/channels/fetch-models`（api.klong.lat、用户所给 Key、mode auto）：OpenAI `/v1/models` 与 Gemini `/v1beta/models` 均返回 HTTP 401 Invalid token；自动回退 NewAPI `/api/pricing` 成功，返回 **108 个模型**（含 `gemini-2.5-flash-image`、`gpt-image-2`）、`source=newapi`，warning 带 401。运营机与本机直测同为 401 → **请确认该 Key 是否有效/分组/白名单**；模型列表已可获取但 Key 调用的前置条件未满足。
+- 部署：2026-12-26 12:34 CST `qingmeng-gpt:2.8.9`（最终热修 image `sha256:a434cbf14017a8cef7aa182276ff6e9bf510e56ada1edec4c1cdd173fc7d3a47`），`/version=2.8.9`、healthy；DB 快照 `/root/qingmeng_before_289.sql.gz`（79,645,650B）；备份 tag `qingmeng/qingmeng-gpt:2.8.9-pre-210-20261226-043418`。验收临时用户（含1条计费记录）/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.8] 2026-12-26 12:11 — 画布便签纳入撤销 / 重做（正式版）
 
 ### Added — 便签 undo/redo

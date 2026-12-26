@@ -224,3 +224,64 @@ def test_channel_fetch_models_uses_upstream_endpoint_and_stored_key(tmp_path, mo
     })
     assert calls[-1].full_url == "https://generativelanguage.googleapis.com/v1beta/models"
     assert "g-key" in str(calls[-1].header_items())
+
+
+def test_channel_fetch_models_uses_v1_from_bare_openai_host(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit=0):
+            return b'{"data":[{"id":"gpt-6"},{"id":"gpt-image-2"}]}'
+
+    def fake_urlopen(request, timeout=0):
+        calls.append(request)
+        return FakeResponse()
+
+    monkeypatch.setattr(channel_module.urllib.request, "urlopen", fake_urlopen)
+    got = ModelChannelService().fetch_models({
+        "protocol": "openai", "base_url": "https://api.example.test", "api_key": "sk-test",
+    })
+    assert got["models"] == ["gpt-6", "gpt-image-2"]
+    assert got["source"] == "openai"
+    assert calls[0].full_url == "https://api.example.test/v1/models"
+
+
+def test_channel_fetch_models_gemini_v1_root_and_newapi_pricing_fallback(tmp_path, monkeypatch):
+    import urllib.error
+
+    _setup(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit=0):
+            return b'{"success":true,"data":[{"model_name":"gemini-2.5-flash-image"},{"model_name":"gpt-image-2"}]}'
+
+    def fake_urlopen(request, timeout=0):
+        calls.append(request)
+        if request.full_url.endswith("/api/pricing"):
+            return FakeResponse()
+        raise urllib.error.HTTPError(request.full_url, 401, "Unauthorized", {}, None)
+
+    monkeypatch.setattr(channel_module.urllib.request, "urlopen", fake_urlopen)
+    got = ModelChannelService().fetch_models({
+        "protocol": "gemini", "base_url": "https://api.klong.test/v1", "api_key": "sk-bad",
+    })
+    urls = [request.full_url for request in calls]
+    assert urls[0] == "https://api.klong.test/v1beta/models"
+    assert "https://api.klong.test/api/pricing" in urls
+    assert got["models"] == ["gemini-2.5-flash-image", "gpt-image-2"]
+    assert got["source"] == "newapi"
+    assert "401" in got.get("warning", "")

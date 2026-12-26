@@ -41,6 +41,12 @@
           <Button size="xs" variant="outline" type="button" :disabled="saving || fetchingModels" @click="fetchUpstreamModels">
             {{ fetchingModels ? '获取中…' : '从上游获取模型' }}
           </Button>
+          <select v-model="fetchMode" class="h-8 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary" aria-label="获取模型方式" title="自动：依次尝试渠道协议、OpenAI /v1/models、Gemini /v1beta/models 与 NewAPI /api/pricing">
+            <option value="auto">自动探测</option>
+            <option value="openai">OpenAI /v1/models</option>
+            <option value="gemini">Gemini /v1beta/models</option>
+            <option value="newapi">NewAPI /api/pricing</option>
+          </select>
         </div>
         <textarea v-model="form.modelsText" rows="3" class="ui-textarea-sm font-mono text-[11px]" placeholder="gpt-6, gpt-image-2, sora-2"></textarea>
         <p v-if="modelsFetchNotice" class="mt-1 text-xs text-emerald-600">{{ modelsFetchNotice }}</p>
@@ -87,6 +93,7 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const fetchingModels = ref(false)
+const fetchMode = ref<'auto' | 'openai' | 'gemini' | 'newapi'>('auto')
 const modelsFetchNotice = ref('')
 const modelsFetchError = ref('')
 const form = reactive({
@@ -150,13 +157,15 @@ async function fetchUpstreamModels(): Promise<void> {
   try {
     const result = await userCenterAdminApi.fetchChannelModels({
       protocol: form.protocol,
+      mode: fetchMode.value,
       base_url: form.base_url.trim(),
       api_key: form.api_key.trim(),
       ...(props.channel ? { channel_id: props.channel.id } : {}),
     })
     const merged = [...new Set([...splitModels(form.modelsText), ...(result.models || [])])]
     form.modelsText = merged.join(', ')
-    modelsFetchNotice.value = `已从上游获取 ${result.count || (result.models || []).length} 个模型，并合并到模型绑定。`
+    const sourceLabels: Record<string, string> = { openai: 'OpenAI /v1/models', gemini: 'Gemini /v1beta/models', anthropic: 'Anthropic /v1/models', newapi: 'NewAPI /api/pricing' }
+    modelsFetchNotice.value = `已从 ${sourceLabels[result.source || ''] || '上游模型列表'} 获取 ${result.count || (result.models || []).length} 个模型，并合并到模型绑定。${result.warning ? ` ${result.warning}` : ''}`
     toast.success(`已获取 ${result.count || (result.models || []).length} 个模型`)
   } catch (err) {
     modelsFetchError.value = errorMessage(err, '获取上游模型失败，请检查上游地址和 API Key')

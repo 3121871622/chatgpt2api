@@ -1019,11 +1019,12 @@ export const userCenterAdminApi = {
 
   fetchChannelModels(payload: {
     protocol?: string
+    mode?: 'auto' | 'openai' | 'gemini' | 'newapi'
     base_url?: string
     api_key?: string
     channel_id?: number
-  }): Promise<{ models: string[]; count: number }> {
-    return apiClient.post<never, { models: string[]; count: number }>(
+  }): Promise<{ models: string[]; count: number; source?: string; warning?: string }> {
+    return apiClient.post<never, { models: string[]; count: number; source?: string; warning?: string }>(
       '/api/admin/channels/fetch-models', payload,
     )
   },
