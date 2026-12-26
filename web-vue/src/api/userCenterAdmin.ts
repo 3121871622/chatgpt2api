@@ -503,6 +503,7 @@ export interface AdminModelChannel {
   protocol: string
   protocol_label?: string
   capabilities: string[]
+  groups: string[]
   base_url?: string
   api_key_configured?: boolean
   api_key_preview?: string
@@ -521,6 +522,7 @@ export type AdminModelChannelPayload = {
   name: string
   protocol: string
   capabilities: string[]
+  groups: string[]
   base_url: string
   api_key?: string
   models: string[]

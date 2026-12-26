@@ -29,6 +29,16 @@
           <Checkbox v-model="form.video">视频</Checkbox>
         </div>
       </FormField>
+      <FormField label="渠道分组" required hint="可以使用该渠道的用户分组（至少一个）；来自用户管理里已有的分组，用于控制哪些分组的用户能调用此渠道的模型。">
+        <div class="flex flex-wrap gap-x-4 gap-y-2">
+          <label v-for="group in groupChoices" :key="group.code" class="inline-flex cursor-pointer items-center gap-1.5 text-xs">
+            <input type="checkbox" :checked="form.groups.includes(group.code)" @change="toggleGroup(group.code)" />
+            <span>{{ group.name || group.code }}</span>
+            <span class="font-mono text-[10px] text-muted-foreground">{{ group.code }}</span>
+          </label>
+          <span v-if="!groupChoices.length" class="text-xs text-muted-foreground">暂无用户分组，保存前请先在用户中心创建分组。</span>
+        </div>
+      </FormField>
       <FormField label="上游地址" hint="填写 API 基础地址，不要包含具体的 /chat/completions 或 /images/generations 路径。">
         <Input v-model="form.base_url" block root-class="font-mono" :placeholder="protocolBase" />
       </FormField>
@@ -111,9 +121,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { Button, CalloutBox, Checkbox, FormField, Input } from 'nanocat-ui'
-import type { AdminModelChannel } from '@/api/userCenterAdmin'
+import type { AdminModelChannel, AdminUserGroup } from '@/api/userCenterAdmin'
 import { userCenterAdminApi } from '@/api/userCenterAdmin'
 import UserCenterFormModal from '@/views/user-center/UserCenterFormModal.vue'
 import { useToast } from '@/composables/useToast'
@@ -127,6 +137,7 @@ const saving = ref(false)
 const error = ref('')
 const fetchingModels = ref(false)
 const fetchMode = ref<'auto' | 'openai' | 'gemini' | 'newapi'>('newapi')
+const groupOptions = ref<AdminUserGroup[]>([])
 const modelsFetchNotice = ref('')
 const modelsFetchError = ref('')
 const fetchedModels = ref<string[]>([])
@@ -136,7 +147,7 @@ const modelVendors = ref<Record<string, string>>({})
 const vendorFilter = ref('')
 const form = reactive({
   name: '', protocol: 'openai', text: true, image: false, video: false, base_url: '', api_key: '',
-  modelsText: '', priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
+  modelsText: '', groups: ['default'] as string[], priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
   enabled: true, remark: '',
 })
 
@@ -161,6 +172,13 @@ const protocolBase = computed(() => ({
   grok: 'https://api.x.ai/v1', ideogram: 'https://api.ideogram.ai',
   recraft: 'https://external.api.recraft.ai',
 }[form.protocol] || 'https://api.example.com/v1'))
+const groupChoices = computed(() => {
+  const known = new Set(groupOptions.value.map((group) => group.code))
+  return [
+    ...groupOptions.value,
+    ...form.groups.filter((code) => !known.has(code)).map((code) => ({ id: 0, code, name: code } as AdminUserGroup)),
+  ]
+})
 const existingModels = computed(() => splitModels(form.modelsText))
 const vendorOptions = computed(() => {
   const counts = new Map<string, number>()
@@ -203,6 +221,7 @@ function fill(channel: AdminModelChannel | null): void {
   form.base_url = channel?.base_url || ''
   form.api_key = ''
   form.modelsText = (channel?.models || []).join(', ')
+  form.groups = Array.isArray(channel?.groups) && channel.groups.length ? [...channel.groups] : ['default']
   form.priority = String(channel?.priority ?? 100)
   form.weight = String(channel?.weight ?? 1)
   form.concurrency_limit = String(channel?.concurrency_limit ?? 0)
@@ -300,6 +319,10 @@ function close(): void {
   emit('close')
 }
 
+function toggleGroup(code: string): void {
+  form.groups = form.groups.includes(code) ? form.groups.filter((item) => item !== code) : [...form.groups, code]
+}
+
 function splitModels(value: string): string[] {
   return [...new Set(value.split(/[\s,，;；]+/).map((item) => item.trim()).filter(Boolean))]
 }
@@ -307,6 +330,7 @@ function splitModels(value: string): string[] {
 async function save(): Promise<void> {
   if (saving.value) return
   if (!form.name.trim()) { error.value = '请填写渠道名称'; return }
+  if (!form.groups.length) { error.value = '请至少选择一个渠道分组'; return }
   const capabilities = [...(form.text ? ['text'] : []), ...(form.image ? ['image'] : []), ...(form.video ? ['video'] : [])]
   if (capabilities.length === 0) { error.value = '至少选择文本 / 绘画 / 视频一种能力'; return }
   const numbers = [form.priority, form.weight, form.concurrency_limit, form.timeout_seconds].map(Number)
@@ -316,6 +340,7 @@ async function save(): Promise<void> {
   try {
     const payload = {
       name: form.name.trim(), protocol: form.protocol, capabilities, base_url: form.base_url.trim(),
+      groups: [...form.groups],
       models: splitModels(form.modelsText), priority: numbers[0], weight: numbers[1],
       concurrency_limit: numbers[2], timeout_seconds: numbers[3], enabled: form.enabled, remark: form.remark.trim(),
       ...(form.api_key.trim() ? { api_key: form.api_key.trim() } : {}),
@@ -334,4 +359,11 @@ async function save(): Promise<void> {
 watch(() => [props.open, props.channel?.id], () => {
   if (props.open) { error.value = ''; fill(props.channel) }
 }, { immediate: true })
+onMounted(async () => {
+  try {
+    groupOptions.value = await userCenterAdminApi.listUserGroups()
+  } catch {
+    groupOptions.value = []
+  }
+})
 </script>

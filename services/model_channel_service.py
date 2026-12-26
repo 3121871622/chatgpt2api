@@ -13,10 +13,10 @@ import urllib.request
 from urllib.parse import urlsplit
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from services import user_portal_service as portal
-from services.storage.user_center_models import ModelChannelModel
+from services.storage.user_center_models import ModelChannelGroupModel, ModelChannelModel
 from services.user_key_secret import seal_user_key, unseal_user_key
 from utils.timezone import beijing_now_str
 
@@ -43,6 +43,18 @@ class ChannelError(ValueError):
 
 def _clean(value: object) -> str:
     return str(value or "").strip()
+
+
+def _groups_by_channel(db, channel_ids: list[int]) -> dict[int, list[str]]:
+    if not channel_ids:
+        return {}
+    rows = db.execute(
+        select(ModelChannelGroupModel).where(ModelChannelGroupModel.channel_id.in_(channel_ids))
+    ).scalars().all()
+    result: dict[int, list[str]] = {}
+    for row in rows:
+        result.setdefault(int(row.channel_id), []).append(str(row.group_code))
+    return result
 
 
 def _list(value: object, *, max_items: int = 300) -> list[str]:
@@ -105,7 +117,7 @@ def _int(value: object, default: int, *, low: int, high: int, label: str) -> int
 
 class ModelChannelService:
     @staticmethod
-    def _dict(row: ModelChannelModel) -> dict[str, Any]:
+    def _dict(row: ModelChannelModel, groups: list[str] | None = None) -> dict[str, Any]:
         sealed = str(row.api_key_sealed or "")
         preview = ""
         if sealed:
@@ -125,6 +137,7 @@ class ModelChannelService:
             "protocol": str(row.protocol or "openai"),
             "protocol_label": PROTOCOLS.get(str(row.protocol or ""), {}).get("label", str(row.protocol or "")),
             "capabilities": caps,
+            "groups": groups if groups is not None else ["default"],
             "base_url": str(row.base_url or ""),
             "api_key_configured": bool(sealed),
             "api_key_preview": preview,
@@ -148,14 +161,16 @@ class ModelChannelService:
                     ModelChannelModel.id.desc(),
                 )
             ).scalars().all()
-            return [self._dict(row) for row in rows]
+            groups = _groups_by_channel(db, [int(row.id) for row in rows])
+            return [self._dict(row, groups.get(int(row.id))) for row in rows]
 
     def get_channel(self, channel_id: int) -> dict[str, Any]:
         with portal.user_portal_service.Session() as db:
             row = db.get(ModelChannelModel, int(channel_id))
             if row is None:
                 raise ChannelError("渠道不存在")
-            return self._dict(row)
+            groups = _groups_by_channel(db, [int(row.id)])
+            return self._dict(row, groups.get(int(row.id)))
 
     def enabled_model_counts(self) -> dict[str, int]:
         counts: dict[str, int] = {}
@@ -331,13 +346,18 @@ class ModelChannelService:
             last_error = "上游没有返回可用模型（请确认地址和 API Key）"
         raise ChannelError(last_error or "获取模型失败")
 
-    def _validated(self, payload: dict[str, Any], existing: ModelChannelModel | None = None) -> tuple[dict[str, Any], str | None]:
+    def _validated(
+        self,
+        payload: dict[str, Any],
+        existing: ModelChannelModel | None = None,
+        existing_groups: list[str] | None = None,
+    ) -> tuple[dict[str, Any], str | None, list[str]]:
         if not isinstance(payload, dict):
             raise ChannelError("渠道数据格式无效")
-        base = self._dict(existing) if existing is not None else {
+        base = self._dict(existing, existing_groups) if existing is not None else {
             "name": "", "protocol": "openai", "capabilities": ["text"],
             "base_url": "", "models": [], "priority": 100, "weight": 1,
-            "concurrency_limit": 0, "timeout_seconds": 120, "enabled": True, "remark": "",
+            "concurrency_limit": 0, "timeout_seconds": 120, "enabled": True, "remark": "", "groups": ["default"],
         }
         name = _clean(payload.get("name", base["name"]))[:120]
         if not name:
@@ -347,6 +367,9 @@ class ModelChannelService:
             raise ChannelError("不支持的渠道协议")
         caps = [item for item in _list(payload.get("capabilities", base.get("capabilities", []))) if item in CAPABILITIES]
         models = _list(payload.get("models", base.get("models", [])), max_items=300)
+        groups = _list(payload.get("groups", base.get("groups", ["default"])), max_items=100)
+        if not groups:
+            raise ChannelError("渠道分组至少选择一个")
         base_url = _clean(payload.get("base_url", base.get("base_url", "")))[:500]
         if base_url and not (base_url.startswith("http://") or base_url.startswith("https://")):
             raise ChannelError("上游地址必须以 http:// 或 https:// 开头")
@@ -372,40 +395,48 @@ class ModelChannelService:
             raw_key = _clean(payload.get("api_key"))
             if raw_key:
                 new_key = seal_user_key(raw_key)
-        return values, new_key
+        return values, new_key, groups
 
     def create(self, payload: dict[str, Any]) -> dict[str, Any]:
-        values, new_key = self._validated(payload)
+        values, new_key, groups = self._validated(payload)
         now = beijing_now_str()
         with portal.user_portal_service.Session() as db:
             row = ModelChannelModel(
                 **values, api_key_sealed=new_key or "", created_at=now, updated_at=now
             )
             db.add(row)
+            db.flush()
+            for code in groups:
+                db.add(ModelChannelGroupModel(channel_id=int(row.id), group_code=code, created_at=now))
             db.commit()
             db.refresh(row)
-            return self._dict(row)
+            return self._dict(row, groups)
 
     def update(self, channel_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         with portal.user_portal_service.Session() as db:
             row = db.get(ModelChannelModel, int(channel_id))
             if row is None:
                 raise ChannelError("渠道不存在")
-            values, new_key = self._validated(payload, row)
+            current_groups = _groups_by_channel(db, [int(row.id)]).get(int(row.id)) or ["default"]
+            values, new_key, groups = self._validated(payload, row, current_groups)
             for key, value in values.items():
                 setattr(row, key, value)
             if new_key:
                 row.api_key_sealed = new_key
+            db.execute(delete(ModelChannelGroupModel).where(ModelChannelGroupModel.channel_id == int(row.id)))
+            for code in groups:
+                db.add(ModelChannelGroupModel(channel_id=int(row.id), group_code=code, created_at=beijing_now_str()))
             row.updated_at = beijing_now_str()
             db.commit()
             db.refresh(row)
-            return self._dict(row)
+            return self._dict(row, groups)
 
     def delete(self, channel_id: int) -> dict[str, Any]:
         with portal.user_portal_service.Session() as db:
             row = db.get(ModelChannelModel, int(channel_id))
             if row is None:
                 raise ChannelError("渠道不存在")
+            db.execute(delete(ModelChannelGroupModel).where(ModelChannelGroupModel.channel_id == int(row.id)))
             db.delete(row)
             db.commit()
         return {"deleted": True, "id": int(channel_id)}

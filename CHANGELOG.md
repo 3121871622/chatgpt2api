@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.13] 2026-12-26 15:08 — 渠道分组（NewAPI 对齐，正式版）
+
+### Added — 渠道「分组」字段
+- 新增 `portal_model_channel_groups` 关联表（channel_id + group_code 唯一，自动建表）；`ModelChannelService` 列表/详情返回 `groups`，创建/更新支持 `groups`（默认 `["default"]`，至少选一个，删除清关联）。
+- 渠道编辑弹窗新增「渠道分组」多选（数据来自后台用户管理分组 `listUserGroups`），渠道列表显示分组。对照 [NewAPI 渠道管理](https://docs.newapi.ai/zh/docs/guide/feature-guide/admin/channel)：分组表示「可以使用该渠道的用户分组」。
+- 备注：本版先落渠道分组的数据结构与后台维护；按分组过滤模型/请求路由尚未接入，下一步沿 NewAPI 的 `channel.groups + models` 口径补齐。
+
+### Verification — 2.8.13
+- Edge 实测后台 `/admin/#/channels`：既有渠道 `id2 恐龙-字节绘画`（2 个模型）API 返回 `groups:["default"]`，列表显示「分组：default」；编辑弹窗「渠道分组」多选列出既有用户分组「默认分组 default」「绘画 huihua」，勾选状态正常；无 JS 异常/控制台错误。后端相关 30 passed、`tsc --noEmit`、`npm run build` 通过。
+- 部署：2026-12-26 15:10 CST `qingmeng-gpt:2.8.13`（`sha256:eb5df5afac1dd88658b766e1e9163da3c851c9acc5c1f0e474cd7e2ced731d91`），`/version=2.8.13`、healthy；DB 快照 `/root/qingmeng_before_293.sql.gz`（78,160,869B）；备份 tag `qingmeng/qingmeng-gpt:2.8.13-pre-210-20261226-071010`。
+
 ## [2.8.12] 2026-12-26 14:39 — 模型价格并入渠道模型（正式版）
 
 ### Fixed — 模型价格看不到渠道获取的模型

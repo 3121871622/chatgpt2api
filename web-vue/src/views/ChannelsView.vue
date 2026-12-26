@@ -85,6 +85,7 @@
                 {{ cap === 'text' ? '文本' : cap === 'image' ? '绘画' : '视频' }}
               </StateBadge>
             </div>
+            <p v-if="(channel.groups || []).length" class="mt-1 text-[11px] text-muted-foreground">分组：{{ (channel.groups || []).join('、') }}</p>
           </td>
           <td class="max-w-[18rem] py-3 pr-4 align-top"><p class="break-all font-mono text-[11px] text-muted-foreground">{{ channel.base_url || '未填写' }}</p></td>
           <td class="max-w-[18rem] py-3 pr-4 align-top">

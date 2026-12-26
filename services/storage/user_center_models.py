@@ -277,6 +277,18 @@ class ModelChannelModel(DatabaseBase):
     updated_at = Column(String(40), nullable=False, default="")
 
 
+class ModelChannelGroupModel(DatabaseBase):
+    __tablename__ = "portal_model_channel_groups"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "group_code", name="uq_portal_model_channel_group"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    channel_id = Column(Integer, nullable=False, index=True)
+    group_code = Column(String(64), nullable=False, default="default")
+    created_at = Column(String(40), nullable=False, default="")
+
+
 class UserWalletModel(DatabaseBase):
     __tablename__ = "portal_user_wallets"
 
