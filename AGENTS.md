@@ -14,6 +14,13 @@
 - **Version numbering (user policy, 2026-12-26)**: increment the patch digit
   for each update (`2.5.0 → 2.5.1 → … → 2.5.9`), and only then bump the
   minor (`2.5.9 → 2.6.0`). Do not jump minor on every release.
+- **Batch the release (user policy, 2026-12-26 later)**: do NOT bump the
+  version number for every small change. Finish the whole formal release
+  batch (implementation + tests + browser verification), then bump
+  `VERSION` / `pyproject.toml` / package versions / `CHANGELOG.md` heading
+  once. Keep pending work in the working tree, not in `CHANGELOG.md`; use
+  `docs/pending-release-notes.md` until the next version is cut. Do not
+  tag or deploy a half-finished batch.
 
 ## Changelog
 

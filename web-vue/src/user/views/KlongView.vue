@@ -37,6 +37,8 @@
                 <UiIcon :name="message.generating ? 'loader' : 'image'" :size="14" />{{ message.generating ? '生成中…' : (message.images?.length ? '再生成一张' : '生成图片') }}
               </button>
               <button type="button" class="up-btn up-btn--sm" @click="askChange(message)">让 Agent 修改</button>
+              <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(message.prompt)">复制提示词</button>
+              <button type="button" class="up-btn up-btn--sm" @click="editPrompt(message)">编辑提示词</button>
             </div>
             <div v-if="message.generating" class="up-klongmsg__wait"><UiIcon name="loader" :size="18" /><span>正在生成图片，通常需要几十秒…</span></div>
             <div v-else-if="message.error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ message.error }}</div></div>
@@ -293,6 +295,24 @@ async function generate(message: KlongMessage): Promise<void> {
 function askChange(message: KlongMessage): void {
   draft.value = `请帮我修改上一轮画面：${message.prompt || message.content}\n\n我的修改要求：`
   document.getElementById('klong-input')?.focus()
+}
+async function copyPrompt(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text)
+    toastSuccess('已复制提示词')
+  } catch {
+    error.value = '复制失败，请手动选中提示词复制'
+  }
+}
+function editPrompt(message: KlongMessage): void {
+  const value = window.prompt('编辑提示词', message.prompt)
+  if (value === null) return
+  const next = value.trim().slice(0, 50000)
+  if (!next) { error.value = '提示词不能为空'; return }
+  message.prompt = next
+  error.value = ''
+  save()
+  toastSuccess('提示词已更新，点「生成图片」才会扣费')
 }
 
 function clearChat(): void {

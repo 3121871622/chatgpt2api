@@ -150,6 +150,7 @@
             </div>
             <p class="up-canvasnode__prompt">{{ round.prompt }}</p>
             <p class="up-canvasnode__meta">{{ round.model }}<template v-if="round.size"> · {{ round.size }}</template> · {{ round.n }} 张</p>
+            <p v-if="round.parentId" class="up-canvasnode__linkmeta">来自上游节点 <button type="button" class="up-linkbtn" @click.stop="unlinkParent(round)">断开来源</button></p>
             <div v-if="round.status === 'running'" class="up-canvasnode__wait"><UiIcon name="loader" :size="18" /><span>正在生成，通常需要几十秒…</span></div>
             <div v-else-if="round.status === 'error'" class="up-alert up-alert--warning" role="alert">
               <UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ round.error }}</div>
@@ -593,6 +594,12 @@ async function createRound(): Promise<void> {
 function removeRound(idValue: string): void {
   rounds.value = rounds.value.filter((r) => r.id !== idValue)
   saveState()
+}
+function unlinkParent(round: CanvasRound): void {
+  if (!round.parentId) return
+  round.parentId = ''
+  saveState()
+  toastSuccess('已断开该节点的上游来源')
 }
 
 function newCanvas(): void {
@@ -1045,6 +1052,7 @@ onBeforeUnmount(() => {
 .up-canvasnode__del { border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
 .up-canvasnode__prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; max-height: 158px; overflow: auto; }
 .up-canvasnode__meta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-canvasnode__linkmeta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .up-canvasnode__ref { position: relative; width: 92px; height: 92px; flex: none; }
 .up-canvasnode__ref img { width: 100%; height: 100%; object-fit: cover; border-radius: 7px; display: block; }
 .up-canvasnode__ref span { position: absolute; left: 5px; bottom: 5px; border-radius: 4px; background: hsl(var(--background) / 0.85); color: hsl(var(--foreground)); padding: 1px 5px; font-size: 10px; }
