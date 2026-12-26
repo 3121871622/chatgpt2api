@@ -19,6 +19,7 @@
       </select>
       <button type="button" class="up-btn up-btn--sm" @click="newProject"><UiIcon name="plus" :size="13" />新建</button>
       <button type="button" class="up-btn up-btn--sm" @click="renameProject">重命名</button>
+      <button type="button" class="up-btn up-btn--sm" @click="duplicateProject">复制</button>
       <button type="button" class="up-btn up-btn--sm" :disabled="projects.length <= 1" @click="deleteProject">删除</button>
     </div>
 
@@ -479,6 +480,27 @@ function renameProject(): void {
   current.name = name
   saveState()
   toastSuccess(`画布已重命名为「${name}」`)
+}
+function duplicateProject(): void {
+  const current = projects.value.find((item) => item.id === activeProjectId.value)
+  if (!current) return
+  if (rounds.value.some((round) => round.status === 'running')) { toastError('有节点正在生成，完成后再复制画布'); return }
+  saveState()
+  const base = current.name.replace(/ 副本( \d+)?$/, '')
+  let name = `${base} 副本`
+  let number = 2
+  while (projects.value.some((item) => item.name === name)) name = `${base} 副本 ${number++}`
+  const copy: CanvasProject = {
+    id: id(), name, rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value.slice(-24)),
+    background: background.value, updatedAt: Date.now(),
+  }
+  projects.value.push(copy)
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  activeProjectId.value = copy.id
+  initHistory()
+  saveState()
+  toastSuccess(`已复制为「${name}」`)
+  void nextTick(syncViewport)
 }
 function deleteProject(): void {
   if (projects.value.length <= 1) { toastError('至少保留一个画布'); return }
