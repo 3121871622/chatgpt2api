@@ -776,8 +776,12 @@ export const userCenterAdminApi = {
     return extractItems<AdminModelPrice>(payload)
   },
 
-  saveModelPrice(model: string, payload: AdminModelPricePayload) {
-    return apiClient.put<never, unknown>(`/api/admin/model-prices/${encodeURIComponent(model)}`, payload)
+  async saveModelPrice(model: string, payload: AdminModelPricePayload): Promise<AdminModelPrice> {
+    const response = await apiClient.put<never, unknown>(
+      `/api/admin/model-prices/${encodeURIComponent(model)}`, payload,
+    )
+    const record = asRecord(response) ?? {}
+    return (asRecord(record.item) ?? record) as unknown as AdminModelPrice
   },
 
   seedDefaultModelPrices() {
@@ -943,6 +947,11 @@ export const userCenterAdminApi = {
 
   async getModelProfile(model: string): Promise<AdminModelProfile> {
     return apiClient.get<never, AdminModelProfile>(`/api/admin/model-profiles/${encodeURIComponent(model)}`)
+  },
+
+  async listModelProfiles(): Promise<AdminModelProfile[]> {
+    const payload = await apiClient.get<never, unknown>('/api/admin/model-profiles')
+    return extractItems<AdminModelProfile>(payload)
   },
 
   saveModelProfile(model: string, payload: Partial<AdminModelProfilePayload>): Promise<AdminModelProfile> {

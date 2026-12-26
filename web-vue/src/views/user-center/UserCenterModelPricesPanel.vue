@@ -3,17 +3,20 @@
     <PanelHeader title="模型价格" align="start">
       <template #copy>
         <p class="mt-1 max-w-5xl text-xs leading-5 text-muted-foreground">
-          单价按「元」填写，后台按「分」保存：0.1 元 = 10 分。token 按每 1M tokens 计费，图片按张、视频按个或按秒。
-          修改后点击右上角「保存全部更改」统一保存（每行也可单独保存）；模型介绍和价格逐项维护。
-        </p>
-        <p class="mt-1 text-[11px] text-muted-foreground">
-          模型目录 {{ rows.length }} 个（渠道模型 {{ channelModels.length }} 个） · 已定价 {{ prices.length }} 个 · 未定价 {{ unpricedCount }} 个
-        </p>
-        <p class="mt-1 text-[11px] text-muted-foreground">
-          「上架」控制模型是否在用户端模型广场展示并允许调用：下架后隐藏且请求会被拒绝。每行操作列的「立即上架 / 立即下架」可一键切换；也可勾选「上架」后点保存。每行的「模型资料」可编辑显示名称、厂商、标签、说明、请求参数和 API 请求示例。
+          以「元」填写、后台按「分」保存（0.1 元 = 10 分）：token 按每 1M tokens，图片按张，视频按个或按秒。
+          用户端结算时叠加分组倍率与特殊倍率（本页只读）；「模型资料」用于展示信息，「上架」控制用户端可见与可调用。
         </p>
       </template>
       <template #actions>
+        <StateBadge v-if="dirtyCount > 0" tone="warning" size="xs" shape="rounded">待保存 {{ dirtyCount }}</StateBadge>
+        <Button
+          size="sm"
+          variant="outline"
+          :aria-expanded="sourceInfoOpen"
+          @click="sourceInfoOpen = !sourceInfoOpen"
+        >
+          价格来源与同步
+        </Button>
         <Button
           size="sm"
           variant="outline"
@@ -34,6 +37,17 @@
       </template>
     </PanelHeader>
 
+    <CalloutBox v-if="sourceInfoOpen" tone="info" size="sm">
+      <div class="space-y-1 text-xs leading-5">
+        <p class="font-medium text-foreground">价格来源与同步</p>
+        <p>· 价格来源：后台模型价格表，由本页逐项维护并保存；用户端结算时在此基础上叠加分组倍率与特殊倍率。</p>
+        <p>· 自动同步：当前未接入外部价格同步接口（如 NewAPI 价格同步），本页不会自动拉取或覆盖价格。</p>
+        <p>· 渠道模型：仅补充模型目录与能力信息，不会自动写入价格；未定价模型需在此手动填写并保存。</p>
+        <p>· 模型资料与备注：用于用户端展示；上架状态决定模型是否在用户端可见并可调用。</p>
+        <p>· 最近保存：{{ latestUpdatedLabel }}。</p>
+      </div>
+    </CalloutBox>
+
     <CalloutBox v-if="error" tone="error" size="sm">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="min-w-0 break-words">{{ error }}</span>
@@ -49,23 +63,99 @@
     </CalloutBox>
 
     <CalloutBox v-if="catalogError" tone="warning" size="sm">
-      模型目录加载失败：{{ catalogError }}。当前仅展示已配置价格的模型，请刷新后重试。
+      目录 / 渠道数据加载不完整：{{ catalogError }}。请刷新后重试。
     </CalloutBox>
 
-    <div class="flex flex-wrap items-center gap-2">
-      <Input v-model="modelQuery" block root-class="min-w-[15rem] flex-1 sm:max-w-xs" placeholder="搜索模型名或备注" aria-label="搜索模型" />
-      <select v-model="unitFilter" class="h-10 rounded-lg border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary" aria-label="计价单位筛选">
-        <option value="all">全部计价单位</option>
-        <option v-for="option in PRICE_UNIT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
-      </select>
-      <select v-model="priceStateFilter" class="h-10 rounded-lg border border-border bg-card px-3 text-sm text-foreground outline-none focus:border-primary" aria-label="定价状态筛选">
-        <option value="all">全部状态</option>
-        <option value="priced">已定价</option>
-        <option value="unpriced">未定价</option>
-        <option value="enabled">已上架</option>
-        <option value="disabled">已下架</option>
-      </select>
-      <span class="text-xs text-muted-foreground">显示 {{ visibleRows.length }} / {{ rows.length }} 个模型</span>
+    <CalloutBox v-if="metaError" tone="warning" size="sm">{{ metaError }}</CalloutBox>
+
+    <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div class="rounded-xl border border-border bg-card px-4 py-3">
+        <p class="text-[11px] text-muted-foreground">模型目录</p>
+        <p class="mt-1 font-mono text-lg font-semibold text-foreground">
+          {{ rows.length }}<span class="ml-1 text-xs font-normal text-muted-foreground">个</span>
+        </p>
+        <p class="mt-1 text-[11px] text-muted-foreground">已定价 {{ pricedCount }} · 未定价 {{ unpricedCount }} · 渠道模型 {{ channelModels.length }}</p>
+      </div>
+      <div class="rounded-xl border border-border bg-card px-4 py-3">
+        <p class="text-[11px] text-muted-foreground">已上架</p>
+        <p class="mt-1 font-mono text-lg font-semibold text-foreground">
+          {{ listedCount }}<span class="ml-1 text-xs font-normal text-muted-foreground">个</span>
+        </p>
+        <p class="mt-1 text-[11px] text-muted-foreground">已下架 {{ unlistedCount }} 个 · 上架后才对用户端开放</p>
+      </div>
+      <div class="rounded-xl border border-border bg-card px-4 py-3">
+        <p class="text-[11px] text-muted-foreground">模型供应商</p>
+        <p class="mt-1 font-mono text-lg font-semibold text-foreground">
+          {{ vendorOptions.length }}<span class="ml-1 text-xs font-normal text-muted-foreground">个</span>
+        </p>
+        <p class="mt-1 text-[11px] text-muted-foreground">含「站点模型」分组 · 可按供应商筛选</p>
+      </div>
+      <div class="rounded-xl border border-border bg-card px-4 py-3">
+        <p class="text-[11px] text-muted-foreground">模型资料</p>
+        <p class="mt-1 font-mono text-lg font-semibold text-foreground">
+          {{ profiles.length }}<span class="ml-1 text-xs font-normal text-muted-foreground">份</span>
+        </p>
+        <p class="mt-1 text-[11px] text-muted-foreground">已保存的展示资料覆盖 · 每行可编辑</p>
+      </div>
+    </div>
+
+    <div class="space-y-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <Input
+          v-model="modelQuery"
+          block
+          root-class="min-w-[15rem] flex-1 sm:max-w-[18rem]"
+          placeholder="搜索模型 ID、显示名、厂商、标签或备注"
+          aria-label="搜索模型"
+        />
+        <select
+          v-model="vendorFilter"
+          class="h-9 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
+          aria-label="供应商筛选"
+        >
+          <option value="all">全部供应商</option>
+          <option v-for="option in vendorOptions" :key="option.name" :value="option.name">
+            {{ option.name }}（{{ option.count }}）
+          </option>
+        </select>
+        <select
+          v-model="groupFilter"
+          class="h-9 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
+          aria-label="用户分组筛选"
+          title="按用户分组的可见模型（allowed_models）筛选；留空表示全部模型"
+        >
+          <option value="all">全部用户分组</option>
+          <option v-for="group in groups" :key="group.id" :value="String(group.id)">
+            {{ group.name || group.code }} · {{ formatMultiplier(group.multiplier_bp) }}
+          </option>
+        </select>
+        <select
+          v-model="unitFilter"
+          class="h-9 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
+          aria-label="计价单位筛选"
+        >
+          <option value="all">全部计价单位</option>
+          <option v-for="option in PRICE_UNIT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+        </select>
+        <select
+          v-model="statusFilter"
+          class="h-9 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
+          aria-label="状态筛选"
+        >
+          <option value="all">全部状态</option>
+          <option value="listed">已上架</option>
+          <option value="unlisted">已下架</option>
+          <option value="priced">已定价</option>
+          <option value="unpriced">未定价</option>
+          <option value="dirty">待保存</option>
+        </select>
+        <Button v-if="filtersActive" size="xs" variant="outline" @click="clearFilters">清除筛选</Button>
+      </div>
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-muted-foreground">
+        <span>显示 {{ visibleRows.length }} / {{ rows.length }} 个模型</span>
+        <span v-if="selectedGroup">· 分组「{{ selectedGroup.name || selectedGroup.code }}」可见的模型</span>
+        <span>· 分组倍率只读（{{ groups.length }} 个分组 · {{ specialRates.length }} 条特殊倍率）</span>
+      </div>
     </div>
 
     <TableShell
@@ -73,49 +163,69 @@
       hover-rows
       sticky-header
       scroll-mode="page"
-      scroll-class="max-h-[min(36rem,62dvh)] overflow-y-auto"
+      scroll-class="max-h-[min(42rem,66dvh)] overflow-y-auto"
       :loading="loading && rows.length === 0"
       loading-title="正在加载模型价格"
-      loading-description="读取模型价格表与当前模型目录。"
+      loading-description="读取模型目录、价格表、供应商与分组倍率。"
       :show-empty="!loading && visibleRows.length === 0"
       :empty-colspan="5"
       :empty-title="error ? '模型价格加载失败' : (rows.length ? '没有匹配的模型' : '暂无模型价格')"
-      :empty-description="error || (rows.length ? '调整搜索关键词或筛选条件后再试。' : '点击右上角「刷新」重新读取模型目录后再试。')"
-      table-class="w-full min-w-[980px] text-left text-sm"
+      :empty-description="error || (rows.length ? '调整搜索关键词或筛选条件后再试。' : '点击右上角「刷新」读取模型目录与渠道模型。')"
+      table-class="w-full min-w-[1120px] table-fixed text-left text-sm"
       head-class="normal-case tracking-normal"
     >
+      <template #colgroup>
+        <col class="w-[31%]" />
+        <col class="w-[23%]" />
+        <col class="w-[20%]" />
+        <col class="w-[12%]" />
+        <col class="w-[14%]" />
+      </template>
       <template #head>
         <tr>
-          <th class="py-3 pl-4 pr-4">模型</th>
-          <th class="py-3 pr-4">计价单位</th>
-          <th class="py-3 pr-4">单价（元）与售价</th>
+          <th class="py-3 pl-4 pr-4">模型 / 厂商能力</th>
+          <th class="py-3 pr-4">基础价 / 计价单位</th>
+          <th class="py-3 pr-4" title="分组基础倍率 × 该模型特殊倍率（只读）">分组倍率（只读）</th>
           <th class="py-3 pr-4">上架</th>
           <th class="py-3 pl-4 pr-4 text-right">操作</th>
         </tr>
       </template>
 
-      <tr v-for="row in visibleRows" :key="row.model" class="border-t border-border">
+      <tr v-for="row in visibleRows" :key="row.model" class="border-t border-border align-top">
         <td class="py-3 pl-4 pr-4 align-top">
-          <div class="flex flex-wrap items-center gap-2">
-            <p class="break-all font-mono text-xs font-medium text-foreground">{{ row.model }}</p>
-            <StateBadge v-if="channelModels.includes(row.model)" tone="info" size="xs" shape="rounded">渠道模型</StateBadge>
-            <StateBadge v-if="!row.saved" tone="warning" size="xs" shape="rounded">未定价</StateBadge>
-            <StateBadge v-else-if="rowDirty(row)" tone="info" size="xs" shape="rounded">未保存修改</StateBadge>
+          <div class="flex items-start gap-2.5">
+            <ProviderIcon :icon="vendorIconFor(row.model)" :name="vendorNameFor(row.model)" :size="28" class="mt-0.5 shrink-0" />
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <p class="break-words text-sm font-medium text-foreground">{{ displayNameFor(row.model) }}</p>
+                <StateBadge v-if="channelModels.includes(row.model)" tone="info" size="xs" shape="rounded">渠道模型</StateBadge>
+                <StateBadge v-if="!row.saved" tone="warning" size="xs" shape="rounded">未定价</StateBadge>
+                <StateBadge v-else-if="rowDirty(row)" tone="info" size="xs" shape="rounded">未保存</StateBadge>
+              </div>
+              <p class="mt-0.5 break-all font-mono text-[11px] text-muted-foreground">{{ row.model }}</p>
+              <p class="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] text-muted-foreground">
+                <span class="font-medium text-foreground/75">{{ vendorNameFor(row.model) }}</span>
+                <template v-if="kindLabelFor(row.model)"><span>·</span><span>{{ kindLabelFor(row.model) }}</span></template>
+                <template v-for="capability in capabilitiesFor(row.model)" :key="capability">
+                  <span>·</span><span>{{ capabilityLabel(capability) }}</span>
+                </template>
+              </p>
+              <div v-if="profileTagsFor(row.model).length" class="mt-1 flex flex-wrap items-center gap-1">
+                <span
+                  v-for="tag in profileTagsFor(row.model).slice(0, 3)"
+                  :key="tag"
+                  class="rounded-md bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground"
+                >{{ tag }}</span>
+                <span v-if="profileTagsFor(row.model).length > 3" class="text-[10px] text-muted-foreground">
+                  +{{ profileTagsFor(row.model).length - 3 }}
+                </span>
+              </div>
+            </div>
           </div>
-          <p v-if="row.saved?.note" class="mt-1 break-words text-[11px] text-muted-foreground">{{ row.saved.note }}</p>
         </td>
+
         <td class="py-3 pr-4 align-top">
-          <select
-            v-model="row.draft.unit"
-            class="h-10 min-w-[8.5rem] rounded-lg border border-border bg-card px-2 text-sm text-foreground outline-none focus:border-primary"
-            :disabled="savingAll || savingModel === row.model"
-            :aria-label="`${row.model} 计价单位`"
-          >
-            <option v-for="option in PRICE_UNIT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
-          </select>
-        </td>
-        <td class="py-3 pr-4 align-top">
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-1.5">
             <Input
               v-model="row.draft.priceYuan"
               type="number"
@@ -127,32 +237,82 @@
             />
             <span class="text-xs text-muted-foreground">元</span>
           </div>
-          <p class="mt-1 text-[11px] text-muted-foreground">{{ draftPriceLabel(row) }}</p>
-        </td>
-        <td class="py-3 pr-4 align-top">
-          <Checkbox
-            :model-value="row.draft.enabled"
+          <select
+            v-model="row.draft.unit"
+            class="mt-1.5 h-8 w-full min-w-[8rem] rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary"
             :disabled="savingAll || savingModel === row.model"
-            :aria-label="`${row.model} 上架`"
-            @update:model-value="row.draft.enabled = $event"
+            :aria-label="`${row.model} 计价单位`"
           >
-            上架
-          </Checkbox>
+            <option v-for="option in PRICE_UNIT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option>
+          </select>
+          <p class="mt-1 text-[11px] text-muted-foreground">{{ draftPriceLabel(row) }}</p>
+          <Input
+            v-model="row.draft.note"
+            block
+            size="sm"
+            maxlength="240"
+            placeholder="备注（可选）"
+            root-class="mt-1.5 text-[11px]"
+            :disabled="savingAll || savingModel === row.model"
+            :aria-label="`${row.model} 备注`"
+          />
         </td>
-        <td class="py-3 pl-4 pr-4 align-top">
-          <div class="flex flex-wrap justify-end gap-1.5">
-            <Button size="xs" variant="outline" :disabled="savingAll || savingModel === row.model" @click="openProfile(row.model)">
-              模型资料
-            </Button>
+
+        <td class="py-3 pr-4 align-top">
+          <div v-if="groupRateRows(row.model).length" class="flex flex-wrap gap-1">
+            <StateBadge
+              v-for="rate in groupRateRows(row.model).slice(0, 3)"
+              :key="rate.groupId"
+              :tone="rate.hasSpecial ? 'warning' : 'muted'"
+              size="xs"
+              shape="rounded"
+              :title="rateTitle(rate)"
+            >
+              {{ rate.groupName }} {{ formatMultiplier(rate.effectiveBp) }}{{ rate.hasSpecial ? ' · 特' : '' }}
+            </StateBadge>
+            <span
+              v-if="groupRateRows(row.model).length > 3"
+              class="text-[10px] text-muted-foreground"
+              :title="groupRatesTitle(row.model)"
+            >+{{ groupRateRows(row.model).length - 3 }} 个分组</span>
+          </div>
+          <span v-else class="text-[11px] text-muted-foreground">暂无分组</span>
+        </td>
+
+        <td class="py-3 pr-4 align-top">
+          <div class="flex flex-col items-start gap-1.5">
+            <Checkbox
+              :model-value="row.draft.enabled"
+              :disabled="savingAll || savingModel === row.model"
+              :aria-label="`${row.model} 上架`"
+              @update:model-value="row.draft.enabled = $event"
+            >
+              上架
+            </Checkbox>
             <Button
               v-if="row.saved"
               size="xs"
               variant="outline"
               :disabled="savingAll || savingModel === row.model || rowDirty(row)"
-              :title="rowDirty(row) ? '请先保存当前价格修改，再切换上架状态' : '立即切换上架/下架'"
+              :title="rowDirty(row) ? '请先保存当前修改，再切换上架状态' : '立即切换上架/下架'"
               @click="toggleListing(row)"
             >
               {{ row.saved.enabled === false ? '立即上架' : '立即下架' }}
+            </Button>
+            <span v-else class="text-[10px] text-muted-foreground">保存后生效</span>
+          </div>
+        </td>
+
+        <td class="py-3 pl-4 pr-4 align-top">
+          <div class="flex flex-wrap justify-end gap-1.5">
+            <Button
+              size="xs"
+              variant="outline"
+              :disabled="savingAll || savingModel === row.model"
+              title="编辑显示名称、厂商、标签、简介、请求参数与请求示例"
+              @click="openProfile(row.model)"
+            >
+              模型资料
             </Button>
             <Button
               size="xs"
@@ -178,7 +338,7 @@
       <template #footer>
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
           <span>单位说明：1M tokens = 每 1M tokens 的单价；张 = 每张图片；个视频 = 每个视频；秒视频 = 每秒视频。</span>
-          <span>列表可滚动 · 共 {{ rows.length }} 个模型</span>
+          <span>列表可滚动 · 显示 {{ visibleRows.length }} / {{ rows.length }} 个模型</span>
         </div>
         <div
           v-if="dirtyCount > 0"
@@ -204,10 +364,19 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Button, CalloutBox, Checkbox, Input, TableShell } from 'nanocat-ui'
-import type { AdminModelPrice, PriceUnit } from '@/api/userCenterAdmin'
+import type {
+  AdminGroupSpecialRate,
+  AdminModelChannel,
+  AdminModelPrice,
+  AdminModelProfile,
+  AdminModelVendor,
+  AdminUserGroup,
+  PriceUnit,
+} from '@/api/userCenterAdmin'
 import { userCenterAdminApi } from '@/api/userCenterAdmin'
 import PanelHeader from '@/components/ai/PanelHeader.vue'
 import StateBadge from '@/components/ai/StateBadge.vue'
+import ProviderIcon from '@/user/components/ProviderIcon.vue'
 import ModelProfileEditorModal from '@/views/user-center/ModelProfileEditorModal.vue'
 import { useToast } from '@/composables/useToast'
 import { errorMessage } from '@/lib/errorMessage'
@@ -215,7 +384,10 @@ import {
   PRICE_UNIT_OPTIONS,
   autoPriceUnit,
   centsToYuanInput,
+  formatDateTime,
+  formatMultiplier,
   formatPriceYuan,
+  normalizeAllowedModels,
   parseYuanToCents,
   priceUnitOption,
 } from '@/views/user-center/userCenterFormat'
@@ -233,28 +405,106 @@ interface PriceRow {
   draft: PriceDraft
 }
 
+interface GroupRateRow {
+  groupId: number
+  groupName: string
+  baseBp: number
+  specialBp: number
+  effectiveBp: number
+  hasSpecial: boolean
+}
+
+const KIND_LABELS: Record<string, string> = {
+  chat: '对话',
+  image: '图像',
+  video: '视频',
+  embedding: '嵌入',
+  audio: '音频',
+  other: '其他',
+}
+
+const CAPABILITY_LABELS: Record<string, string> = {
+  text: '文本',
+  chat: '对话',
+  image: '图像',
+  video: '视频',
+  audio: '音频',
+  embedding: '嵌入',
+}
+
 const toast = useToast()
 
 const prices = ref<AdminModelPrice[]>([])
 const catalogModels = ref<string[]>([])
 const catalogImageModels = ref<string[]>([])
-const channelModels = ref<string[]>([])
+const channels = ref<AdminModelChannel[]>([])
+const vendors = ref<AdminModelVendor[]>([])
+const profiles = ref<AdminModelProfile[]>([])
+const groups = ref<AdminUserGroup[]>([])
+const specialRates = ref<AdminGroupSpecialRate[]>([])
 const drafts = reactive<Record<string, PriceDraft>>({})
 const loading = ref(false)
 const error = ref('')
 const catalogError = ref('')
+const metaError = ref('')
 const savingModel = ref('')
 const savingAll = ref(false)
+const sourceInfoOpen = ref(false)
 const profileEditorOpen = ref(false)
 const profileEditorModel = ref('')
 const modelQuery = ref('')
+const vendorFilter = ref('all')
+const groupFilter = ref('all')
 const unitFilter = ref('all')
-const priceStateFilter = ref('all')
+const statusFilter = ref('all')
+
+const channelModels = computed(() => Array.from(new Set(
+  channels.value.flatMap(channel => channel.models || []),
+)))
+
+const capabilityByModel = computed(() => {
+  const map = new Map<string, string[]>()
+  for (const channel of channels.value) {
+    for (const model of channel.models || []) {
+      const existing = map.get(model) || []
+      for (const capability of channel.capabilities || []) {
+        if (!existing.includes(capability)) existing.push(capability)
+      }
+      map.set(model, existing)
+    }
+  }
+  return map
+})
+
+const imageModelNames = computed(() => {
+  const names = new Set<string>(catalogImageModels.value)
+  for (const channel of channels.value) {
+    const capabilities = channel.capabilities || []
+    if (!capabilities.includes('image') || capabilities.includes('text') || capabilities.includes('video')) continue
+    for (const model of channel.models || []) names.add(model)
+  }
+  return names
+})
+
+const profilesByModel = computed(() => new Map(profiles.value.map(profile => [profile.model, profile])))
+
+const vendorByModel = computed(() => {
+  const map = new Map<string, string>()
+  for (const vendor of vendors.value) {
+    for (const model of vendor.models || []) map.set(model, vendor.name)
+  }
+  return map
+})
+
+const vendorByName = computed(() => new Map(vendors.value.map(vendor => [vendor.name, vendor])))
 
 const rows = computed<PriceRow[]>(() => {
   const byModel = new Map(prices.value.map(item => [item.model, item]))
   const names: string[] = []
   for (const model of catalogModels.value) {
+    if (model && !names.includes(model)) names.push(model)
+  }
+  for (const model of channelModels.value) {
     if (model && !names.includes(model)) names.push(model)
   }
   for (const item of prices.value) {
@@ -267,22 +517,10 @@ const rows = computed<PriceRow[]>(() => {
   })
 })
 
-const visibleRows = computed<PriceRow[]>(() => {
-  const query = modelQuery.value.trim().toLowerCase()
-  return rows.value.filter((row) => {
-    if (query && !row.model.toLowerCase().includes(query) && !(row.saved?.note || '').toLowerCase().includes(query)) {
-      return false
-    }
-    if (unitFilter.value !== 'all' && row.draft.unit !== unitFilter.value) return false
-    if (priceStateFilter.value === 'priced' && row.saved === null) return false
-    if (priceStateFilter.value === 'unpriced' && row.saved !== null) return false
-    if (priceStateFilter.value === 'enabled' && row.draft.enabled === false) return false
-    if (priceStateFilter.value === 'disabled' && row.draft.enabled !== false) return false
-    return true
-  })
-})
-
+const pricedCount = computed(() => rows.value.filter(row => row.saved !== null).length)
 const unpricedCount = computed(() => rows.value.filter(row => row.saved === null).length)
+const listedCount = computed(() => rows.value.filter(row => row.saved && row.saved.enabled !== false).length)
+const unlistedCount = computed(() => rows.value.filter(row => row.saved && row.saved.enabled === false).length)
 const dirtyCount = computed(() => rows.value.filter(row => rowDirty(row)).length)
 const saveAllDisabled = computed(() => (
   dirtyCount.value === 0
@@ -291,13 +529,174 @@ const saveAllDisabled = computed(() => (
   || Boolean(savingModel.value)
 ))
 
+const selectedGroup = computed(() => (
+  groups.value.find(group => String(group.id) === groupFilter.value) ?? null
+))
+
+const vendorOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const row of rows.value) {
+    const name = vendorNameFor(row.model)
+    counts.set(name, (counts.get(name) || 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => {
+      if (a.name === '站点模型' && b.name !== '站点模型') return 1
+      if (b.name === '站点模型' && a.name !== '站点模型') return -1
+      return b.count - a.count || a.name.localeCompare(b.name)
+    })
+})
+
+const filtersActive = computed(() => (
+  modelQuery.value.trim() !== ''
+  || vendorFilter.value !== 'all'
+  || groupFilter.value !== 'all'
+  || unitFilter.value !== 'all'
+  || statusFilter.value !== 'all'
+))
+
+const groupRatesByModel = computed(() => {
+  const special = new Map<string, number>()
+  for (const rate of specialRates.value) {
+    special.set(`${rate.group_id}::${rate.model}`, Number(rate.multiplier_bp ?? 10000))
+  }
+  const map = new Map<string, GroupRateRow[]>()
+  for (const row of rows.value) {
+    map.set(row.model, groups.value.map((group) => {
+      const baseBp = Number(group.multiplier_bp ?? 10000)
+      const specialBp = special.get(`${group.id}::${row.model}`) ?? 10000
+      return {
+        groupId: group.id,
+        groupName: group.name || group.code || `分组 #${group.id}`,
+        baseBp,
+        specialBp,
+        effectiveBp: Math.round(baseBp * specialBp / 10000),
+        hasSpecial: specialBp !== 10000,
+      }
+    }))
+  }
+  return map
+})
+
+const visibleRows = computed<PriceRow[]>(() => {
+  const query = modelQuery.value.trim().toLowerCase()
+  const vendor = vendorFilter.value
+  const group = selectedGroup.value
+  const unit = unitFilter.value
+  const status = statusFilter.value
+  return rows.value.filter((row) => {
+    if (vendor !== 'all' && vendorNameFor(row.model) !== vendor) return false
+    if (group && !groupAllowsModel(group, row.model)) return false
+    if (unit !== 'all' && row.draft.unit !== unit) return false
+    if (status === 'listed' && !(row.saved && row.saved.enabled !== false)) return false
+    if (status === 'unlisted' && !(row.saved && row.saved.enabled === false)) return false
+    if (status === 'priced' && row.saved === null) return false
+    if (status === 'unpriced' && row.saved !== null) return false
+    if (status === 'dirty' && !rowDirty(row)) return false
+    if (query) {
+      const profile = profilesByModel.value.get(row.model)
+      const haystack = [
+        row.model,
+        profile?.display_name || '',
+        vendorNameFor(row.model),
+        profile?.kind || '',
+        (profile?.tags || []).join(' '),
+        profile?.description || '',
+        row.saved?.note || '',
+      ].join(' ').toLowerCase()
+      if (!haystack.includes(query)) return false
+    }
+    return true
+  })
+})
+
+const latestUpdatedLabel = computed(() => {
+  let latest = ''
+  let latestTime = -1
+  for (const price of prices.value) {
+    const time = new Date(price.updated_at || '').getTime()
+    if (Number.isFinite(time) && time > latestTime) {
+      latest = price.updated_at || ''
+      latestTime = time
+    }
+  }
+  return latest ? formatDateTime(latest) : '—'
+})
+
+function displayNameFor(model: string): string {
+  return profilesByModel.value.get(model)?.display_name || model
+}
+
+function vendorNameFor(model: string): string {
+  return profilesByModel.value.get(model)?.vendor?.trim() || vendorByModel.value.get(model) || '站点模型'
+}
+
+function vendorIconFor(model: string): string {
+  return vendorByName.value.get(vendorNameFor(model))?.icon || ''
+}
+
+function kindLabelFor(model: string): string {
+  const kind = profilesByModel.value.get(model)?.kind || ''
+  if (!kind) return ''
+  return KIND_LABELS[kind] || kind
+}
+
+function capabilitiesFor(model: string): string[] {
+  return capabilityByModel.value.get(model) || []
+}
+
+function capabilityLabel(capability: string): string {
+  return CAPABILITY_LABELS[String(capability || '').toLowerCase()] || String(capability || '')
+}
+
+function profileTagsFor(model: string): string[] {
+  return profilesByModel.value.get(model)?.tags || []
+}
+
+function groupRateRows(model: string): GroupRateRow[] {
+  return groupRatesByModel.value.get(model) || []
+}
+
+function rateTitle(rate: GroupRateRow): string {
+  const base = `基础倍率 ${formatMultiplier(rate.baseBp)}`
+  if (!rate.hasSpecial) return base
+  return `${base} × 特殊倍率 ${formatMultiplier(rate.specialBp)} = ${formatMultiplier(rate.effectiveBp)}`
+}
+
+function groupRatesTitle(model: string): string {
+  return groupRateRows(model)
+    .map(rate => `${rate.groupName} ${formatMultiplier(rate.effectiveBp)}${rate.hasSpecial ? `（特殊 ${formatMultiplier(rate.specialBp)}）` : ''}`)
+    .join('；')
+}
+
+function groupAllowsModel(group: AdminUserGroup, model: string): boolean {
+  const allowed = normalizeAllowedModels(group.allowed_models)
+  if (allowed.length === 0) return true
+  return allowed.some((pattern) => {
+    if (pattern === '*' || pattern === model) return true
+    return pattern.endsWith('*') && model.startsWith(pattern.slice(0, -1))
+  })
+}
+
+function clearFilters(): void {
+  modelQuery.value = ''
+  vendorFilter.value = 'all'
+  groupFilter.value = 'all'
+  unitFilter.value = 'all'
+  statusFilter.value = 'all'
+}
+
 function openProfile(model: string): void {
   profileEditorModel.value = model
   profileEditorOpen.value = true
 }
 
-function onProfileSaved(): void {
+function onProfileSaved(detail: AdminModelProfile): void {
   profileEditorOpen.value = false
+  const index = profiles.value.findIndex(profile => profile.model === detail.model)
+  if (index >= 0) profiles.value.splice(index, 1, detail)
+  else profiles.value.push(detail)
 }
 
 function defaultDraft(model: string, saved: AdminModelPrice | null): PriceDraft {
@@ -310,7 +709,7 @@ function defaultDraft(model: string, saved: AdminModelPrice | null): PriceDraft 
     }
   }
   return {
-    unit: autoPriceUnit(model, catalogImageModels.value.includes(model)),
+    unit: autoPriceUnit(model, imageModelNames.value.has(model)),
     priceYuan: '0.1',
     enabled: true,
     note: '',
@@ -365,7 +764,12 @@ function resetPrice(row: PriceRow) {
   drafts[row.model] = draftFromServer(row.model, row.saved)
 }
 
-function applySavedPrice(model: string, draft: PriceDraft, cents: number): AdminModelPrice {
+function applySavedPrice(
+  model: string,
+  draft: PriceDraft,
+  cents: number,
+  updatedAt?: string,
+): AdminModelPrice {
   const existing = prices.value.find(item => item.model === model)
   const saved: AdminModelPrice = {
     model,
@@ -373,7 +777,7 @@ function applySavedPrice(model: string, draft: PriceDraft, cents: number): Admin
     price_cents: cents,
     enabled: draft.enabled,
     note: draft.note,
-    updated_at: existing?.updated_at,
+    updated_at: updatedAt || existing?.updated_at,
   }
   const index = prices.value.findIndex(item => item.model === model)
   if (index >= 0) prices.value.splice(index, 1, saved)
@@ -383,59 +787,96 @@ function applySavedPrice(model: string, draft: PriceDraft, cents: number): Admin
 }
 
 async function persistPrice(model: string, draft: PriceDraft, cents: number): Promise<AdminModelPrice> {
-  await userCenterAdminApi.saveModelPrice(model, {
+  const saved = await userCenterAdminApi.saveModelPrice(model, {
     unit: draft.unit,
     price_cents: cents,
     enabled: draft.enabled,
     note: draft.note,
   })
-  return applySavedPrice(model, draft, cents)
+  return applySavedPrice(model, draft, cents, saved.updated_at)
 }
 
 async function load() {
   loading.value = true
   error.value = ''
+  metaError.value = ''
   try {
-    const [priceResult, catalogResult, channelResult] = await Promise.allSettled([
-      userCenterAdminApi.listModelPrices(),
-      userCenterAdminApi.modelCatalog(),
-      userCenterAdminApi.listModelChannels(),
-    ] as const)
+    const [priceResult, catalogResult, channelResult, vendorResult, profileResult, groupResult, specialResult] =
+      await Promise.allSettled([
+        userCenterAdminApi.listModelPrices(),
+        userCenterAdminApi.modelCatalog(),
+        userCenterAdminApi.listModelChannels(),
+        userCenterAdminApi.listModelVendors(),
+        userCenterAdminApi.listModelProfiles(),
+        userCenterAdminApi.listUserGroups(),
+        userCenterAdminApi.listGroupSpecialRates(),
+      ] as const)
+
     if (priceResult.status === 'fulfilled') {
       prices.value = priceResult.value
     } else {
       error.value = errorMessage(priceResult.reason, '模型价格加载失败')
       toast.error(error.value)
     }
+
     if (catalogResult.status === 'fulfilled') {
       catalogModels.value = [...(catalogResult.value.all_models || [])]
       catalogImageModels.value = [...(catalogResult.value.image_models || [])]
       catalogError.value = ''
     } else {
       catalogError.value = errorMessage(catalogResult.reason, '模型目录加载失败')
-      toast.warning('模型目录加载失败，仅显示已配置价格的模型')
+      toast.warning('模型目录加载失败，仅显示已配置价格的模型与渠道模型')
     }
+
     if (channelResult.status === 'fulfilled') {
-      const channels = channelResult.value
-      const names = Array.from(new Set(channels.flatMap((channel) => channel.models || [])))
-      channelModels.value = names
-      const imageNames = channels
-        .filter((channel) => {
-          const capabilities = channel.capabilities || []
-          return capabilities.includes('image') && !capabilities.includes('text') && !capabilities.includes('video')
-        })
-        .flatMap((channel) => channel.models || [])
-      catalogModels.value = Array.from(new Set([...catalogModels.value, ...names]))
-      catalogImageModels.value = Array.from(new Set([...catalogImageModels.value, ...imageNames]))
+      channels.value = channelResult.value
     } else {
-      channelModels.value = []
+      channels.value = []
       const message = errorMessage(channelResult.reason, '渠道模型加载失败')
       catalogError.value = catalogError.value ? `${catalogError.value}；${message}` : message
-      toast.warning('渠道模型加载失败，暂只显示模型目录与已配置价格的模型')
+      toast.warning('渠道模型加载失败，渠道模型徽标与能力信息暂不可用')
+    }
+
+    const optionalErrors: string[] = []
+    if (vendorResult.status === 'fulfilled') {
+      vendors.value = vendorResult.value
+    } else {
+      vendors.value = []
+      optionalErrors.push(`模型供应商（${errorMessage(vendorResult.reason, '加载失败')}）`)
+    }
+    if (profileResult.status === 'fulfilled') {
+      profiles.value = profileResult.value
+    } else {
+      profiles.value = []
+      optionalErrors.push(`模型资料（${errorMessage(profileResult.reason, '加载失败')}）`)
+    }
+    if (groupResult.status === 'fulfilled') {
+      groups.value = groupResult.value
+    } else {
+      groups.value = []
+      optionalErrors.push(`用户分组（${errorMessage(groupResult.reason, '加载失败')}）`)
+    }
+    if (specialResult.status === 'fulfilled') {
+      specialRates.value = specialResult.value
+    } else {
+      specialRates.value = []
+      optionalErrors.push(`特殊倍率（${errorMessage(specialResult.reason, '加载失败')}）`)
+    }
+    if (optionalErrors.length) {
+      metaError.value = `辅助数据加载失败：${optionalErrors.join('；')}。对应筛选、厂商/资料或分组倍率信息可能不完整。`
+      toast.warning('部分辅助数据加载失败，相关筛选与倍率信息可能不完整')
     }
   } finally {
     rebuildDrafts()
     loading.value = false
+  }
+
+  // If a filter points to data that no longer exists, reset it.
+  if (vendorFilter.value !== 'all' && !vendorOptions.value.some(option => option.name === vendorFilter.value)) {
+    vendorFilter.value = 'all'
+  }
+  if (groupFilter.value !== 'all' && !groups.value.some(group => String(group.id) === groupFilter.value)) {
+    groupFilter.value = 'all'
   }
 }
 
@@ -477,7 +918,7 @@ async function toggleListing(row: PriceRow): Promise<void> {
       priceYuan: centsToYuanInput(saved.price_cents),
       enabled: saved.enabled !== false,
       note: saved.note || '',
-    }, saved.price_cents)
+    }, saved.price_cents, saved.updated_at)
     toast.success(nextEnabled ? `已上架 ${row.model}` : `已下架 ${row.model}`)
   } catch (err) {
     toast.error(errorMessage(err, '切换上架状态失败'))
