@@ -78,4 +78,5 @@
 - 当前最新：**2.8.9**（GenBox 对比→去改图 + 渠道获取模型多协议自动探测）。按用户 2026-12-26 新要求，2.7.7–2.8.9 都把多笔未发布改动合并在一次正式版里升版本；后续继续按“功能齐→验收→统一升一次版本”批量节奏。
 - 2026-12-26 09:15 CST 回归：`pytest -q` → **1272 passed, 1 skipped**（skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过；此前各版本都有真实 Edge 验证记录。
 - 2026-12-26 12:20 CST 2.8.8 回归：`pytest -q` → **1272 passed, 1 skipped**（118.55s，exit0；skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过。
+- 2026-12-26 12:42 CST 2.8.9 回归（含渠道获取模型多协议修复）：`pytest -q` → **1274 passed, 1 skipped**（120.52s，exit0）；新增 OpenAI 裸域名 / Gemini /v1 / NewAPI pricing 回退测试。
 - 尚未做：全屏真机 / 移动端 / 性能压力 / 长期并发验证；部分迁移项只是最小闭环，不代表与三个原项目逐项等价。
