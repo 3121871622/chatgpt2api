@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.7.6] 2026-12-26 10:14 — Klong 对话导出 / 导入（迁移继续）
+
+### Added — Klong 会话数据可携带
+- Klong 对话标题旁新增「导出对话」「导入对话」：导出 JSON（format `qingmeng-klong-chat`, version 1, exportedAt, messages），文件名 `qingmeng-klong-chat-<ISO>.json`；导入接受该格式或旧的消息数组，校验 role、残留 id/content/prompt/images，最多 40 条，替换前确认，重置 generating/error 后可继续对话/生图。
+- 导出/导入仅操作当前用户浏览器里的对话（localStorage `qm_klong_agent_chat_v1`），不调用后端、不扣费；未使用图片/视频引用做额外处理。
+- 仍未迁移：对话导出图片打包、云端历史、跨设备同步、视频任务历史等。
+
+### Verification — 2.7.6
+- Edge 实测 `/user/#/klong`：预置2条对话 → 点「导出对话」→ 捕获 `qingmeng-klong-chat-2026-12-26T02-17-20-968Z.json`，format `qingmeng-klong-chat`、version1、2条、首条「导出测试问题」；导入 JSON「导入的问题/导入的回答」→ 确认后界面2条、localStorage 同步首条「导入的问题」；无 JS 异常/控制台错误。
+- 部署：2026-12-26 10:16 CST `qingmeng-gpt:2.7.6`（`sha256:09bdef5f9ad3243be300c6af2d444c9fe3c2d83164f8863f818de6f843a6f5cc`），`/version=2.7.6`、healthy；DB 快照 `/root/qingmeng_before_276.sql.gz`（87,643,515B）；备份 tag `qingmeng/qingmeng-gpt:2.7.6-pre-210-20261226-021625`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.7.5] 2026-12-26 09:19 — 迁移进度台账更新 + 全量回归记录（迁移继续）
 
 ### Docs / QA

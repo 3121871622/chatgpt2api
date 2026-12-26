@@ -12,7 +12,12 @@
       <section class="up-card up-klong__chat">
         <div class="up-klong__chattop">
           <div><p class="up-kicker">AGENT CHAT · IMAGE</p><h2>对话绘画</h2></div>
-          <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
+          <div class="up-klong__chatactions">
+            <button type="button" class="up-linkbtn" @click="exportChat">导出对话</button>
+            <button type="button" class="up-linkbtn" @click="chatImportInput?.click()">导入对话</button>
+            <input ref="chatImportInput" class="up-klong__file" type="file" accept="application/json,.json" @change="importChat" />
+            <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
+          </div>
         </div>
         <div v-if="!messages.length" class="up-klong__empty">
           <UiIcon name="sparkles" :size="30" />
@@ -126,6 +131,7 @@ const skills = [
   { id: 'product', label: '产品摄影', description: '棚拍质感、材质细节、干净高级。', instruction: '产品摄影：棚拍布光、干净背景、材质与细节清晰、画面高级有质感；保持产品形态真实，不添加水印或无关文字。' },
 ]
 const messages = ref<KlongMessage[]>([])
+const chatImportInput = ref<HTMLInputElement | null>(null)
 const skillId = ref('none')
 const activeSkill = computed(() => skills.find((skill) => skill.id === skillId.value) || skills[0])
 const draft = ref('')
@@ -295,6 +301,52 @@ function clearChat(): void {
   error.value = ''
   save()
 }
+function exportChat(): void {
+  const payload = {
+    format: 'qingmeng-klong-chat',
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    messages: messages.value,
+  }
+  const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `qingmeng-klong-chat-${new Date().toISOString().replace(/[:.]/g, '-')}.json`
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  toastSuccess(`已导出 ${messages.value.length} 条对话`)
+}
+async function importChat(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const parsed = JSON.parse(await file.text())
+    const raw = Array.isArray(parsed) ? parsed : parsed?.messages
+    if (!Array.isArray(raw)) throw new Error('对话文件格式不对')
+    const cleaned: KlongMessage[] = raw
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+      .slice(-40)
+      .map((m) => ({
+        id: typeof m.id === 'string' && m.id ? m.id : id(),
+        role: m.role,
+        content: String(m.content || ''),
+        prompt: String(m.prompt || ''),
+        images: Array.isArray(m.images) ? m.images.filter((u: unknown) => typeof u === 'string') : [],
+        error: '',
+        generating: false,
+      }))
+    if (!cleaned.length) throw new Error('对话文件里没有消息')
+    if (messages.value.length && !window.confirm(`导入 ${cleaned.length} 条对话会替换当前对话，继续吗？`)) return
+    messages.value = cleaned
+    error.value = ''
+    save()
+    toastSuccess(`已导入 ${cleaned.length} 条对话`)
+  } catch (err) {
+    error.value = errorMessage(err, '对话文件无法解析')
+  }
+}
 
 watch(messages, save, { deep: true })
 onMounted(async () => {
@@ -312,6 +364,7 @@ onBeforeUnmount(() => { save(); clearReference() })
 .up-klong__grid { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 14px; align-items: start; }
 .up-klong__chat { padding: 16px; display: flex; flex-direction: column; gap: 10px; min-height: 520px; }
 .up-klong__chattop { display: flex; justify-content: space-between; align-items: center; }
+.up-klong__chatactions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .up-klong__chattop h2 { margin: 2px 0 0; }
 .up-klong__empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 32px 12px; color: hsl(var(--muted-foreground)); }
 .up-klong__empty strong { color: hsl(var(--foreground)); font-size: 16px; }
