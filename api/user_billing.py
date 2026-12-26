@@ -32,6 +32,11 @@ class TopupRequest(BaseModel):
     pay_url: str = Field(default="", max_length=2000)
 
 
+class GroupSelectRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    group_id: int = Field(ge=1)
+
+
 def _portal_user(request: Request) -> dict[str, Any]:
     """Resolve the current portal user via task-17's shared dependency."""
     from services import user_portal_service
@@ -162,6 +167,18 @@ def create_router() -> APIRouter:
             return {"items": groups, "current_group_id": current_id}
 
         return await run_in_threadpool(_load)
+
+    @router.post("/api/user/pricing/group")
+    async def user_pricing_select_group(request: Request, body: GroupSelectRequest):
+        user = _portal_user(request)
+        uid = _user_id(user)
+        try:
+            group = await run_in_threadpool(
+                user_billing_service.select_user_group, uid, body.group_id
+            )
+        except Exception as exc:
+            _raise(exc)
+        return {"group": group}
 
     @router.get("/api/user/pricing")
     async def user_pricing(

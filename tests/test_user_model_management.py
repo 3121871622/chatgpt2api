@@ -179,6 +179,8 @@ def test_group_price_preview_and_monitor_data(tmp_path, monkeypatch):
     preview = next(row for row in billing.pricing_for_group(group["id"]) if row["model"] == token_model)
     assert preview["group_multiplier_bp"] == 15000
     assert preview["user_multiplier_bp"] == 0
+    billing.select_user_group(user["id"], group["id"])
+    assert billing.summary(user["id"])["group"]["id"] == group["id"]
     monitor = billing.monitor_data(user["id"])
     assert monitor["calls_30d"] == 1
     assert monitor["spent_cents_30d"] == record["amount_cents"]

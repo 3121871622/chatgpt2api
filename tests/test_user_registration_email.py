@@ -93,6 +93,27 @@ def test_registration_email_domain_and_alias_restrictions(tmp_path, monkeypatch)
     assert missing_whitelist.status_code == 400
 
 
+def test_logged_in_user_can_verify_email_with_code(tmp_path, monkeypatch):
+    service, client = _client(tmp_path, monkeypatch)
+    captured = _capture_emails(monkeypatch)
+    service.register_user("verify@example.test", "secret-123")
+    login = client.post(
+        "/api/user/auth/login",
+        json={"email": "verify@example.test", "password": "secret-123"},
+    )
+    assert login.status_code == 200
+    csrf = {"X-CSRF-Token": login.json().get("csrf_token", "")}
+    sent = client.post("/api/user/profile/email-code", headers=csrf)
+    assert sent.status_code == 200, sent.text
+    assert len(captured) == 1
+    confirmed = client.post(
+        "/api/user/profile/verify-email", json={"code": captured[0][1]}, headers=csrf
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    assert confirmed.json()["user"]["email_verified_at"]
+    assert client.get("/api/user/profile").json()["user"]["email_verified_at"]
+
+
 def test_password_reset_email_code_changes_password_and_revokes_sessions(tmp_path, monkeypatch):
     service, client = _client(tmp_path, monkeypatch)
     captured = _capture_emails(monkeypatch)

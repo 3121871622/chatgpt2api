@@ -31,6 +31,7 @@ const viewMode = ref<'card' | 'table'>('card')
 const groups = ref<PricingGroup[]>([])
 const currentGroupId = ref<number | null>(null)
 const selectedGroupId = ref('')
+const switchingGroup = ref(false)
 const refreshing = ref(false)
 const detailOpen = ref(false)
 const detailItem = ref<PriceItem | null>(null)
@@ -209,6 +210,25 @@ async function loadGroups(): Promise<void> {
   }
 }
 
+async function useSelectedGroup(): Promise<void> {
+  const id = Number(selectedGroupId.value)
+  if (!id || id === currentGroupId.value || switchingGroup.value) return
+  const target = groups.value.find((group) => group.id === id)
+  switchingGroup.value = true
+  try {
+    await billingApi.selectPricingGroup(id)
+    await portal.refresh()
+    selectedGroupId.value = ''
+    await loadGroups()
+    await loadPricing()
+    toastSuccess(`已将当前使用分组切换为「${target?.name || target?.code || id}」`)
+  } catch (err) {
+    toastError(errorMessage(err, '切换分组失败'))
+  } finally {
+    switchingGroup.value = false
+  }
+}
+
 async function copyExample(): Promise<void> {
   const text = detailItem.value?.request_example || ''
   if (!text) return
@@ -276,13 +296,22 @@ watch(selectedGroupId, () => { void loadPricing() })
         </div>
         <div class="up-filtergroup">
           <p class="up-filtergroup__label">分组</p>
-          <select v-model="selectedGroupId" class="up-priceselect up-plazaside__select" aria-label="按分组查看价格">
+          <select v-model="selectedGroupId" class="up-priceselect up-plazaside__select" aria-label="按分组查看价格或切换使用分组">
             <option value="">我的分组 · {{ groupName(portal.group) }}</option>
             <option v-for="group in groups" :key="group.id" :value="String(group.id)">
               {{ group.name || group.code }} · x{{ (Number(group.multiplier_bp || 10000) / 10000).toFixed(2).replace(/0+$/, '').replace(/\.$/, '') }}
             </option>
           </select>
           <p class="up-filtergroup__note">{{ groupRate || '1 倍' }} · 下列价格已按所选分组折算</p>
+          <button
+            v-if="selectedGroupId && Number(selectedGroupId) !== currentGroupId"
+            type="button"
+            class="up-linkbtn"
+            :disabled="switchingGroup"
+            @click="useSelectedGroup"
+          >
+            {{ switchingGroup ? '正在切换…' : '切换为当前使用分组' }}
+          </button>
         </div>
         <div class="up-filtergroup">
           <p class="up-filtergroup__label">模型类型</p>

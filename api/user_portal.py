@@ -78,6 +78,10 @@ class ProfilePatch(_StrictModel):
     display_name: str | None = None
 
 
+class EmailVerifyRequest(_StrictModel):
+    code: str
+
+
 class UserKeyCreateRequest(_StrictModel):
     name: str = ""
     image_daily_limit: int = Field(default=0, ge=0, le=100000)
@@ -550,6 +554,37 @@ def create_router() -> APIRouter:
         except UserPortalError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
         _audit_user_action(user, "user.profile_update", request=request, summary="更新个人资料")
+        return {"user": updated}
+
+    @router.post("/api/user/profile/email-code")
+    def send_profile_email_code(
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        if str(user.get("email_verified_at") or ""):
+            raise HTTPException(status_code=400, detail={"error": "邮箱已验证，无需重复验证"})
+        from services.user_email_code_service import EmailCodeError, user_email_code_service
+
+        try:
+            return user_email_code_service.send_code(user.get("email"), "email_verify")
+        except EmailCodeError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/user/profile/verify-email")
+    def verify_profile_email(
+        body: EmailVerifyRequest,
+        request: Request,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        from services.user_email_code_service import EmailCodeError, user_email_code_service
+
+        try:
+            user_email_code_service.verify_code(user.get("email"), "email_verify", body.code)
+        except EmailCodeError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        updated = _service().activate_email(user["id"])
+        if updated is None:
+            raise HTTPException(status_code=404, detail={"error": "用户不存在"}) from None
+        _audit_user_action(user, "user.email_verified", request=request, summary="完成邮箱验证")
         return {"user": updated}
 
     # ------------------------------------------------------------ user keys

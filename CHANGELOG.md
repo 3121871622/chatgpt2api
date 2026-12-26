@@ -8,6 +8,20 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.16] 2026-12-26 21:14 — 用户自选分组、移除一键初始化、补邮箱验证入口（正式版）
+
+### Changed — 分组/价格/邮箱验证
+- **用户可使用所有已启用分组**：新增 `POST /api/user/pricing/group`（`select_user_group`），模型广场分组下拉下出现「切换为当前使用分组」；切换立即写回 `portal_users.group_id`，之后计费按新分组倍率与实际分组活动。实测切换 huihua 后无默认组限时免费（promo 仅 group_id=1 生效）。
+- **移除模型价格页「一键初始化全部模型 0.1 元」按钮**及相关 seeding 状态/函数/文案（不再作为价格入口）。
+- **新增登录后邮箱验证**：`POST /api/user/profile/email-code`（purpose=`email_verify`）与 `POST /api/user/profile/verify-email`，个人资料页未验证邮箱显示「发送验证码 + 6位码 + 验证邮箱」；验证成功后写 `email_verified_at`。当前线上 `email_verification_required=true`；之前已登录但未验证邮箱的老用户可用此入口补验证。
+- 测试：`test_user_registration_email` 新增登录后邮箱验证闭环（含 CSRF 头）；`select_user_group` 加入模型分组测试；相关 51 passed，`tsc --noEmit` 通过。
+
+### Verification — 2.8.16
+- Edge 实测自选分组：临时用户初始 group=1 default → 模型广场选 `绘画 huihua` → 点击「切换为当前使用分组」→ `/api/user/pricing/groups` current=2、`auth/status` user.group_id=2、pricing 11 条含 seedream-5.5、无 `promotion_name`、页面不含「限时免费」→ 再切回默认组 current=1。无 JS 异常/控制台错误。
+- 个人资料页未验证邮箱显示「发送验证码 / 6位验证码 / 验证邮箱」入口。发现公开 `/api/user/auth/config` 与后台设置不一致（后台=true、公开=false），已通过后台接口重新设置 `email_verification_required=true`，复核 admin/public 均为 true。
+- 后台模型价格页「一键初始化全部模型 0.1 元」按钮已删除（`tsc --noEmit`、`npm run build` 通过）。
+- 部署：2026-12-26 21:15 CST `qingmeng-gpt:2.8.16`（`sha256:28e3f18b5b6fa4a0fde806d8b673c0489f364f4529fcfcd13d61a29afa45df7e`），`/version=2.8.16`、healthy；DB 快照 `/root/qingmeng_before_296.sql.gz`（54,460,813B）；备份 tag `qingmeng/qingmeng-gpt:2.8.16-pre-210-20261226-131550`。
+
 ## [2.8.15] 2026-12-26 18:17 — 修复渠道分组保存不生效（正式版）
 
 ### Fixed — 渠道分组保存被 API schema 丢弃

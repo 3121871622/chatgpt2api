@@ -4,7 +4,7 @@
       <template #copy>
         <p class="mt-1 max-w-5xl text-xs leading-5 text-muted-foreground">
           单价按「元」填写，后台按「分」保存：0.1 元 = 10 分。token 按每 1M tokens 计费，图片按张、视频按个或按秒。
-          修改后点击右上角「保存全部更改」统一保存（每行也可单独保存）；「一键初始化」只把缺失的目录模型补为 0.1 元，不覆盖已有价格。
+          修改后点击右上角「保存全部更改」统一保存（每行也可单独保存）；模型介绍和价格逐项维护。
         </p>
         <p class="mt-1 text-[11px] text-muted-foreground">
           模型目录 {{ rows.length }} 个（渠道模型 {{ channelModels.length }} 个） · 已定价 {{ prices.length }} 个 · 未定价 {{ unpricedCount }} 个
@@ -17,19 +17,10 @@
         <Button
           size="sm"
           variant="outline"
-          :disabled="loading || seeding || savingAll || Boolean(savingModel)"
+          :disabled="loading || savingAll || Boolean(savingModel)"
           @click="reload"
         >
           {{ loading ? '刷新中...' : '刷新' }}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          :disabled="loading || seeding || savingAll || Boolean(savingModel)"
-          title="调用 seed-defaults：仅补缺失模型为默认 0.1 元（10 分），不覆盖已配置价格；完成后会重新加载列表"
-          @click="seedDefaults"
-        >
-          {{ seeding ? '初始化中...' : '一键初始化全部模型 0.1 元' }}
         </Button>
         <Button
           size="sm"
@@ -89,7 +80,7 @@
       :show-empty="!loading && visibleRows.length === 0"
       :empty-colspan="5"
       :empty-title="error ? '模型价格加载失败' : (rows.length ? '没有匹配的模型' : '暂无模型价格')"
-      :empty-description="error || (rows.length ? '调整搜索关键词或筛选条件后再试。' : '点击右上角「一键初始化全部模型 0.1 元」，或刷新模型目录后再试。')"
+      :empty-description="error || (rows.length ? '调整搜索关键词或筛选条件后再试。' : '点击右上角「刷新」重新读取模型目录后再试。')"
       table-class="w-full min-w-[980px] text-left text-sm"
       head-class="normal-case tracking-normal"
     >
@@ -166,7 +157,7 @@
             <Button
               size="xs"
               variant="primary"
-              :disabled="savingAll || savingModel === row.model || seeding || (row.saved !== null && !rowDirty(row))"
+              :disabled="savingAll || savingModel === row.model || (row.saved !== null && !rowDirty(row))"
               @click="savePrice(row)"
             >
               {{ savingModel === row.model ? '保存中...' : (row.saved ? '保存' : '保存定价') }}
@@ -254,7 +245,6 @@ const error = ref('')
 const catalogError = ref('')
 const savingModel = ref('')
 const savingAll = ref(false)
-const seeding = ref(false)
 const profileEditorOpen = ref(false)
 const profileEditorModel = ref('')
 const modelQuery = ref('')
@@ -297,7 +287,6 @@ const dirtyCount = computed(() => rows.value.filter(row => rowDirty(row)).length
 const saveAllDisabled = computed(() => (
   dirtyCount.value === 0
   || loading.value
-  || seeding.value
   || savingAll.value
   || Boolean(savingModel.value)
 ))
@@ -550,25 +539,6 @@ async function saveAll() {
   } finally {
     savingModel.value = ''
     savingAll.value = false
-  }
-}
-
-async function seedDefaults() {
-  seeding.value = true
-  try {
-    const response = await userCenterAdminApi.seedDefaultModelPrices()
-    let created = 0
-    if (response && typeof response === 'object') {
-      const value = Number((response as Record<string, unknown>).created)
-      if (Number.isFinite(value)) created = value
-    }
-    if (created > 0) toast.success(`已补全 ${created} 个模型为默认 0.1 元`)
-    else toast.info('模型价格已是最新，没有缺失的模型')
-    await load()
-  } catch (err) {
-    toast.error(errorMessage(err, '初始化默认模型价格失败'))
-  } finally {
-    seeding.value = false
   }
 }
 

@@ -153,6 +153,17 @@ export const profileApi = {
       method: 'PATCH',
       data,
     }),
+  sendVerifyEmailCode: () =>
+    request<{ sent?: boolean; expires_in?: number; retry_after?: number }>({
+      url: '/api/user/profile/email-code',
+      method: 'POST',
+    }),
+  verifyEmail: (code: string) =>
+    request<{ user: PortalUser }>({
+      url: '/api/user/profile/verify-email',
+      method: 'POST',
+      data: { code },
+    }),
 }
 
 export const referralApi = {
@@ -209,6 +220,12 @@ export const billingApi = {
     request<{ items?: PricingGroup[]; current_group_id?: number | null }>({
       url: '/api/user/pricing/groups',
       method: 'GET',
+    }),
+  selectPricingGroup: (groupId: number | string) =>
+    request<{ group?: PricingGroup }>({
+      url: '/api/user/pricing/group',
+      method: 'POST',
+      data: { group_id: Number(groupId) },
     }),
   plans: () => request<ListResult<PortalPlan>>({ url: '/api/user/plans', method: 'GET' }),
   subscribe: (planId: number | string) =>

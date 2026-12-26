@@ -5,7 +5,7 @@ import UiIcon from '../components/UiIcon.vue'
 import ToneBadge from '../components/ToneBadge.vue'
 import PageHead from '../components/PageHead.vue'
 import AppDialog from '../components/AppDialog.vue'
-import { errorMessage, securityApi } from '../api'
+import { errorMessage, profileApi, securityApi } from '../api'
 import type { LoginSession, PasskeyItem, SecurityStatus, TwoFactorSetup, TwoFactorStatus } from '../types'
 import { createPasskeyCredential, passkeySupported } from '../webauthn'
 import { useUserAuthStore } from '../stores/auth'
@@ -58,6 +58,11 @@ const passkeysLoading = ref(false)
 const passkeysError = ref('')
 const passkeyBusy = ref(false)
 const passkeyLabel = ref('')
+const emailVerifyCode = ref('')
+const emailVerifyBusy = ref(false)
+const emailCodeBusy = ref(false)
+const emailVerifyError = ref('')
+const emailVerifyMessage = ref('')
 
 const savedName = computed(() => (auth.user?.display_name || '').trim())
 const dirty = computed(() => displayName.value.trim() !== savedName.value)
@@ -82,6 +87,42 @@ async function loadProfile(): Promise<void> {
     profileError.value = errorMessage(err, '无法加载个人资料')
   } finally {
     loading.value = false
+  }
+}
+
+async function sendEmailVerifyCode(): Promise<void> {
+  if (emailCodeBusy.value) return
+  emailVerifyError.value = ''
+  emailVerifyMessage.value = ''
+  emailCodeBusy.value = true
+  try {
+    await profileApi.sendVerifyEmailCode()
+    emailVerifyMessage.value = '验证码已发送到登录邮箱，10 分钟内有效。'
+  } catch (err) {
+    emailVerifyError.value = errorMessage(err, '验证码发送失败，请稍后重试')
+  } finally {
+    emailCodeBusy.value = false
+  }
+}
+
+async function verifyProfileEmail(): Promise<void> {
+  if (emailVerifyBusy.value) return
+  emailVerifyError.value = ''
+  emailVerifyMessage.value = ''
+  if (!emailVerifyCode.value.trim()) {
+    emailVerifyError.value = '请输入邮箱验证码'
+    return
+  }
+  emailVerifyBusy.value = true
+  try {
+    await profileApi.verifyEmail(emailVerifyCode.value.trim())
+    await auth.refreshProfile()
+    emailVerifyCode.value = ''
+    toastSuccess('邮箱验证成功')
+  } catch (err) {
+    emailVerifyError.value = errorMessage(err, '邮箱验证失败，请检查验证码')
+  } finally {
+    emailVerifyBusy.value = false
   }
 }
 
@@ -463,6 +504,33 @@ onMounted(() => {
                 :tone="emailVerified ? 'success' : auth.emailVerificationRequired ? 'warning' : 'muted'"
                 :label="verificationText"
               />
+            </div>
+            <div v-if="!emailVerified" class="up-field">
+              <p class="up-hint">邮箱还未验证。点击「发送验证码」，到登录邮箱查收 6 位验证码后即可完成验证。</p>
+              <div class="up-profileform__actions">
+                <button type="button" class="up-btn" :disabled="emailCodeBusy" @click="sendEmailVerifyCode">
+                  {{ emailCodeBusy ? '发送中…' : '发送验证码' }}
+                </button>
+                <input
+                  v-model="emailVerifyCode"
+                  class="up-input"
+                  type="text"
+                  inputmode="numeric"
+                  maxlength="6"
+                  autocomplete="one-time-code"
+                  aria-label="邮箱验证码"
+                  placeholder="6 位邮箱验证码"
+                  @input="emailVerifyError = ''"
+                />
+                <button type="button" class="up-btn up-btn--primary" :disabled="emailVerifyBusy" @click="verifyProfileEmail">
+                  {{ emailVerifyBusy ? '验证中…' : '验证邮箱' }}
+                </button>
+              </div>
+              <p v-if="emailVerifyMessage" class="up-hint" role="status">{{ emailVerifyMessage }}</p>
+              <div v-if="emailVerifyError" class="up-alert up-alert--danger" role="alert">
+                <UiIcon name="alert" :size="16" />
+                <div class="up-alert__body">{{ emailVerifyError }}</div>
+              </div>
             </div>
           </div>
 

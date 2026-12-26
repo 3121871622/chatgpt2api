@@ -1646,6 +1646,23 @@ class UserBillingService:
             session.flush()
             return self._user_item(session, user)
 
+    def select_user_group(self, user_id: str, group_id: int) -> dict[str, Any]:
+        """Let a portal user switch among all enabled user groups themselves."""
+        with self._write() as session:
+            user = self._get_user(session, str(user_id))
+            group = session.get(UserGroupModel, int(group_id))
+            if group is None or not bool(group.enabled):
+                raise NotFoundError("分组不存在或已停用")
+            user.group_id = int(group.id)
+            user.updated_at = _now()
+            session.flush()
+            return {
+                "id": int(group.id),
+                "code": str(group.code or ""),
+                "name": str(group.name or ""),
+                "multiplier_bp": int(group.multiplier_bp or 10000),
+            }
+
     def seed_default_group(self) -> int:
         with self._write() as session:
             return int(self._ensure_default_group(session).id)
