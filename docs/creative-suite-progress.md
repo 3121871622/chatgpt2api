@@ -79,4 +79,5 @@
 - 2026-12-26 09:15 CST 回归：`pytest -q` → **1272 passed, 1 skipped**（skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过；此前各版本都有真实 Edge 验证记录。
 - 2026-12-26 12:20 CST 2.8.8 回归：`pytest -q` → **1272 passed, 1 skipped**（118.55s，exit0；skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过。
 - 2026-12-26 12:42 CST 2.8.9 回归（含渠道获取模型多协议修复）：`pytest -q` → **1274 passed, 1 skipped**（120.52s，exit0）；新增 OpenAI 裸域名 / Gemini /v1 / NewAPI pricing 回退测试。
+- 2026-12-26 12:46 CST 2.8.9 最终三菜单冒烟：登录后 `/user/#/genbox`、`/klong`、`/canvas`、`/genbox/edit`、`/genbox/library`、`/klong/prompts` 六页均加载成功，0 JS 异常/0 console error；验收临时用户/会话/审计已清理，邮箱验证恢复 true。
 - 尚未做：全屏真机 / 移动端 / 性能压力 / 长期并发验证；部分迁移项只是最小闭环，不代表与三个原项目逐项等价。
