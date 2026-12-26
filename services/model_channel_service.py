@@ -32,6 +32,7 @@ PROTOCOLS: dict[str, dict[str, str]] = {
     "grok": {"label": "Grok / xAI", "base": "https://api.x.ai/v1"},
     "ideogram": {"label": "Ideogram", "base": "https://api.ideogram.ai"},
     "recraft": {"label": "Recraft", "base": "https://external.api.recraft.ai"},
+    "official": {"label": "官方号池（本地模型）", "base": ""},
     "custom": {"label": "自定义协议", "base": ""},
 }
 CAPABILITIES = ("text", "image", "video")
@@ -190,6 +191,75 @@ class ModelChannelService:
                     counts[model] = counts.get(model, 0) + 1
         return counts
 
+    def ensure_official_channel(self) -> dict[str, Any] | None:
+        """Create the built-in official-pool channel once and migrate local models to it."""
+        from services.model_catalog_service import get_model_catalog
+        from services.storage.user_center_models import (
+            UserGroupModel,
+            UserModelPriceModel,
+        )
+
+        with portal.user_portal_service.Session() as db:
+            existing = db.execute(
+                select(ModelChannelModel).where(ModelChannelModel.protocol == "official")
+            ).scalars().first()
+            if existing is not None:
+                groups = _groups_by_channel(db, [int(existing.id)]).get(int(existing.id))
+                return self._dict(existing, groups)
+
+            channel_models: set[str] = set()
+            for row in db.execute(select(ModelChannelModel)).scalars().all():
+                try:
+                    channel_models.update(_list(json.loads(str(row.models_json or "[]"))))
+                except (TypeError, ValueError):
+                    continue
+
+            catalog = get_model_catalog()
+            candidates = [*catalog.chat_models, *catalog.image_models]
+            for name in db.execute(select(UserModelPriceModel.model)).scalars().all():
+                candidates.append(str(name or ""))
+            local_models: list[str] = []
+            for name in candidates:
+                name = _clean(name)
+                if name and name not in channel_models and name not in local_models:
+                    local_models.append(name)
+            if not local_models:
+                return None
+
+            group_codes = [
+                str(group.code)
+                for group in db.execute(
+                    select(UserGroupModel)
+                    .where(UserGroupModel.enabled.is_(True))
+                    .order_by(UserGroupModel.id.asc())
+                ).scalars().all()
+                if str(group.code or "").strip()
+            ] or ["default"]
+            now = beijing_now_str()
+            row = ModelChannelModel(
+                name="官方渠道",
+                protocol="official",
+                capabilities="text,image",
+                base_url="",
+                models_json=json.dumps(local_models, ensure_ascii=False),
+                priority=10,
+                weight=1,
+                concurrency_limit=0,
+                timeout_seconds=120,
+                enabled=True,
+                remark="号池内置本地模型统一由官方渠道管理；渠道启停、模型绑定和分组决定模型是否可用/上架。",
+                api_key_sealed="",
+                created_at=now,
+                updated_at=now,
+            )
+            db.add(row)
+            db.flush()
+            for code in group_codes:
+                db.add(ModelChannelGroupModel(channel_id=int(row.id), group_code=code, created_at=now))
+            db.commit()
+            db.refresh(row)
+            return self._dict(row, group_codes)
+
     def fetch_models(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Ask an upstream channel for its model list (admin-only helper).
 
@@ -202,6 +272,8 @@ class ModelChannelService:
         protocol = _clean(payload.get("protocol") or "openai").lower()
         if protocol not in PROTOCOLS:
             raise ChannelError("不支持的渠道协议")
+        if protocol == "official":
+            raise ChannelError("官方渠道使用号池本地模型，无需从上游获取模型")
         base_url = _clean(payload.get("base_url") or "").rstrip("/")
         if not base_url:
             base_url = PROTOCOLS[protocol]["base"].rstrip("/")

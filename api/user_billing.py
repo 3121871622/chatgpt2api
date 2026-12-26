@@ -212,7 +212,7 @@ def create_router() -> APIRouter:
                     continue
                 model = str(item.get("model") or "")
                 channel_count = int(counts.get(model, 0))
-                if channel_count and group_code and not group_counts.get(model, 0):
+                if group_code and not group_counts.get(model, 0):
                     continue
                 detail = model_profile_service.get_detail(model)
                 for key, value in detail.items():

@@ -163,6 +163,7 @@ const PROTOCOLS = [
   { value: 'grok', label: 'Grok / xAI' },
   { value: 'ideogram', label: 'Ideogram' },
   { value: 'recraft', label: 'Recraft' },
+  { value: 'official', label: '官方号池（本地模型）' },
   { value: 'custom', label: '自定义协议' },
 ]
 const protocolBase = computed(() => ({
@@ -171,6 +172,7 @@ const protocolBase = computed(() => ({
   seedream: 'https://ark.cn-beijing.volces.com/api/v3', qwen: 'https://dashscope.aliyuncs.com/api/v1',
   grok: 'https://api.x.ai/v1', ideogram: 'https://api.ideogram.ai',
   recraft: 'https://external.api.recraft.ai',
+  official: '官方号池：本地模型，无需上游地址',
 }[form.protocol] || 'https://api.example.com/v1'))
 const groupChoices = computed(() => {
   const known = new Set(groupOptions.value.map((group) => group.code))

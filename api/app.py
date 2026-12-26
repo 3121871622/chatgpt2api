@@ -234,6 +234,12 @@ def create_app() -> FastAPI:
     async def lifespan(_: FastAPI):
         governor().start()
         _seed_hardware_defaults()
+        try:
+            from services.model_channel_service import model_channel_service
+
+            await run_in_threadpool(model_channel_service.ensure_official_channel)
+        except Exception as exc:
+            logger.warning({"event": "official_channel_ensure_failed", "error": str(exc)[:200]})
         job_queue().start()
         prober = proxy_settings.create_health_prober()
         prober.start()

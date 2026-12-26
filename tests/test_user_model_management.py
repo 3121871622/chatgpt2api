@@ -189,6 +189,19 @@ def test_group_price_preview_and_monitor_data(tmp_path, monkeypatch):
     assert monitor["recent"][0]["call_id"] == "monitor-call-1"
 
 
+def test_official_channel_absorbs_local_models_once(tmp_path, monkeypatch):
+    _portal, billing = _setup(tmp_path, monkeypatch)
+    billing.seed_defaults()
+    channels = ModelChannelService()
+    official = channels.ensure_official_channel()
+    assert official is not None
+    assert official["protocol"] == "official"
+    assert "gpt-6" in official["models"] and "gpt-image-2" in official["models"]
+    assert "default" in official["groups"]
+    assert channels.ensure_official_channel()["id"] == official["id"]
+    assert sum(1 for c in channels.list_channels() if c["protocol"] == "official") == 1
+
+
 def test_channel_fetch_models_uses_upstream_endpoint_and_stored_key(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     calls = []

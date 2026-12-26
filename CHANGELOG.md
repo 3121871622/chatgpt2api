@@ -8,6 +8,20 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.17] 2026-12-26 21:28 — 本地模型迁入「官方渠道」，渠道控制模型上架（正式版）
+
+### Added / Changed — 官方渠道管理
+- 新增渠道协议 `official`（前端标签「官方号池（本地模型）」）；应用启动 `ensure_official_channel()` 幂等创建**官方渠道**，把当前本地目录/价格里尚未绑定其它渠道的本地模型迁入该渠道，并绑定所有已启用用户分组 code；首次创建后不会重复建。
+- `user_pricing` 的模型可见性改为**严格按所选分组下已启用渠道**：`group_code` 存在时必须命中同组且启用渠道的模型，否则不返回（不再保留“无渠道模型直接显示”的旧兜底）。
+- 这样可统一用渠道启停、渠道内模型绑定、渠道分组及模型价格「上架」控制模型是否在用户端上架；官方渠道接管目前本地目录模型（gpt-6/auto/7个gpt-image系列等）。
+- 测试：`ensure_official_channel` 幂等并迁入本地模型（11 passed）；`tsc --noEmit` 通过。
+
+### Verification — 2.8.17
+- 启动后自动创建 `官方渠道`（id3，protocol=official，enabled=true，groups=`default,huihua`，11 个本地模型）；既有 `恐龙-字节绘画`（id2，groups=`huihua`，seedream-5.5/5.5-b）保留。
+- Edge/API 实测默认组：pricing `9` 条（仅官方渠道本地模型，seedream 被分组隐藏），promo=true；huihua 组：`11` 条（本地9 + seedream2），promo=false。个人资料现在显示「待验证」，发送验证码入口正常；无 JS 异常/控制台错误。
+- 已用后台接口开启 `email_verification_required=true`，admin/public 同为 true；`tsc --noEmit`、相关 51 项测试通过。
+- 部署：2026-12-26 21:24 CST `qingmeng-gpt:2.8.17`（`sha256:5c07cfa20a692de5e957f5c2dddb4ec543affb0b7dd65563f6525087a2db3c69`），`/version=2.8.17`、healthy；DB 快照 `/root/qingmeng_before_297.sql.gz`（52,399,164B）；备份 tag `qingmeng/qingmeng-gpt:2.8.17-pre-210-20261226-132342`。
+
 ## [2.8.16] 2026-12-26 21:14 — 用户自选分组、移除一键初始化、补邮箱验证入口（正式版）
 
 ### Changed — 分组/价格/邮箱验证
