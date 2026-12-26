@@ -20,6 +20,7 @@
       <button type="button" class="up-btn up-btn--sm" @click="newProject"><UiIcon name="plus" :size="13" />新建</button>
       <button type="button" class="up-btn up-btn--sm" @click="renameProject">重命名</button>
       <button type="button" class="up-btn up-btn--sm" @click="duplicateProject">复制</button>
+      <button type="button" class="up-btn up-btn--sm" @click="newCanvas">清空当前画布</button>
       <button type="button" class="up-btn up-btn--sm" :disabled="projects.length <= 1" @click="deleteProject">删除</button>
     </div>
 
@@ -100,6 +101,7 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redo">重做</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" @click="toggleSelectAll">{{ allSelected ? '取消全选' : '全选' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="retrySelected">重试选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="copySelected">复制选中</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!clipboardCount" @click="pasteCopied">粘贴{{ clipboardCount ? ` (${clipboardCount})` : '' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" title="按当前顺序整理为 3 列网格（可撤销）" @click="arrangeLayout">整理布局</button>
@@ -826,6 +828,13 @@ function removeSelected(): void {
   rounds.value = rounds.value.filter((round) => !ids.has(round.id))
   selectedIds.value = []
   saveState()
+}
+function retrySelected(): void {
+  const targets = rounds.value.filter((round) => selectedIds.value.includes(round.id) && round.status !== 'running')
+  if (!targets.length) { toastError('选中的节点正在生成或不存在'); return }
+  if (!window.confirm(`将重新生成选中的 ${targets.length} 个节点，并会调用当前账号钱包，继续吗？`)) return
+  toastSuccess(`已开始重新生成 ${targets.length} 个节点`)
+  void Promise.all(targets.map((round) => runRound(round))).finally(() => saveState())
 }
 function copySelected(): void {
   const chosen = rounds.value.filter((round) => selectedIds.value.includes(round.id))
