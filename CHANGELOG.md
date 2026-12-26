@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.3] 2026-12-26 11:25 — 无限画布 Shift+拖拽空白框选（正式版）
+
+### Added — 框选节点
+- 画布空白处按住 Shift 拖拽显示虚线选择矩形；松手按 `.up-canvasnode` 的实际 DOM 矩形（offsetWidth/offsetHeight）与框选区域相交计算，把命中节点写入 selectedIds；普通拖拽仍是平移，互不干扰。
+- 工具栏增加「Shift+拖拽空白框选」提示；框选矩形用 `.up-studioselection` 覆盖层（pointer-events:none），不写入项目数据。
+- 本批在 2.8.2 后累积至 2.8.3 验收后统一升一次版本。
+
+### Verification — 2.8.3
+- Edge 实测 `/user/#/canvas`：3 节点（上排 A/B，下排 C）→ 在上排节点外包框 Shift 拖拽 → 松手后 selected2，选中提示词正好 `box A`、`box B`，overlay 不残留；普通点击不清空选择；无 JS 异常/控制台错误。
+- 部署：2026-12-26 11:27 CST `qingmeng-gpt:2.8.3`（`sha256:5454467647e92c92aef5f0b59feab05bf454dbe8e97fd5d96e0d4404303173de`），`/version=2.8.3`、healthy；DB 快照 `/root/qingmeng_before_283.sql.gz`（80,159,165B）；备份 tag `qingmeng/qingmeng-gpt:2.8.3-pre-210-20261226-032709`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.2] 2026-12-26 11:16 — 无限画布 Ctrl/Shift + 点击多选（正式版）
 
 ### Added — 节点修饰键多选

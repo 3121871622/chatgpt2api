@@ -107,6 +107,7 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" title="按当前顺序整理为 3 列网格（可撤销）" @click="arrangeLayout">整理布局</button>
           <button type="button" class="up-btn up-btn--sm" @click="toggleLibrary">素材库</button>
           <span class="up-studio__toolspacer"></span>
+          <span class="up-field__hint">Shift+拖拽空白框选</span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
@@ -138,6 +139,7 @@
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
             <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
+          <div v-if="selectionBox" class="up-studioselection" :style="selectionBoxStyle"></div>
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <div class="up-canvasnode__headleft">
@@ -273,6 +275,15 @@ const activeProjectId = ref('')
 const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
 const selectedIds = ref<string[]>([])
+const selectionBox = ref<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
+const selectionBoxStyle = computed(() => {
+  const box = selectionBox.value
+  if (!box) return {}
+  return {
+    left: `${Math.min(box.x1, box.x2)}px`, top: `${Math.min(box.y1, box.y2)}px`,
+    width: `${Math.abs(box.x2 - box.x1)}px`, height: `${Math.abs(box.y2 - box.y1)}px`,
+  }
+})
 const allSelected = computed(() => rounds.value.length > 0 && rounds.value.every((r) => selectedIds.value.includes(r.id)))
 const clipboardText = ref('')
 const clipboardCount = computed(() => {
@@ -293,6 +304,7 @@ const importInput = ref<HTMLInputElement | null>(null)
 
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 let pan: { sx: number; sy: number; sl: number; st: number } | null = null
+let boxStart: { x: number; y: number } | null = null
 
 const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
 const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390)))
@@ -908,6 +920,7 @@ function startPan(event: PointerEvent): void {
   if (event.button !== 0) return
   const target = event.target as HTMLElement | null
   if (target?.closest('.up-canvasnode, button, a, input, textarea, select')) return
+  if (event.shiftKey) { startBoxSelect(event); return }
   const el = canvasEl.value
   if (!el) return
   pan = { sx: event.clientX, sy: event.clientY, sl: el.scrollLeft, st: el.scrollTop }
@@ -922,6 +935,51 @@ function onPan(event: PointerEvent): void {
 function endPan(): void {
   window.removeEventListener('pointermove', onPan)
   pan = null
+}
+function boxPoint(event: PointerEvent): { x: number; y: number } | null {
+  const el = canvasEl.value
+  if (!el) return null
+  const rect = el.getBoundingClientRect()
+  return {
+    x: (event.clientX - rect.left + el.scrollLeft) / zoom.value,
+    y: (event.clientY - rect.top + el.scrollTop) / zoom.value,
+  }
+}
+function startBoxSelect(event: PointerEvent): void {
+  const point = boxPoint(event)
+  if (!point) return
+  event.preventDefault()
+  boxStart = point
+  selectionBox.value = { x1: point.x, y1: point.y, x2: point.x, y2: point.y }
+  window.addEventListener('pointermove', onBoxSelectMove)
+  window.addEventListener('pointerup', endBoxSelect, { once: true })
+}
+function onBoxSelectMove(event: PointerEvent): void {
+  if (!boxStart) return
+  const point = boxPoint(event)
+  if (!point) return
+  selectionBox.value = { x1: boxStart.x, y1: boxStart.y, x2: point.x, y2: point.y }
+}
+function endBoxSelect(): void {
+  window.removeEventListener('pointermove', onBoxSelectMove)
+  const box = selectionBox.value
+  boxStart = null
+  selectionBox.value = null
+  if (!box || Math.abs(box.x2 - box.x1) < 4 || Math.abs(box.y2 - box.y1) < 4) return
+  const x1 = Math.min(box.x1, box.x2)
+  const y1 = Math.min(box.y1, box.y2)
+  const x2 = Math.max(box.x1, box.x2)
+  const y2 = Math.max(box.y1, box.y2)
+  const nodes = Array.from(document.querySelectorAll('.up-canvasnode')) as HTMLElement[]
+  const hits = rounds.value.filter((round, index) => {
+    const node = nodes[index]
+    if (!node) return false
+    const width = node.offsetWidth || 354
+    const height = node.offsetHeight || 160
+    return round.x < x2 && round.x + width > x1 && round.y < y2 && round.y + height > y1
+  }).map((round) => round.id)
+  selectedIds.value = hits
+  if (hits.length) toastSuccess(`已框选 ${hits.length} 个节点`)
 }
 
 function prepareAssistant(prompt: string): void {
@@ -1012,6 +1070,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', endDrag)
   window.removeEventListener('pointermove', onPan)
   window.removeEventListener('pointerup', endPan)
+  window.removeEventListener('pointermove', onBoxSelectMove)
+  window.removeEventListener('pointerup', endBoxSelect)
   window.removeEventListener('keydown', onHistoryKey)
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
   saveState()
@@ -1062,6 +1122,7 @@ onBeforeUnmount(() => {
 .up-studiocanvas__inner { position: relative; transform-origin: top left; }
 .up-studioedges { position: absolute; inset: 0; pointer-events: none; z-index: 0; color: hsl(var(--primary)); overflow: visible; }
 .up-studioedges line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; opacity: .55; }
+.up-studioselection { position: absolute; z-index: 2; pointer-events: none; border: 1px dashed hsl(var(--primary)); background: hsl(var(--primary) / .12); border-radius: 3px; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }
 .up-canvasnode { position: absolute; z-index: 1; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
