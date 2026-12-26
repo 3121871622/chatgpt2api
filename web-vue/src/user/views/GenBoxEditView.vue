@@ -111,12 +111,15 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
+
+const route = useRoute()
 
 type EditVersion = { id: string; before: string; after: string; prompt: string; model: string; at: number }
 type Annotation = { id: string; x: number; y: number; text: string }
@@ -476,6 +479,11 @@ onMounted(async () => {
     chatModel.value = all.find((m) => m.kind !== 'image' && m.kind !== 'video' && m.model !== 'auto')?.model || 'gpt-6'
     model.value = imageModels.value[0]?.model || ''
   } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
+  const from = String(route.query.from || '').trim()
+  if (from) {
+    useAsSource(from)
+    sourceName.value = '来自 GenBox 媒体库'
+  }
 })
 onBeforeUnmount(() => {
   if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }

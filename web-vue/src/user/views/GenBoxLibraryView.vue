@@ -35,6 +35,7 @@
           <p class="up-field__hint">{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</p>
           <footer>
             <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制提示词</button>
+            <RouterLink :to="{ path: '/genbox/edit', query: { from: item.url } }" class="up-btn up-btn--sm">去改图</RouterLink>
             <button type="button" class="up-btn up-btn--sm" @click="remove(item)"><UiIcon name="trash" :size="14" />删除</button>
           </footer>
         </div>

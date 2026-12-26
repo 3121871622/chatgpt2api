@@ -8,6 +8,20 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.7.8] 2026-12-26 10:38 — 跨菜单带入画布 + GenBox 媒体库去改图（正式版）
+
+### Added — 提示词 → 画布
+- Klong 提示词画廊每张卡片新增「带入画布」；创意工坊作品卡片也新增「带入画布」。两者写 `sessionStorage.qm_canvas_prefill` 后跳 `/canvas`，画布 onMounted 读取后填入 `newPrompt` 并移除该 session key、聚焦输入框；用户仍自行点击生成。
+
+### Added — GenBox 媒体库 → 精准改图
+- GenBox 媒体库卡片新增「去改图」链接到 `/genbox/edit?from=<item.url>`；改图页 onMounted 读取 `from`，把该图设为底图（sourceName 显示「来自 GenBox 媒体库」），并可用现有批注/扩图/改图流程继续。
+- 本批（2.7.8）统一在功能完整和浏览器验收后再升一次版本号；2.7.7 之后没有逐功能提前占版本。
+
+### Verification — 2.7.8
+- Edge 实测：`/klong/prompts` 第一张提示词 1202 字符 → 点「带入画布」→ `/canvas` 的 `#studio-prompt` 值 trim 后完全相等（1202），`qm_canvas_prefill` 已清空；`/workshop` 卡片「带入画布」→ 画布输入框 1202 字符且 session key 已清空。
+- GenBox 媒体库 1 条 → 点「去改图」→ hash `/genbox/edit?from=<cover>` → 底图预览 naturalWidth 1080、底图来源提示「来自 GenBox 媒体库」；无 JS 异常/控制台错误。
+- 部署：2026-12-26 10:40 CST `qingmeng-gpt:2.7.8`（`sha256:e0c9aceff30c61101ef2bb5be5dedeeb2e5730c505cfa719d22195c4fe71cab4`），`/version=2.7.8`、healthy；DB 快照 `/root/qingmeng_before_278.sql.gz`（86,816,354B）；备份 tag `qingmeng/qingmeng-gpt:2.7.8-pre-210-20261226-024021`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.7.7] 2026-12-26 10:26 — Klong 提示词复制/编辑 + 画布断开来源（正式版）
 
 ### Added — Klong 提示词可直接调整

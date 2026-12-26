@@ -98,6 +98,7 @@
               <RouterLink :to="{ path: '/workshop/create', query: { from: item.id } }" class="up-btn up-btn--sm up-btn--primary">
                 开始创作 <UiIcon name="arrow-right" :size="14" />
               </RouterLink>
+              <button type="button" class="up-btn up-btn--sm" @click="bringToCanvas(item)">带入画布</button>
             </div>
           </div>
         </article>
@@ -148,6 +149,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import AppDialog from '../components/AppDialog.vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
@@ -158,6 +160,8 @@ import { billingApi, errorMessage, workshopApi } from '../api'
 import { copyText } from '../clipboard'
 import { toastError, toastSuccess } from '../toast'
 import type { WorkshopItem } from '../types'
+
+const router = useRouter()
 
 const items = ref<WorkshopItem[]>([])
 const loading = ref(true)
@@ -236,6 +240,11 @@ function openDetail(item: WorkshopItem): void {
 async function copyPrompt(item: WorkshopItem): Promise<void> {
   if (await copyText(item.prompt)) toastSuccess('提示词已复制')
   else toastError('复制失败，请手动选择提示词')
+}
+function bringToCanvas(item: WorkshopItem): void {
+  try { sessionStorage.setItem('qm_canvas_prefill', item.prompt) } catch { /* noop */ }
+  toastSuccess('已带入无限画布提示词输入框')
+  void router.push('/canvas')
 }
 
 function clearFilters(): void {

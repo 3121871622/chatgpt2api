@@ -980,8 +980,17 @@ onMounted(async () => {
   window.addEventListener('keydown', onHistoryKey)
   await loadModels()
   await loadFromQuery()
+  try {
+    const prefill = sessionStorage.getItem('qm_canvas_prefill')
+    if (prefill) {
+      newPrompt.value = prefill
+      sessionStorage.removeItem('qm_canvas_prefill')
+      toastSuccess('已从提示词画廊带入画布输入框')
+    }
+  } catch { /* noop */ }
   await nextTick()
   syncViewport()
+  if (newPrompt.value) document.getElementById('studio-prompt')?.focus()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onDrag)

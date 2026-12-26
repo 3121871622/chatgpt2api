@@ -36,6 +36,7 @@
             <footer>
               <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制</button>
               <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="bringToKlong(item)">带入对话</button>
+              <button type="button" class="up-btn up-btn--sm" @click="bringToCanvas(item)">带入画布</button>
             </footer>
           </div>
         </article>
@@ -98,6 +99,11 @@ function bringToKlong(item: WorkshopItem): void {
   try { sessionStorage.setItem('qm_klong_prefill', item.prompt) } catch { /* noop */ }
   toastSuccess('已带入 Klong 对话输入框')
   void router.push('/klong')
+}
+function bringToCanvas(item: WorkshopItem): void {
+  try { sessionStorage.setItem('qm_canvas_prefill', item.prompt) } catch { /* noop */ }
+  toastSuccess('已带入无限画布提示词输入框')
+  void router.push('/canvas')
 }
 onMounted(load)
 </script>
