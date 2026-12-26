@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.11] 2026-12-26 14:23 — 渠道获取模型按供应商分组（NewAPI vendor + 模型名推断，正式版）
+
+### Added — 参考 NewAPI 的模型供应商
+- 后端 `fetch_models` 解析 NewAPI `/api/pricing` 的 `vendors[]` 与每条模型的 `vendor_id`，返回附加 `model_details:[{name,vendor,vendor_id}]`（保持 `models` 兼容；未匹配的供应商为「未标注」）。
+- 无 vendor 元数据时按模型名称自动识别供应商（gpt/sora→OpenAI、claude→Anthropic、gemini/nano-banana→Google、deepseek、qwen/wan→阿里巴巴、seedream/seedance→字节跳动、minimax、moonshot、grok、kling、glm 等）；NewAPI vendor_id 映射优先，缺失才用名称规则。
+- 渠道模型选择器按供应商分组显示（每个供应商标题 + 数量），新增「按供应商筛选」下拉（含各供应商数量），可与搜索叠加、全选当前筛选只勾当前过滤结果。
+- 测试：新增 NewAPI vendors 映射（Google/OpenAI/未知 fallback）与 6 个模型名推断用例；渠道相关 11 passed；tsc/build 通过。
+
+### Verification — 2.8.11
+- Edge 实测后台渠道弹窗：默认 NewAPI 获取 108 个模型 → 供应商筛选显示 `Google(40) / OpenAI(27) / 字节跳动(15) / Anthropic(14) / 阿里巴巴(3) / xAI(2) / 快手(1) / 未标注(1)` 等 13 组 → 选 Google 后只剩 40 个；取消勾选筛选并切 OpenAI；分别勾 `gemini-2.5-flash-image` 与 `gpt-6` → 「填入所选 (2)」→ 模型绑定最终正好这两个（count2）；无 JS 异常/控制台错误。
+- 部署：2026-12-26 14:26 CST `qingmeng-gpt:2.8.11`（`sha256:cc9b11bd4226acc33ff7ac8cec0e1dc0c519ec17d4fbb1b642f2039d9a102c66`），`/version=2.8.11`、healthy；DB 快照 `/root/qingmeng_before_291.sql.gz`（79,904,492B）；备份 tag `qingmeng/qingmeng-gpt:2.8.11-pre-210-20261226-062613`。
+
 ## [2.8.10] 2026-12-26 13:28 — 渠道 NewAPI 获取模型：勾选填入（正式版）
 
 ### Changed — 获取模型后不再自动全部填入

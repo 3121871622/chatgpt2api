@@ -1023,8 +1023,8 @@ export const userCenterAdminApi = {
     base_url?: string
     api_key?: string
     channel_id?: number
-  }): Promise<{ models: string[]; count: number; source?: string; warning?: string }> {
-    return apiClient.post<never, { models: string[]; count: number; source?: string; warning?: string }>(
+  }): Promise<{ models: string[]; count: number; source?: string; warning?: string; model_details?: Array<{ name: string; vendor: string; vendor_id?: string | number | null }> }> {
+    return apiClient.post<never, { models: string[]; count: number; source?: string; warning?: string; model_details?: Array<{ name: string; vendor: string; vendor_id?: string | number | null }> }>(
       '/api/admin/channels/fetch-models', payload,
     )
   },

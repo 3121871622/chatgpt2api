@@ -60,6 +60,39 @@ def _list(value: object, *, max_items: int = 300) -> list[str]:
     return out[:max_items]
 
 
+def _infer_model_vendor(name: str) -> str:
+    """Infer a provider from a model name when an upstream has no vendor metadata."""
+    lower = name.lower()
+    rules: tuple[tuple[tuple[str, ...], str], ...] = (
+        (("gpt", "sora", "dall-e", "dalle"), "OpenAI"),
+        (("claude",), "Anthropic"),
+        (("gemini", "gemma", "nano-banana", "imagen", "lyria", "veo"), "Google"),
+        (("deepseek",), "DeepSeek"),
+        (("qwen", "qwq", "wanx", "wan-"), "阿里巴巴"),
+        (("seedream", "seedance", "doubao", "bytedance"), "字节跳动"),
+        (("minimax", "hailuo"), "MiniMax"),
+        (("moonshot", "kimi"), "Moonshot"),
+        (("mistral", "mixtral", "codestral", "pixtral"), "Mistral"),
+        (("llama",), "Meta"),
+        (("grok",), "xAI"),
+        (("midjourney", "mj-"), "Midjourney"),
+        (("kling",), "快手"),
+        (("glm", "cogview", "cogvideo"), "智谱"),
+        (("hunyuan",), "腾讯"),
+        (("ernie",), "百度"),
+        (("spark",), "讯飞"),
+        (("step-", "stepfun"), "阶跃星辰"),
+        (("flux", "bfl"), "FLUX"),
+        (("ideogram",), "Ideogram"),
+        (("recraft",), "Recraft"),
+        (("pixverse",), "PixVerse"),
+    )
+    for tokens, vendor in rules:
+        if any(token in lower for token in tokens):
+            return vendor
+    return ""
+
+
 def _int(value: object, default: int, *, low: int, high: int, label: str) -> int:
     try:
         number = int(value)
@@ -249,20 +282,49 @@ class ModelChannelService:
                         break
             elif isinstance(data, list):
                 items = data
+            vendor_names: dict[str, str] = {}
+            raw_vendors = data.get("vendors") if isinstance(data, dict) else None
+            if isinstance(raw_vendors, list):
+                for vendor in raw_vendors:
+                    if not isinstance(vendor, dict):
+                        continue
+                    raw_id = vendor.get("id") if vendor.get("id") is not None else vendor.get("vendor_id")
+                    vendor_name = _clean(vendor.get("name") or vendor.get("vendor") or "")
+                    if raw_id is not None and vendor_name:
+                        vendor_names[str(raw_id)] = vendor_name
+            elif isinstance(raw_vendors, dict):
+                for raw_id, vendor in raw_vendors.items():
+                    if isinstance(vendor, str):
+                        vendor_names[str(raw_id)] = _clean(vendor)
+                    elif isinstance(vendor, dict):
+                        vendor_name = _clean(vendor.get("name") or vendor.get("vendor") or "")
+                        if vendor_name:
+                            vendor_names[str(raw_id)] = vendor_name
             models: list[str] = []
+            model_details: list[dict[str, Any]] = []
             for item in items:
+                vendor = ""
+                vendor_id: object = None
                 if isinstance(item, str):
                     name = item
                 elif isinstance(item, dict):
                     name = _clean(item.get("id") or item.get("name") or item.get("model") or item.get("model_name") or "")
+                    vendor_id = item.get("vendor_id")
+                    vendor = _clean(item.get("vendor") or item.get("vendor_name") or "")
+                    if not vendor and vendor_id is not None:
+                        vendor = vendor_names.get(str(vendor_id), "")
                 else:
                     name = ""
                 if style == "gemini" and name.startswith("models/"):
                     name = name.split("/", 1)[1]
+                if name and not vendor:
+                    vendor = _infer_model_vendor(name)
                 if name and name not in models:
-                    models.append(name[:200])
+                    name = name[:200]
+                    models.append(name)
+                    model_details.append({"name": name, "vendor": vendor[:80] or "未标注", "vendor_id": vendor_id})
             if models:
-                result: dict[str, Any] = {"models": models, "count": len(models), "source": style}
+                result: dict[str, Any] = {"models": models, "count": len(models), "source": style, "model_details": model_details}
                 if style == "newapi" and last_error:
                     result["warning"] = f"API Key 鉴权接口上一次失败（{last_error}）；已从 NewAPI 公开目录获取，调用前请确认 Key 有效。"
                 return result

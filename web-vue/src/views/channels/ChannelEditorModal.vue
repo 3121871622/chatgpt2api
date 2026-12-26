@@ -61,13 +61,27 @@
             <Button size="xs" variant="outline" type="button" :disabled="!pickedModels.length" @click="replaceWithPickedModels">仅保留所选</Button>
             <Button size="xs" variant="outline" type="button" @click="closeModelPicker">关闭</Button>
           </div>
-          <input v-model="pickerQuery" class="ui-textarea-sm mt-2 h-8 w-full font-mono text-[11px]" placeholder="搜索要填入的模型名…" aria-label="搜索上游模型" />
-          <div class="mt-1.5 grid max-h-56 grid-cols-1 gap-1 overflow-auto sm:grid-cols-2">
-            <label v-for="model in visibleFetchedModels" :key="model" class="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-background">
-              <input type="checkbox" :checked="pickedModels.includes(model)" @change="togglePickedModel(model)" />
-              <span class="min-w-0 flex-1 break-all font-mono">{{ model }}</span>
-              <span v-if="existingModels.includes(model)" class="text-[10px] text-emerald-600">已绑定</span>
-            </label>
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <input v-model="pickerQuery" class="ui-textarea-sm h-8 min-w-[12rem] flex-1 font-mono text-[11px]" placeholder="搜索要填入的模型名…" aria-label="搜索上游模型" />
+            <select v-model="vendorFilter" class="h-8 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary" aria-label="按供应商筛选">
+              <option value="">全部供应商 ({{ fetchedModels.length }})</option>
+              <option v-for="vendor in vendorOptions" :key="vendor.name" :value="vendor.name">{{ vendor.name }} ({{ vendor.count }})</option>
+            </select>
+          </div>
+          <div class="mt-1.5 max-h-64 overflow-auto">
+            <p v-if="!visibleModelGroups.length" class="py-3 text-center text-[11px] text-muted-foreground">没有匹配的模型。</p>
+            <section v-for="group in visibleModelGroups" :key="group.vendor" class="mb-2 last:mb-0">
+              <div class="mb-1 flex items-center gap-2 text-[10px] font-semibold text-muted-foreground">
+                <span>{{ group.vendor }}</span><span>{{ group.models.length }} 个模型</span>
+              </div>
+              <div class="grid grid-cols-1 gap-1 sm:grid-cols-2">
+                <label v-for="model in group.models" :key="model" class="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-background">
+                  <input type="checkbox" :checked="pickedModels.includes(model)" @change="togglePickedModel(model)" />
+                  <span class="min-w-0 flex-1 break-all font-mono">{{ model }}</span>
+                  <span v-if="existingModels.includes(model)" class="text-[10px] text-emerald-600">已绑定</span>
+                </label>
+              </div>
+            </section>
           </div>
         </div>
       </FormField>
@@ -118,6 +132,8 @@ const modelsFetchError = ref('')
 const fetchedModels = ref<string[]>([])
 const pickedModels = ref<string[]>([])
 const pickerQuery = ref('')
+const modelVendors = ref<Record<string, string>>({})
+const vendorFilter = ref('')
 const form = reactive({
   name: '', protocol: 'openai', text: true, image: false, video: false, base_url: '', api_key: '',
   modelsText: '', priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
@@ -146,9 +162,34 @@ const protocolBase = computed(() => ({
   recraft: 'https://external.api.recraft.ai',
 }[form.protocol] || 'https://api.example.com/v1'))
 const existingModels = computed(() => splitModels(form.modelsText))
+const vendorOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const model of fetchedModels.value) {
+    const vendor = modelVendors.value[model] || '未标注'
+    counts.set(vendor, (counts.get(vendor) || 0) + 1)
+  }
+  return [...counts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
+})
 const visibleFetchedModels = computed(() => {
   const q = pickerQuery.value.trim().toLowerCase()
-  return fetchedModels.value.filter((model) => !q || model.toLowerCase().includes(q))
+  return fetchedModels.value.filter((model) => {
+    if (vendorFilter.value && (modelVendors.value[model] || '未标注') !== vendorFilter.value) return false
+    return !q || model.toLowerCase().includes(q)
+  })
+})
+const visibleModelGroups = computed(() => {
+  const groups = new Map<string, string[]>()
+  for (const model of visibleFetchedModels.value) {
+    const vendor = modelVendors.value[model] || '未标注'
+    const list = groups.get(vendor) || []
+    list.push(model)
+    groups.set(vendor, list)
+  }
+  return [...groups.entries()]
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .map(([vendor, models]) => ({ vendor, models }))
 })
 const allVisiblePicked = computed(() => visibleFetchedModels.value.length > 0 && visibleFetchedModels.value.every((model) => pickedModels.value.includes(model)))
 
@@ -174,6 +215,8 @@ function fill(channel: AdminModelChannel | null): void {
   fetchedModels.value = []
   pickedModels.value = []
   pickerQuery.value = ''
+  modelVendors.value = {}
+  vendorFilter.value = ''
 }
 
 async function fetchUpstreamModels(): Promise<void> {
@@ -183,6 +226,8 @@ async function fetchUpstreamModels(): Promise<void> {
   fetchedModels.value = []
   pickedModels.value = []
   pickerQuery.value = ''
+  modelVendors.value = {}
+  vendorFilter.value = ''
   if (!form.base_url.trim()) {
     modelsFetchError.value = '请先填写上游地址，再获取模型。'
     return
@@ -197,10 +242,13 @@ async function fetchUpstreamModels(): Promise<void> {
       ...(props.channel ? { channel_id: props.channel.id } : {}),
     })
     fetchedModels.value = result.models || []
+    modelVendors.value = Object.fromEntries((result.model_details || []).filter((item) => item.name && item.vendor).map((item) => [item.name, item.vendor]))
     pickedModels.value = []
     pickerQuery.value = ''
+    vendorFilter.value = ''
     const sourceLabels: Record<string, string> = { openai: 'OpenAI /v1/models', gemini: 'Gemini /v1beta/models', anthropic: 'Anthropic /v1/models', newapi: 'NewAPI /api/pricing' }
-    modelsFetchNotice.value = `已从 ${sourceLabels[result.source || ''] || '上游模型列表'} 获取 ${result.count || (result.models || []).length} 个模型，请勾选要填入的模型。${result.warning ? ` ${result.warning}` : ''}`
+    const vendorCount = new Set(Object.values(modelVendors.value)).size
+    modelsFetchNotice.value = `已从 ${sourceLabels[result.source || ''] || '上游模型列表'} 获取 ${result.count || (result.models || []).length} 个模型${vendorCount ? `、${vendorCount} 个供应商` : ''}，请勾选要填入的模型。${result.warning ? ` ${result.warning}` : ''}`
     toast.success(`已获取 ${result.count || (result.models || []).length} 个模型`)
   } catch (err) {
     modelsFetchError.value = errorMessage(err, '获取上游模型失败，请检查上游地址和 API Key')
@@ -242,6 +290,8 @@ function closeModelPicker(): void {
   fetchedModels.value = []
   pickedModels.value = []
   pickerQuery.value = ''
+  modelVendors.value = {}
+  vendorFilter.value = ''
 }
 
 function close(): void {

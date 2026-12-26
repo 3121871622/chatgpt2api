@@ -285,3 +285,73 @@ def test_channel_fetch_models_gemini_v1_root_and_newapi_pricing_fallback(tmp_pat
     assert got["models"] == ["gemini-2.5-flash-image", "gpt-image-2"]
     assert got["source"] == "newapi"
     assert "401" in got.get("warning", "")
+
+
+def test_channel_fetch_models_newapi_includes_vendor_details(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit=0):
+            return (
+                b'{"success":true,"data":['
+                b'{"model_name":"gemini-4-neon","vendor_id":3},'
+                b'{"model_name":"gpt-6","vendor_id":1},'
+                b'{"model_name":"mystery-x","vendor_id":99},'
+                b'{"model_name":"plain"}],'
+                b'"vendors":[{"id":3,"name":"Google","icon":"Gemini.Color"},'
+                b'{"id":1,"name":"OpenAI","icon":"OpenAI"}]}'
+            )
+
+    monkeypatch.setattr(
+        channel_module.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeResponse()
+    )
+    got = ModelChannelService().fetch_models({
+        "protocol": "openai", "base_url": "https://api.klong.test", "mode": "newapi",
+    })
+    assert got["source"] == "newapi"
+    assert got["models"] == ["gemini-4-neon", "gpt-6", "mystery-x", "plain"]
+    assert [(item["name"], item["vendor"]) for item in got["model_details"]] == [
+        ("gemini-4-neon", "Google"),
+        ("gpt-6", "OpenAI"),
+        ("mystery-x", "未标注"),
+        ("plain", "未标注"),
+    ]
+
+
+def test_channel_fetch_models_infers_vendor_from_model_name(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, _limit=0):
+            return (
+                b'{"data":[{"id":"gpt-6"},{"id":"claude-sonnet"},'
+                b'{"id":"deepseek-chat"},{"id":"qwen-max"},'
+                b'{"id":"seedream-5"},{"id":"gemini-4-neon"}]}'
+            )
+
+    monkeypatch.setattr(
+        channel_module.urllib.request, "urlopen", lambda *_args, **_kwargs: FakeResponse()
+    )
+    got = ModelChannelService().fetch_models({
+        "protocol": "openai", "base_url": "https://api.example.test",
+    })
+    assert [(item["name"], item["vendor"]) for item in got["model_details"]] == [
+        ("gpt-6", "OpenAI"),
+        ("claude-sonnet", "Anthropic"),
+        ("deepseek-chat", "DeepSeek"),
+        ("qwen-max", "阿里巴巴"),
+        ("seedream-5", "字节跳动"),
+        ("gemini-4-neon", "Google"),
+    ]
