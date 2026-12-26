@@ -138,7 +138,7 @@
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
             <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
-          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }">
+          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <div class="up-canvasnode__headleft">
                 <button type="button" class="up-canvasnode__select" :aria-label="selectedIds.includes(round.id) ? '取消选择节点' : '选择节点'" :aria-pressed="selectedIds.includes(round.id)" @click.stop="toggleSelected(round.id)"><span v-if="selectedIds.includes(round.id)">✓</span></button>
@@ -817,6 +817,12 @@ function toggleSelected(idValue: string): void {
   selectedIds.value = selectedIds.value.includes(idValue)
     ? selectedIds.value.filter((id) => id !== idValue)
     : [...selectedIds.value, idValue]
+}
+function onNodeClick(event: MouseEvent, round: CanvasRound): void {
+  if (!(event.ctrlKey || event.metaKey || event.shiftKey)) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, a, input, textarea, select')) return
+  toggleSelected(round.id)
 }
 function toggleSelectAll(): void {
   selectedIds.value = allSelected.value ? [] : rounds.value.map((round) => round.id)
