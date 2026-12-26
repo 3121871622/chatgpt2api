@@ -36,7 +36,7 @@
             <div v-if="message.generating" class="up-klongmsg__wait"><UiIcon name="loader" :size="18" /><span>正在生成图片，通常需要几十秒…</span></div>
             <div v-else-if="message.error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ message.error }}</div></div>
             <div v-else-if="message.images?.length" class="up-klongmsg__images">
-              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a></figcaption></figure>
+              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><button type="button" class="up-linkbtn" @click="useResultAsReference(url)">作为参考图</button><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a><a :href="url" :download="`klong-result-${index + 1}.png`" class="up-link">下载</a></figcaption></figure>
             </div>
           </article>
         </div>
@@ -192,6 +192,24 @@ function clearMask(): void {
   maskFile.value = null
   maskPreview.value = ''
   maskName.value = ''
+}
+async function useResultAsReference(url: string): Promise<void> {
+  try {
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`图片读取失败 (${response.status})`)
+    const blob = await response.blob()
+    if (!blob.type.startsWith('image/')) throw new Error('返回内容不是图片')
+    clearMask()
+    if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)
+    referenceObjectUrl = URL.createObjectURL(blob)
+    referenceFile.value = new File([blob], 'klong-result.png', { type: blob.type || 'image/png' })
+    referencePreview.value = referenceObjectUrl
+    referenceName.value = '上一张生成结果'
+    error.value = ''
+    toastSuccess('已设为参考图，可点「让 Agent 修改」继续')
+  } catch (err) {
+    error.value = errorMessage(err, '结果图设为参考图失败，请手动下载后上传')
+  }
 }
 
 function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }
