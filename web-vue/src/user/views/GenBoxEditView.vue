@@ -44,6 +44,9 @@
         </div>
         <div v-if="annotationMode" class="up-genboxedit__tools">
           <button v-for="tool in drawTools" :key="tool.id" type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': drawTool === tool.id }" @click.stop="drawTool = tool.id">{{ tool.label }}</button>
+          <span style="flex: 1 1 auto"></span>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canMarkUndo" @click="undoMarks">撤销</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canMarkRedo" @click="redoMarks">重做</button>
         </div>
         <div v-if="annotations.length || shapes.length" class="up-genboxedit__annotationlist">
           <div v-for="(annotation, index) in annotations" :key="annotation.id" class="up-genboxedit__annotationrow">
@@ -107,7 +110,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
@@ -147,8 +150,64 @@ const drawTool = ref<DrawTool>('pin')
 const shapes = ref<DrawShape[]>([])
 const draftShape = ref<DrawShape | null>(null)
 const allShapes = computed(() => draftShape.value ? [...shapes.value, draftShape.value] : shapes.value)
+const markUndo = ref<string[]>([])
+const markRedo = ref<string[]>([])
+const canMarkUndo = computed(() => markUndo.value.length > 1)
+const canMarkRedo = computed(() => markRedo.value.length > 0)
+let markTimer: number | null = null
+let markGuard = false
 const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
 const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+
+function markSnapshot(): string {
+  return JSON.stringify({ annotations: annotations.value, shapes: shapes.value })
+}
+function initMarkHistory(): void {
+  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
+  markUndo.value = [markSnapshot()]
+  markRedo.value = []
+}
+function scheduleMarkHistory(): void {
+  if (markGuard) return
+  if (markTimer !== null) window.clearTimeout(markTimer)
+  markTimer = window.setTimeout(() => {
+    markTimer = null
+    const snapshot = markSnapshot()
+    if (snapshot === markUndo.value[markUndo.value.length - 1]) return
+    markUndo.value = [...markUndo.value, snapshot].slice(-50)
+    markRedo.value = []
+  }, 350)
+}
+async function undoMarks(): Promise<void> {
+  if (!canMarkUndo.value) return
+  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
+  const current = markSnapshot()
+  if (current !== markUndo.value[markUndo.value.length - 1]) markUndo.value = [...markUndo.value, current]
+  const previous = markUndo.value[markUndo.value.length - 2]
+  markUndo.value = markUndo.value.slice(0, -1)
+  markRedo.value = [...markRedo.value, current]
+  markGuard = true
+  const data = JSON.parse(previous) as { annotations?: Annotation[]; shapes?: DrawShape[] }
+  annotations.value = data.annotations || []
+  shapes.value = data.shapes || []
+  draftShape.value = null
+  await nextTick()
+  markGuard = false
+}
+async function redoMarks(): Promise<void> {
+  if (!canMarkRedo.value) return
+  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
+  const next = markRedo.value[markRedo.value.length - 1]
+  markRedo.value = markRedo.value.slice(0, -1)
+  markUndo.value = [...markUndo.value, next]
+  markGuard = true
+  const data = JSON.parse(next) as { annotations?: Annotation[]; shapes?: DrawShape[] }
+  annotations.value = data.annotations || []
+  shapes.value = data.shapes || []
+  draftShape.value = null
+  await nextTick()
+  markGuard = false
+}
 
 function pickFile(event: Event): void {
   const input = event.target as HTMLInputElement
@@ -167,6 +226,7 @@ function pickFile(event: Event): void {
   shapes.value = []
   draftShape.value = null
   annotationMode.value = false
+  initMarkHistory()
   error.value = ''
 }
 function useAsSource(url: string): void {
@@ -180,6 +240,7 @@ function useAsSource(url: string): void {
   shapes.value = []
   draftShape.value = null
   annotationMode.value = false
+  initMarkHistory()
   document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   document.getElementById('genbox-edit-prompt')?.focus()
 }
@@ -375,6 +436,7 @@ async function generate(): Promise<void> {
     shapes.value = []
     draftShape.value = null
     annotationMode.value = false
+    initMarkHistory()
     toastSuccess('已生成新版本')
   } catch (err) {
     error.value = errorMessage(err, '改图失败，请稍后重试')
@@ -404,7 +466,9 @@ async function enhancePrompt(): Promise<void> {
   finally { assistBusy.value = false }
 }
 
+watch([annotations, shapes], scheduleMarkHistory, { deep: true })
 onMounted(async () => {
+  initMarkHistory()
   try {
     const result = await billingApi.pricing()
     const all = result.items || []
@@ -413,7 +477,11 @@ onMounted(async () => {
     model.value = imageModels.value[0]?.model || ''
   } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
 })
-onBeforeUnmount(() => { for (const url of createdObjectUrls) URL.revokeObjectURL(url); createdObjectUrls.clear() })
+onBeforeUnmount(() => {
+  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
+  for (const url of createdObjectUrls) URL.revokeObjectURL(url)
+  createdObjectUrls.clear()
+})
 </script>
 
 <style scoped>
