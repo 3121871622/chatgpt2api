@@ -35,3 +35,29 @@ export function addGenBoxLibrary(item: Omit<GenBoxLibraryItem, 'id' | 'createdAt
 export function removeGenBoxLibrary(id: string): void {
   write(listGenBoxLibrary().filter((item) => item.id !== id))
 }
+
+export function importGenBoxLibrary(raw: unknown): { added: number; skipped: number } {
+  const incoming = Array.isArray(raw) ? raw : []
+  const items = listGenBoxLibrary()
+  const seen = new Set(items.map((item) => item.url))
+  let added = 0
+  let skipped = 0
+  for (const value of incoming) {
+    const item = value as Partial<GenBoxLibraryItem> | null
+    if (!item || typeof item.url !== 'string' || !item.url || typeof item.prompt !== 'string') { skipped += 1; continue }
+    if (seen.has(item.url) || items.length >= 200) { skipped += 1; continue }
+    seen.add(item.url)
+    const source: GenBoxLibraryItem['source'] = item.source === 'edit' || item.source === 'canvas' || item.source === 'klong' ? item.source : 'compare'
+    items.push({
+      id: typeof item.id === 'string' && item.id ? item.id : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      url: item.url,
+      prompt: item.prompt.slice(0, 20000),
+      model: String(item.model || '未知模型'),
+      source,
+      createdAt: Number(item.createdAt) || Date.now(),
+    })
+    added += 1
+  }
+  write(items.slice(0, 200))
+  return { added, skipped }
+}

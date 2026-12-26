@@ -17,6 +17,9 @@
         <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option><option value="canvas">无限画布</option><option value="klong">Klong</option>
       </select>
       <span class="up-field__hint">{{ filtered.length }} / {{ items.length }} 张</span>
+      <button type="button" class="up-btn up-btn--sm" :disabled="!items.length" @click="exportLibrary">导出媒体库</button>
+      <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入媒体库</button>
+      <input ref="importInput" type="file" accept="application/json,.json" hidden @change="importLibrary" />
     </div>
 
     <div v-if="!items.length" class="up-genboxlibrary__empty">
@@ -49,12 +52,13 @@ import { computed, onMounted, ref } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
-import { listGenBoxLibrary, removeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { importGenBoxLibrary, listGenBoxLibrary, removeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { toastError, toastSuccess } from '../toast'
 
 const items = ref<GenBoxLibraryItem[]>([])
 const query = ref('')
 const sourceFilter = ref('')
+const importInput = ref<HTMLInputElement | null>(null)
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
   return items.value.filter((item) => {
@@ -71,6 +75,34 @@ function remove(item: GenBoxLibraryItem): void {
 async function copyPrompt(item: GenBoxLibraryItem): Promise<void> {
   if (await copyText(item.prompt)) toastSuccess('提示词已复制')
   else toastError('复制失败，请手动选择提示词')
+}
+function exportLibrary(): void {
+  if (!items.value.length) { toastError('媒体库为空，无可导出内容'); return }
+  const payload = { format: 'qingmeng-genbox-library', version: 1, exportedAt: new Date().toISOString(), items: items.value }
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `qingmeng-genbox-library-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}.json`
+  link.click()
+  URL.revokeObjectURL(url)
+}
+async function importLibrary(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  try {
+    const parsed = JSON.parse(await file.text())
+    const raw = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.items) ? parsed.items : null)
+    if (!raw) throw new Error('缺少 items 数组')
+    if (!window.confirm(`将导入 ${raw.length} 条媒体记录，按 URL 去重合并到当前媒体库，继续吗？`)) return
+    const result = importGenBoxLibrary(raw)
+    load()
+    toastSuccess(`媒体库已合并：新增 ${result.added} 张，跳过 ${result.skipped} 条`)
+  } catch (err) {
+    toastError(err instanceof Error ? err.message : '媒体库 JSON 无法解析')
+  }
 }
 onMounted(load)
 </script>

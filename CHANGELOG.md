@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.6] 2026-12-26 11:52 — GenBox 媒体库导出 / 合并导入 JSON（正式版）
+
+### Added — 媒体库备份
+- 工具条新增「导出媒体库」（format `qingmeng-genbox-library`, version1, exportedAt, items）和「导入媒体库」。
+- `importGenBoxLibrary(raw)` 按 URL 去重、最多200条，source 仅 compare/edit/canvas/klong、prompt限20000、model缺省「未知模型」；缺 items/解析失败 toast错误；导入前确认，跳过数量会提示。
+- 本批 2.8.5 后累积至 2.8.6 再升一次版本。
+
+### Verification — 2.8.6
+- Edge 实测 `/user/#/genbox/library`：预置2条 → 点导出捕获 JSON `{format:'qingmeng-genbox-library',version:1,count:2,keys:[format,version,exportedAt,items]}`；用 DataTransfer 导入2条（1 URL 重复跳过 + 1 新 source=klong）→ 3条，新增文本「new imported」来源 Klong；无 JS 异常/控制台错误。
+- 部署：2026-12-26 11:54 CST `qingmeng-gpt:2.8.6`（`sha256:355f0c2020629d8d67bf2f77ea4f44877b581c9c374c43498b352666f458ed1b`），`/version=2.8.6`、healthy；DB 快照 `/root/qingmeng_before_286.sql.gz`（79,708,823B）；备份 tag `qingmeng/qingmeng-gpt:2.8.6-pre-210-20261226-035422`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.5] 2026-12-26 11:43 — 无限画布便签拖动（正式版）
 
 ### Added — 便签拖动
