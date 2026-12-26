@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.1] 2026-12-26 11:07 — Klong 历史会话（正式版）
+
+### Added — 本地会话保存 / 载入 / 删除
+- Klong 对话标题旁「历史会话」按钮展开面板：保存当前对话（prompt 名称，最多20条、名称60字符）、载入（替换前确认）、删除；存储 localStorage `qm_klong_sessions_v1`。
+- 载入时 clone 消息并重置 `generating=false/error=''` 后写回 `qm_klong_agent_chat_v1`；不调用后端，不影响计费规则。
+- 本批从 2.8.0 累积到 2.8.1 后再统一升版本，不提前占版本号。
+
+### Verification — 2.8.1
+- Edge 实测 `/user/#/klong`：预置 2 条对话 → 历史会话→保存 → localStorage `qm_klong_sessions_v1` 1条 `{title:'测试历史',count:2}` → 清空对话 rows0 → 点历史行载入 → rows2、首条文本「历史会话测试问题」、sessions 保留1 → 删除后 sessions0、当前对话仍2；无 JS 异常/控制台错误。
+- 部署：2026-12-26 11:10 CST `qingmeng-gpt:2.8.1`（`sha256:1c5057100d12c7e446b87e96a54eb1008aba79feac98b76f9074d363bf87b0b0`），`/version=2.8.1`、healthy；DB 快照 `/root/qingmeng_before_281.sql.gz`（81,704,126B）；备份 tag `qingmeng/qingmeng-gpt:2.8.1-pre-210-20261226-030933`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.0] 2026-12-26 10:57 — 无限画布重试选中 / 清空当前画布（正式版）
 
 ### Added — 批量重试

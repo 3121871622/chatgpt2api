@@ -15,9 +15,18 @@
           <div class="up-klong__chatactions">
             <button type="button" class="up-linkbtn" @click="exportChat">导出对话</button>
             <button type="button" class="up-linkbtn" @click="chatImportInput?.click()">导入对话</button>
+            <button type="button" class="up-linkbtn" @click="showSessions = !showSessions">历史会话</button>
             <input ref="chatImportInput" class="up-klong__file" type="file" accept="application/json,.json" @change="importChat" />
             <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
           </div>
+        </div>
+        <div v-if="showSessions" class="up-klong__sessions">
+          <div class="up-klong__sessionshead"><strong>历史会话</strong><span class="up-field__hint">{{ sessions.length }} / 20 条已保存</span><button type="button" class="up-btn up-btn--sm" @click="saveSession">保存当前对话</button></div>
+          <p v-if="!sessions.length" class="up-field__hint">还没有保存的历史会话：对话有内容后点「保存当前对话」，之后可载入/删除。</p>
+          <article v-for="item in sessions" :key="item.id" class="up-klong__sessionrow">
+            <button type="button" class="up-linkbtn up-klong__sessionopen" @click="loadSession(item)"><strong>{{ item.title }}</strong><span>{{ item.messages.length }} 条 · {{ new Date(item.updatedAt).toLocaleString('zh-CN') }}</span></button>
+            <button type="button" class="up-linkbtn" @click="deleteSession(item.id)">删除</button>
+          </article>
         </div>
         <div v-if="!messages.length" class="up-klong__empty">
           <UiIcon name="sparkles" :size="30" />
@@ -122,8 +131,10 @@ type KlongMessage = {
   generating: boolean
   status?: 'running' | 'error'
 }
+type KlongSession = { id: string; title: string; messages: KlongMessage[]; updatedAt: number }
 
 const KEY = 'qm_klong_agent_chat_v1'
+const SESSIONS_KEY = 'qm_klong_sessions_v1'
 const ideas = ['雨夜霓虹街头的橘猫，电影感竖版', '用等距视角画一台透明外壳的复古相机', '给上一轮画面换成水彩插画风格，保留构图']
 const skills = [
   { id: 'none', label: '通用创作', description: '', instruction: '' },
@@ -134,6 +145,8 @@ const skills = [
   { id: 'product', label: '产品摄影', description: '棚拍质感、材质细节、干净高级。', instruction: '产品摄影：棚拍布光、干净背景、材质与细节清晰、画面高级有质感；保持产品形态真实，不添加水印或无关文字。' },
 ]
 const messages = ref<KlongMessage[]>([])
+const sessions = ref<KlongSession[]>([])
+const showSessions = ref(false)
 const chatImportInput = ref<HTMLInputElement | null>(null)
 const skillId = ref('none')
 const activeSkill = computed(() => skills.find((skill) => skill.id === skillId.value) || skills[0])
@@ -329,6 +342,51 @@ function clearChat(): void {
   error.value = ''
   save()
 }
+function persistSessions(): void {
+  try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.value.slice(0, 20))) } catch { /* noop */ }
+}
+function restoreSessions(): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '[]')
+    sessions.value = Array.isArray(raw)
+      ? raw
+          .filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string' && Array.isArray(item.messages))
+          .slice(0, 20)
+          .map((item): KlongSession => ({
+            id: item.id, title: item.title, messages: item.messages, updatedAt: Number(item.updatedAt) || Date.now(),
+          }))
+      : []
+  } catch { sessions.value = [] }
+}
+function saveSession(): void {
+  if (!messages.value.length) { error.value = '当前对话为空，无需保存'; return }
+  const firstUser = messages.value.find((m) => m.role === 'user')?.content || 'Klong 历史会话'
+  const value = window.prompt('会话名称', firstUser.slice(0, 24))
+  if (value === null) return
+  const title = value.trim().slice(0, 60)
+  if (!title) { error.value = '会话名称不能为空'; return }
+  sessions.value = [{
+    id: id(), title, messages: JSON.parse(JSON.stringify(messages.value)) as KlongMessage[], updatedAt: Date.now(),
+  }, ...sessions.value].slice(0, 20)
+  persistSessions()
+  error.value = ''
+  toastSuccess(`已保存历史会话「${title}」`)
+}
+function loadSession(item: KlongSession): void {
+  if (messages.value.length && !window.confirm(`载入「${item.title}」会替换当前对话，继续吗？`)) return
+  messages.value = (JSON.parse(JSON.stringify(item.messages)) as KlongMessage[])
+    .map((m) => ({ ...m, generating: false, error: '', images: Array.isArray(m.images) ? m.images : [] }))
+  error.value = ''
+  showSessions.value = false
+  save()
+  toastSuccess(`已载入「${item.title}」`)
+}
+function deleteSession(sessionId: string): void {
+  sessions.value = sessions.value.filter((item) => item.id !== sessionId)
+  persistSessions()
+  toastSuccess('已删除历史会话')
+}
+
 function exportChat(): void {
   const payload = {
     format: 'qingmeng-klong-chat',
@@ -379,6 +437,7 @@ async function importChat(event: Event): Promise<void> {
 watch(messages, save, { deep: true })
 onMounted(async () => {
   restore()
+  restoreSessions()
   try {
     const prefill = sessionStorage.getItem('qm_klong_prefill')
     if (prefill) { draft.value = prefill; sessionStorage.removeItem('qm_klong_prefill') }
@@ -393,6 +452,14 @@ onBeforeUnmount(() => { save(); clearReference() })
 .up-klong__chat { padding: 16px; display: flex; flex-direction: column; gap: 10px; min-height: 520px; }
 .up-klong__chattop { display: flex; justify-content: space-between; align-items: center; }
 .up-klong__chatactions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.up-klong__sessions { border: 1px solid hsl(var(--border)); border-radius: 9px; padding: 9px; display: flex; flex-direction: column; gap: 6px; }
+.up-klong__sessionshead { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.up-klong__sessionshead strong { margin-right: 2px; }
+.up-klong__sessionshead button { margin-left: auto; }
+.up-klong__sessionrow { display: flex; align-items: center; gap: 6px; border-top: 1px solid hsl(var(--border)); padding-top: 5px; }
+.up-klong__sessionopen { flex: 1; text-align: left; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.up-klong__sessionopen strong { font-size: 12px; overflow-wrap: anywhere; }
+.up-klong__sessionopen span { font-size: 10px; color: hsl(var(--muted-foreground)); }
 .up-klong__chattop h2 { margin: 2px 0 0; }
 .up-klong__empty { display: flex; flex-direction: column; align-items: center; text-align: center; gap: 7px; padding: 32px 12px; color: hsl(var(--muted-foreground)); }
 .up-klong__empty strong { color: hsl(var(--foreground)); font-size: 16px; }
