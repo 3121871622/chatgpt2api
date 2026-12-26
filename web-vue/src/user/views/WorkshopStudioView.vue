@@ -691,8 +691,17 @@ function resetView(): void {
 }
 
 function initHistory(): void {
-  undoStack.value = [JSON.stringify(rounds.value)]
+  undoStack.value = [historySnapshot()]
   redoStack.value = []
+}
+function historySnapshot(): string {
+  return JSON.stringify({ rounds: rounds.value, notes: notes.value })
+}
+function restoreHistorySnapshot(snapshot: string): void {
+  const parsed = JSON.parse(snapshot) as CanvasRound[] | { rounds?: CanvasRound[]; notes?: CanvasNote[] }
+  if (Array.isArray(parsed)) { rounds.value = parsed; return }
+  rounds.value = Array.isArray(parsed.rounds) ? parsed.rounds : []
+  notes.value = Array.isArray(parsed.notes) ? parsed.notes : []
 }
 
 function scheduleHistory(): void {
@@ -700,7 +709,7 @@ function scheduleHistory(): void {
   if (historyTimer !== null) window.clearTimeout(historyTimer)
   historyTimer = window.setTimeout(() => {
     historyTimer = null
-    const snapshot = JSON.stringify(rounds.value)
+    const snapshot = historySnapshot()
     if (snapshot === undoStack.value[undoStack.value.length - 1]) return
     undoStack.value = [...undoStack.value, snapshot].slice(-50)
     redoStack.value = []
@@ -710,13 +719,13 @@ function scheduleHistory(): void {
 async function undo(): Promise<void> {
   if (!canUndo.value) return
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
-  const current = JSON.stringify(rounds.value)
+  const current = historySnapshot()
   if (current !== undoStack.value[undoStack.value.length - 1]) undoStack.value = [...undoStack.value, current]
   const previous = undoStack.value[undoStack.value.length - 2]
   undoStack.value = undoStack.value.slice(0, -1)
   redoStack.value = [...redoStack.value, current]
   historyGuard = true
-  rounds.value = JSON.parse(previous) as CanvasRound[]
+  restoreHistorySnapshot(previous)
   saveState()
   await nextTick()
   historyGuard = false
@@ -729,7 +738,7 @@ async function redo(): Promise<void> {
   redoStack.value = redoStack.value.slice(0, -1)
   undoStack.value = [...undoStack.value, next]
   historyGuard = true
-  rounds.value = JSON.parse(next) as CanvasRound[]
+  restoreHistorySnapshot(next)
   saveState()
   await nextTick()
   historyGuard = false
@@ -1100,6 +1109,7 @@ function clearChat(): void {
 
 watch([rounds, chat, notes], saveState, { deep: true })
 watch(rounds, scheduleHistory, { deep: true })
+watch(notes, scheduleHistory, { deep: true })
 watch(rounds, () => {
   const ids = new Set(rounds.value.map((round) => round.id))
   if (selectedIds.value.some((id) => !ids.has(id))) selectedIds.value = selectedIds.value.filter((id) => ids.has(id))

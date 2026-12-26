@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.8] 2026-12-26 12:11 — 画布便签纳入撤销 / 重做（正式版）
+
+### Added — 便签 undo/redo
+- 撤销快照从 rounds 数组改为 `{rounds, notes}` JSON，`historySnapshot()`/`restoreHistorySnapshot()` 共用且兼容旧数组；`watch(notes, scheduleHistory,{deep:true})` 350ms 防抖，便签添加/删除/拖动/编辑进 50 步 undo/redo。
+- undo/redo 同时恢复节点与便签并 saveState；进度文档同步改为「便签纳入撤销/重做」。
+- 本批 2.8.7 后累积至 2.8.8 再升一次版本。
+
+### Verification — 2.8.8
+- Edge 实测 `/user/#/canvas`：清空→添加便签→输入「撤销测试」→ 撤销1 回空文本（note仍1）→ 撤销2 回无便签 → 重做2 恢复便签+文本「撤销测试」；无 JS 异常/控制台错误。
+- 部署：2026-12-26 12:13 CST `qingmeng-gpt:2.8.8`（`sha256:302e02da5a91b794e5fed45bcd92f701b8d73ea53141858200c2145c3bf00990`），`/version=2.8.8`、healthy；DB 快照 `/root/qingmeng_before_288.sql.gz`（79,627,687B）；备份 tag `qingmeng/qingmeng-gpt:2.8.8-pre-210-20261226-041320`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.7] 2026-12-26 12:03 — GenBox 媒体库批量选择 / 删除选中（正式版）
 
 ### Added — 媒体库批量管理
