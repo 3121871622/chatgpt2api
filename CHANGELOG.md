@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.15] 2026-12-26 18:17 — 修复渠道分组保存不生效（正式版）
+
+### Fixed — 渠道分组保存被 API schema 丢弃
+- 复现：编辑渠道勾选 `绘画 huihua` → 保存→ `/api/admin/channels` 仍为 `["default"]`。根因：`ModelChannelPayload` 没有 `groups` 字段，Pydantic `extra="ignore"` 把前端发来的 groups 丢弃，服务层/数据库兼容本身正常。
+- 修复：`api/user_model_admin.py` 的 `ModelChannelPayload` 增加 `groups: Any = None`；API 层测试补 PUT groups 断言（create groups default、PUT 后 default+vip）。
+- 测试：`test_user_model_admin_api + test_user_model_management + test_user_billing` 30 passed；待浏览器端复测「勾选-保存-读回-恢复」闭环。
+
+### Verification — 2.8.15
+- Edge 复测 2.8.15：编辑渠道 id2 → 勾选「绘画 huihua」→ 保存 → `/api/admin/channels` 读回 `groups:["default","huihua"]` → 用 API 恢复 `["default"]`；无 JS 异常/控制台错误。修复前同一操作读回仍是 `["default"]`（`ModelChannelPayload` extra=ignore 丢弃 groups）。
+- 部署：2026-12-26 18:20 CST `qingmeng-gpt:2.8.15`（`sha256:4f9af64883170452914ad384814f462de1ad77c1e03b0e3d3f1db938470b4768`），`/version=2.8.15`、healthy；DB 快照 `/root/qingmeng_before_295.sql.gz`（57,529,977B）；备份 tag `qingmeng/qingmeng-gpt:2.8.15-pre-210-20261226-101917`。
+
 ## [2.8.14] 2026-12-26 15:29 — 按渠道分组过滤模型可见性（正式版）
 
 ### Changed — 渠道分组开始参与模型广场可见性

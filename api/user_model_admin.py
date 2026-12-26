@@ -42,6 +42,7 @@ class ModelChannelPayload(BaseModel):
     name: str | None = None
     protocol: str | None = None
     capabilities: Any = None
+    groups: Any = None
     base_url: str | None = None
     api_key: str | None = None
     models: Any = None

@@ -72,6 +72,10 @@ def test_model_profile_promotion_and_channel_admin_api(tmp_path, monkeypatch):
     assert channel.status_code == 200, channel.text
     data = channel.json()
     assert data["api_key_configured"] is True and "sk-secret" not in str(data)
+    assert data["groups"] == ["default"]
+    updated = client.put(f"/api/admin/channels/{data['id']}", json={"groups": ["default", "vip"]})
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["groups"] == ["default", "vip"]
     listed = client.get("/api/admin/channels")
     assert listed.status_code == 200 and listed.json()["items"][0]["models"] == ["gpt-image-2"]
     assert client.delete(f"/api/admin/channels/{data['id']}").status_code == 200
