@@ -5,7 +5,7 @@
         <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
-      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。独立菜单先迁移 Agent 对话→绘画；图像全套、视频、提示词画廊和 Agent Skills 继续迁入本菜单。
+      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。提示词画廊与 Agent 技能已在同菜单提供；Agent 改写与图片生成的实际费用以调用账单为准。
     </PageHead>
 
     <div class="up-klong__grid">
@@ -61,7 +61,7 @@
           <label for="klong-input">和 Agent 说你想画什么</label>
           <textarea id="klong-input" v-model="draft" class="up-textarea" rows="3" maxlength="4000" placeholder="描述想法，或说怎么修改上一张画面" @keydown.enter.exact.prevent="send"></textarea>
           <div class="up-klong__sendrow">
-            <span class="up-field__hint">Enter 发送 · Shift+Enter 换行 · 点「生成图片」才扣费</span>
+            <span class="up-field__hint">Enter 发送 · Shift+Enter 换行 · Agent 改写按文本模型 token 计费，生成图片另按图像模型计费</span>
             <button type="submit" class="up-btn up-btn--primary" :disabled="busy || !draft.trim() || !chatModel"><UiIcon :name="busy ? 'loader' : 'sparkles'" :size="15" />{{ busy ? 'Agent 正在思考…' : '发送' }}</button>
           </div>
         </form>
@@ -71,15 +71,17 @@
         <p class="up-kicker">MODEL SETTINGS</p>
         <h2>生成设置</h2>
         <label>Agent 文本模型
-          <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+          <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ modelOptionText(m) }}</option></select>
         </label>
+        <p v-if="chatPriceHint" class="up-field__hint">{{ chatPriceHint }}</p>
         <label>Agent 技能
           <select v-model="skillId" class="up-input"><option v-for="skill in skills" :key="skill.id" :value="skill.id">{{ skill.label }}</option></select>
         </label>
         <p v-if="activeSkill.instruction" class="up-field__hint">{{ activeSkill.description }}</p>
         <label>绘画模型
-          <select v-model="imageModel" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+          <select v-model="imageModel" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ modelOptionText(m) }}</option></select>
         </label>
+        <p v-if="imageEstimateText" class="up-field__hint">{{ imageEstimateText }}</p>
         <div class="up-klong__options">
           <label>尺寸 <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select></label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
@@ -105,7 +107,7 @@
           </div>
           <p v-else class="up-field__hint">可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。</p>
         </div>
-        <p class="up-field__hint">Agent 只负责理解和改写提示词；点击「生成图片」后才会调用图像模型并按当前账号钱包计费。</p>
+        <p class="up-field__hint">{{ klongBillingHint }}</p>
         <p v-if="modelsError" class="up-klong__err">{{ modelsError }}</p>
       </aside>
     </div>
@@ -117,7 +119,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
+import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
+import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
+import { useUserAuthStore } from '../stores/auth'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -135,6 +140,7 @@ type KlongSession = { id: string; title: string; messages: KlongMessage[]; updat
 
 const KEY = 'qm_klong_agent_chat_v1'
 const SESSIONS_KEY = 'qm_klong_sessions_v1'
+const auth = useUserAuthStore()
 const ideas = ['雨夜霓虹街头的橘猫，电影感竖版', '用等距视角画一台透明外壳的复古相机', '给上一轮画面换成水彩插画风格，保留构图']
 const skills = [
   { id: 'none', label: '通用创作', description: '', instruction: '' },
@@ -170,6 +176,47 @@ const maskPreview = ref('')
 const maskName = ref('')
 let maskObjectUrl = ''
 const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+const activeChatModel = computed(() => chatModels.value.find((m) => m.model === chatModel.value) || null)
+const activeImageModel = computed(() => imageModels.value.find((m) => m.model === imageModel.value) || null)
+
+function modelOptionText(item: PriceItem): string {
+  return `${item.display_name || item.model} · ${priceText(item)}`
+}
+
+const chatPriceHint = computed(() => {
+  const model = activeChatModel.value
+  if (!model) return ''
+  if (priceIsFree(model)) return '当前文本模型免费，Agent 改写不产生文本模型费用。'
+  return `Agent 改写按该文本模型的 token 用量计费（${priceText(model)}），实际金额以调用账单为准。`
+})
+
+const imageEstimateText = computed(() => {
+  const model = activeImageModel.value
+  if (!model) return ''
+  if (priceIsFree(model)) return '当前图像模型免费，生成图片不产生模型费用。'
+  const cents = effectivePriceCents(model)
+  if (model.unit === 'image') {
+    const total = cents * Math.max(1, Number(count.value) || 1)
+    return `本次约 ${formatMoney(total)}（${count.value} 张 × ${formatMoney(cents)} / 张，按当前单价，实际以调用账单为准）。`
+  }
+  if (model.unit === 'token') {
+    return `图像生成按 token 用量计费（${priceText(model)}），生成前无法精确预估，实际以调用账单为准。`
+  }
+  return `按 ${priceUnitShort(model.unit)} 计费（${priceText(model)}），实际以调用账单为准。`
+})
+
+const klongBillingHint = computed(() => {
+  const chat = activeChatModel.value
+  const image = activeImageModel.value
+  const chatText = chat
+    ? (priceIsFree(chat) ? 'Agent 改写当前免费' : `Agent 改写按所选文本模型 token 计费（${priceText(chat)}）`)
+    : 'Agent 改写按所选文本模型 token 计费'
+  const imageText = image
+    ? (priceIsFree(image) ? '生成图片当前免费' : `点「生成图片」按所选图像模型单价另计（${priceText(image)}）`)
+    : '点「生成图片」按所选图像模型单价计费'
+  return `${chatText}；${imageText}。实际金额以调用账单为准。`
+})
 
 function pickReference(event: Event): void {
   const input = event.target as HTMLInputElement
@@ -241,10 +288,10 @@ function saveResultToLibrary(message: KlongMessage, url: string): void {
   toastSuccess(result === 'added' ? '已存入 GenBox 媒体库（来源：Klong）' : '这张图已在媒体库中')
 }
 
-function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }
+function save(): void { writeCreativeItem(KEY, JSON.stringify(messages.value.slice(-40)), auth.user?.id) }
 function restore(): void {
   try {
-    const parsed = JSON.parse(localStorage.getItem(KEY) || '[]')
+    const parsed = JSON.parse(readCreativeItem(KEY, auth.user?.id) || '[]')
     messages.value = Array.isArray(parsed)
       ? parsed.filter((m) => m && (m.role === 'user' || m.role === 'assistant')).map((m) => ({ ...m, images: Array.isArray(m.images) ? m.images : [], prompt: m.prompt || '', content: m.content || '', error: '', generating: false }))
       : []
@@ -333,7 +380,7 @@ function editPrompt(message: KlongMessage): void {
   message.prompt = next
   error.value = ''
   save()
-  toastSuccess('提示词已更新，点「生成图片」才会扣费')
+  toastSuccess('提示词已更新（仅编辑，不发起调用）')
 }
 
 function clearChat(): void {
@@ -343,11 +390,11 @@ function clearChat(): void {
   save()
 }
 function persistSessions(): void {
-  try { localStorage.setItem(SESSIONS_KEY, JSON.stringify(sessions.value.slice(0, 20))) } catch { /* noop */ }
+  writeCreativeItem(SESSIONS_KEY, JSON.stringify(sessions.value.slice(0, 20)), auth.user?.id)
 }
 function restoreSessions(): void {
   try {
-    const raw = JSON.parse(localStorage.getItem(SESSIONS_KEY) || '[]')
+    const raw = JSON.parse(readCreativeItem(SESSIONS_KEY, auth.user?.id) || '[]')
     sessions.value = Array.isArray(raw)
       ? raw
           .filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string' && Array.isArray(item.messages))

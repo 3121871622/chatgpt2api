@@ -5,7 +5,7 @@
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
         <button type="button" class="up-btn" @click="newProject"><UiIcon name="plus" :size="15" />新建画布</button>
       </template>
-      把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手只帮你改提示词，不会自动生成或扣费。
+      把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手会按所选文本模型的 token 用量计费，不会自动生成图片。
     </PageHead>
 
     <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
@@ -47,7 +47,7 @@
             <button v-for="m in imageModels" :key="m.model" type="button" class="up-studiomodel" :class="{ 'is-active': newModel === m.model }" :aria-pressed="newModel === m.model" @click="newModel = m.model">
               <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="18" />
               <span>{{ m.display_name || m.model }}</span>
-              <small>{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</small>
+              <small>{{ priceText(m) }}</small>
             </button>
           </div>
           <p v-else-if="modelsLoaded" class="up-field__hint">当前分组暂无可用图像模型。</p>
@@ -190,12 +190,13 @@
           <div><p class="up-kicker">CREATIVE AGENT</p><h2>创意助手</h2></div>
           <button type="button" class="up-linkbtn" @click="clearChat">清空对话</button>
         </div>
-        <p class="up-field__hint">用自然语言提出想法或修改要求。助手会返回一段可提交的提示词，点「带入画布」后再决定何时生成，不会静默扣费。</p>
+        <p class="up-field__hint">用自然语言提出想法或修改要求。助手会返回一段可提交的提示词，点「带入画布」后再决定何时生成；助手调用本身按所选文本模型的 token 用量计费，实际以调用账单为准。</p>
         <label v-if="chatModels.length" class="up-assistant__model">助手文本模型
           <select v-model="chatModel" class="up-input">
-            <option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option>
+            <option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option>
           </select>
         </label>
+        <p v-if="assistantPriceHint" class="up-field__hint">{{ assistantPriceHint }}</p>
         <div v-if="chat.length" class="up-assistant__log">
           <div v-for="m in chat" :key="m.id" class="up-assistant__msg" :class="`is-${m.role}`">
             <span class="up-assistant__role">{{ m.role === 'user' ? '你' : '助手' }}</span>
@@ -226,8 +227,10 @@ import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
-import { formatMoney } from '../format'
+import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
+import { priceIsFree, priceText } from '../format'
 import { addGenBoxLibrary, listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { useUserAuthStore } from '../stores/auth'
 import { toastError, toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -257,6 +260,7 @@ const BG_KEY = 'qm_workshop_canvas_bg_v1'
 const NOTES_KEY = 'qm_workshop_canvas_notes_v1'
 const PROJECTS_KEY = 'qm_workshop_canvas_projects_v1'
 const ACTIVE_PROJECT_KEY = 'qm_workshop_canvas_active_project_v1'
+const auth = useUserAuthStore()
 const route = useRoute()
 const pageError = ref('')
 const rounds = ref<CanvasRound[]>([])
@@ -277,6 +281,13 @@ const assistantText = ref('')
 const assistantError = ref('')
 const assistantBusy = ref(false)
 const chatModel = ref('')
+const activeChatModel = computed(() => chatModels.value.find((m) => m.model === chatModel.value) || null)
+const assistantPriceHint = computed(() => {
+  const model = activeChatModel.value
+  if (!model) return ''
+  if (priceIsFree(model)) return '当前文本模型免费，助手调用不产生文本模型费用。'
+  return `助手调用按该文本模型 token 用量计费（${priceText(model)}），实际金额以调用账单为准。`
+})
 const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
 const projects = ref<CanvasProject[]>([])
@@ -358,16 +369,16 @@ function onMiniClick(event: MouseEvent): void {
 function id(): string { return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}` }
 function loadArray<T>(key: string): T[] {
   try {
-    const value = JSON.parse(localStorage.getItem(key) || '[]')
+    const value = JSON.parse(readCreativeItem(key, auth.user?.id) || '[]')
     return Array.isArray(value) ? value : []
   } catch { return [] }
 }
 function saveState(): void {
   try {
-    localStorage.setItem(ROUNDS_KEY, JSON.stringify(rounds.value))
-    localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)))
-    localStorage.setItem(BG_KEY, background.value)
-    localStorage.setItem(NOTES_KEY, JSON.stringify(notes.value))
+    writeCreativeItem(ROUNDS_KEY, JSON.stringify(rounds.value), auth.user?.id)
+    writeCreativeItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)), auth.user?.id)
+    writeCreativeItem(BG_KEY, background.value, auth.user?.id)
+    writeCreativeItem(NOTES_KEY, JSON.stringify(notes.value), auth.user?.id)
     if (activeProjectId.value) {
       const project = projects.value.find((item) => item.id === activeProjectId.value)
       if (project) {
@@ -377,8 +388,8 @@ function saveState(): void {
         project.background = background.value
         project.updatedAt = Date.now()
       }
-      localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects.value))
-      localStorage.setItem(ACTIVE_PROJECT_KEY, activeProjectId.value)
+      writeCreativeItem(PROJECTS_KEY, JSON.stringify(projects.value), auth.user?.id)
+      writeCreativeItem(ACTIVE_PROJECT_KEY, activeProjectId.value, auth.user?.id)
     }
   } catch { /* storage can be unavailable in private windows */ }
 }
@@ -391,10 +402,8 @@ function restoreState(): void {
   notes.value = loadArray<CanvasNote>(NOTES_KEY)
     .filter((n) => n && typeof n.text === 'string')
     .map((n) => ({ id: typeof n.id === 'string' ? n.id : id(), text: n.text, x: Number(n.x) || 30, y: Number(n.y) || 30 }))
-  try {
-    const bg = localStorage.getItem(BG_KEY)
-    if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
-  } catch { /* noop */ }
+  const bg = readCreativeItem(BG_KEY, auth.user?.id)
+  if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
   if (rounds.value.some((r) => r.status === 'error')) saveState()
 }
 
@@ -415,7 +424,7 @@ function applyProject(project: CanvasProject): void {
 
 function restoreProjects(): void {
   try {
-    const raw = JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]')
+    const raw = JSON.parse(readCreativeItem(PROJECTS_KEY, auth.user?.id) || '[]')
     projects.value = Array.isArray(raw)
       ? raw
           .filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.rounds))
@@ -456,7 +465,7 @@ function restoreProjects(): void {
     return
   }
   let storedActive = ''
-  try { storedActive = localStorage.getItem(ACTIVE_PROJECT_KEY) || '' } catch { /* noop */ }
+  storedActive = readCreativeItem(ACTIVE_PROJECT_KEY, auth.user?.id) || ''
   activeProjectId.value = projects.value.some((item) => item.id === storedActive) ? storedActive : projects.value[0].id
   const active = projects.value.find((item) => item.id === activeProjectId.value)
   if (active) applyProject(active)

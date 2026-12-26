@@ -66,14 +66,14 @@
         <textarea id="genbox-edit-prompt" v-model="prompt" class="up-textarea" rows="4" maxlength="50000" placeholder="例如：把背景换成黄昏的海边，保留人物和构图不变"></textarea>
         <div class="up-genboxedit__controls">
           <label>模型
-            <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select>
+            <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option></select>
           </label>
           <label>质量
             <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
           </label>
         </div>
         <div class="up-genboxedit__foot">
-          <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
+          <span class="up-field__hint">使用当前账号余额计费，失败不扣费；助手优化按文本模型 token 计费。</span>
           <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !model || (!sourceFile && !sourceUrl)" @click="generate">
             <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在改图…' : '生成改图' }}
           </button>
@@ -115,6 +115,7 @@ import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
+import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'

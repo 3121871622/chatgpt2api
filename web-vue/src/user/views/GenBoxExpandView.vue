@@ -35,7 +35,7 @@
         <label for="genbox-expand-prompt" class="up-label">补全要求</label>
         <textarea id="genbox-expand-prompt" v-model="prompt" class="up-textarea" rows="3" maxlength="50000" placeholder="可补充希望新增区域出现的场景、风格"></textarea>
         <div class="up-genboxexpand__options">
-          <label>模型 <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }}</option></select></label>
+          <label>模型 <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option></select></label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
         </div>
         <div class="up-genboxexpand__foot">
@@ -70,6 +70,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
+import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'

@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.19] 2026-12-27 00:36 — 创意四入口：错误原文、Klong 计费提示与用户隔离（正式版）
+
+### Changed — 创意四入口快赢（G02/G04/G05）
+- **错误信息**：`web-vue/src/user/api.ts` 解析 OpenAI 顶层 `{error:{message,type,code}}` 与 `detail.error` 对象，展示 message 原文（≤200字，空白折叠，密钥/JWT 脱敏）；补充 `unsupported_model/model_endpoint_mismatch` 等 code 文案。
+- **Klong 计费口径**：Agent 改写实际按 token 用量计费；图像/文本模型下拉显示单价或免费，按张数显示预估（≤文案提示实际以账单为准）；去掉“点生成图片才扣费”等错误文案；Workshop、GenBox 同步显示单价/助手计费提示。
+- **用户隔离**：creative localStorage（genboxLibrary、Klong 会话、画布 rounds/chat/bg/notes/projects）改为 `<key>@<encodeURIComponent(user.id)>`；`creativeStorage.ts` 统一读写；启动清旧无前缀键、登出/401 清当前用户作用域键；同用户刷新仍恢复。
+- 验证：`npx tsc --noEmit`、`npm run build` 通过；子代理 Node 逻辑 40/40、mock API + headless Edge 28/28（390px 无横向溢出、无 JS 异常）通过。
+
+### Verification — 2.8.19
+- 真实线上 Edge 登录后 `/user/#/klong`：页面出现「Agent 改写按文本模型 token 计费，生成图片另按图像模型计费」，旧的「点生成图片才扣费」文案不再出现；选择器显示「GPT-6 · 免费」「GPT Image 2 · 免费」等价格；localStorage 新写入 `qm_klong*` 键已验证带 `@user` 作用域（`scoped:[true]`）；0 JS 异常/0 控制台错误。当前默认组的限时免费活动仍生效，所以实测单价显示「免费」是预期。
+- 部署：2026-12-27 00:38 CST `qingmeng-gpt:2.8.19`（`sha256:7db2b206c17f9f922cd2fc2d87ba7348c99041710e766f41dc1e8250ac4ee02d`），`/version=2.8.19`、healthy；DB 快照 `/root/qingmeng_before_299.sql.gz`（51,168,396B）；备份 tag `qingmeng/qingmeng-gpt:2.8.19-pre-210-20261226-163829`。
+
 ## [2.8.18] 2026-12-27 00:29 — 后台模型价格界面按 NewAPI 信息结构重排（正式版）
 
 ### Changed — 模型价格页（仅前端）

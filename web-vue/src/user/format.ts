@@ -1,4 +1,4 @@
-import type { PortalGroup, PortalPlan, PortalSubscription, PortalUser, Tone } from './types'
+import type { PortalGroup, PortalPlan, PortalSubscription, PortalUser, PriceItem, Tone } from './types'
 
 const moneyFormatter = new Intl.NumberFormat('zh-CN', {
   minimumFractionDigits: 2,
@@ -77,6 +77,38 @@ export function quantityText(unit: string | null | undefined, quantity: number |
   const numeric = Number(quantity)
   const value = Number.isFinite(numeric) ? numeric : 0
   return `${formatNumber(value)} ${unitShortLabel(unit)}`.trim()
+}
+
+/** Actual charge for one billing unit after promotions/group multipliers. */
+export function effectivePriceCents(item: PriceItem | null | undefined): number {
+  const numeric = Number(item?.effective_price_cents ?? item?.price_cents ?? 0)
+  return Number.isFinite(numeric) && numeric > 0 ? numeric : 0
+}
+
+export function priceIsFree(item: PriceItem | null | undefined): boolean {
+  return !!item && (item.free_active === true || effectivePriceCents(item) <= 0)
+}
+
+export function priceUnitShort(unit: string | null | undefined): string {
+  switch (unit) {
+    case 'token':
+      return '1M tokens'
+    case 'image':
+      return '张'
+    case 'video':
+      return '个'
+    case 'video_second':
+      return '秒'
+    default:
+      return unit || '次'
+  }
+}
+
+/** `¥0.10 / 1M tokens` or `免费`, using the server's effective price. */
+export function priceText(item: PriceItem | null | undefined): string {
+  if (!item) return ''
+  if (priceIsFree(item)) return '免费'
+  return `${formatMoney(effectivePriceCents(item))} / ${priceUnitShort(item.unit)}`
 }
 
 export function discountText(basisPoints: number | null | undefined): string {

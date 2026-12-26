@@ -435,7 +435,29 @@ const CODE_TEXT: Record<string, string> = {
   key_not_found: '密钥不存在或已被删除',
   secondary_password_required: '请先完成二级密码验证',
   captcha_failed: '请先完成行为验证',
+  unsupported_model: '当前模型不支持该操作，请更换模型后重试',
+  model_endpoint_mismatch: '所选模型与当前接口不匹配，请更换模型后重试',
+  insufficient_quota: '额度不足，请检查套餐或钱包余额后重试',
+  server_busy: '服务繁忙，请稍后重试',
+  upstream_error: '上游请求失败，请稍后重试',
+  upstream_rate_limited: '上游服务限流，请稍后重试',
+  upstream_unavailable: '上游服务暂不可用，请稍后重试',
+  upstream_connection_timeout: '上游连接超时，请稍后重试',
+  content_policy_violation: '内容安全策略拒绝，请调整输入后重试',
+  image_quota_exhausted: '图片额度已用尽，请稍后重试',
+  no_available_account: '暂无可用账号，请稍后重试',
+  invalid_api_key: 'API 密钥无效或已失效',
+  permission_denied: '当前操作没有权限',
+  rate_limit_exceeded: '请求过于频繁，请稍后重试',
+  invalid_request_error: '请求参数不正确，请检查后重试',
+  authentication_error: '认证失败，请重新登录或检查密钥',
+  permission_error: '当前操作没有权限',
+  rate_limit_error: '请求过于频繁，请稍后重试',
+  server_error: '服务器暂时不可用，请稍后重试',
 }
+
+const ERROR_MESSAGE_LIMIT = 200
+const OPENAI_GENERIC_MESSAGES = new Set(['request failed', 'bad request', 'error', 'internal server error'])
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -443,7 +465,35 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
-function readError(error: unknown): { status: number; code: string; message: string } {
+function cleanErrorMessage(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const text = value
+    .replace(/\s+/g, ' ')
+    .replace(/\b(?:sk|pk|rk|ak)-[A-Za-z0-9_-]{12,}\b/g, '[已隐藏密钥]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}=*/gi, 'Bearer [已隐藏]')
+    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, '[已隐藏令牌]')
+    .trim()
+  if (!text) return ''
+  if (text.length <= ERROR_MESSAGE_LIMIT) return text
+  return `${text.slice(0, ERROR_MESSAGE_LIMIT - 1).trimEnd()}…`
+}
+
+/**
+ * OpenAI-compatible error body: `{ error: { message, type, code } }`.
+ * Only the short human message and the code/type identifier are kept — the
+ * rest of the upstream body is never surfaced to the user.
+ */
+function readOpenAIError(value: unknown): { code: string; message: string } | null {
+  const record = asRecord(value)
+  if (!record) return null
+  const code = typeof record.code === 'string' ? record.code.trim() : ''
+  const type = typeof record.type === 'string' ? record.type.trim() : ''
+  const message = cleanErrorMessage(record.message)
+  if (!message && !code && !type) return null
+  return { code: code || type, message }
+}
+
+function readError(error: unknown): { status: number; code: string; message: string; structured: boolean } {
   if (axios.isAxiosError(error)) {
     const status = error.response?.status ?? 0
     const data = asRecord(error.response?.data)
@@ -451,6 +501,7 @@ function readError(error: unknown): { status: number; code: string; message: str
     const detailRecord = asRecord(detail)
     let code = ''
     let message = ''
+    let structured = false
     if (detailRecord) {
       if (typeof detailRecord.error === 'string') {
         const raw = detailRecord.error.trim()
@@ -468,6 +519,21 @@ function readError(error: unknown): { status: number; code: string; message: str
       const first = asRecord(detail[0])
       if (first && typeof first.msg === 'string') message = first.msg
     }
+    // OpenAI-style `{ error: { message, type, code } }` (also tolerates the
+    // same object nested under `detail.error`). Existing `detail` handling
+    // above keeps precedence when it already produced a code or message.
+    if (!message || !code) {
+      for (const source of [detailRecord?.error, data?.error]) {
+        const structuredError = readOpenAIError(source)
+        if (!structuredError) continue
+        if (!message && structuredError.message) {
+          message = structuredError.message
+          structured = true
+        }
+        if (!code && structuredError.code) code = structuredError.code
+        if (message && code) break
+      }
+    }
     if (!code && !message && typeof data?.error === 'string') {
       const raw = data.error.trim()
       if (/^[a-z0-9_.-]+$/i.test(raw)) code = raw
@@ -475,10 +541,10 @@ function readError(error: unknown): { status: number; code: string; message: str
     }
     if (!code && typeof data?.code === 'string') code = data.code
     if (!message && typeof data?.message === 'string' && data.message.trim()) message = data.message
-    return { status, code, message }
+    return { status, code, message, structured }
   }
-  if (error instanceof Error) return { status: 0, code: '', message: error.message || '' }
-  return { status: 0, code: '', message: '' }
+  if (error instanceof Error) return { status: 0, code: '', message: error.message || '', structured: false }
+  return { status: 0, code: '', message: '', structured: false }
 }
 
 export function errorStatus(error: unknown): number {
@@ -490,7 +556,14 @@ export function errorCode(error: unknown): string {
 }
 
 export function errorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
-  const { status, code, message } = readError(error)
+  const { status, code, message, structured } = readError(error)
+  if (
+    structured &&
+    message &&
+    !OPENAI_GENERIC_MESSAGES.has(message.toLowerCase())
+  ) {
+    return message
+  }
   if (code && CODE_TEXT[code]) return CODE_TEXT[code]
   if (message && /[\u3400-\u9fff]/.test(message)) return message.trim()
   if (status === 0) return '无法连接服务器，请检查网络后重试'

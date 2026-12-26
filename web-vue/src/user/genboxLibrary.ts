@@ -1,3 +1,6 @@
+import { readCreativeItem, writeCreativeItem } from './creativeStorage'
+import { useUserAuthStore } from './stores/auth'
+
 export interface GenBoxLibraryItem {
   id: string
   url: string
@@ -9,9 +12,17 @@ export interface GenBoxLibraryItem {
 
 const STORAGE_KEY = 'qm_genbox_library_v1'
 
+function storageUserId(): string | undefined {
+  try {
+    return useUserAuthStore().user?.id || undefined
+  } catch {
+    return undefined
+  }
+}
+
 export function listGenBoxLibrary(): GenBoxLibraryItem[] {
   try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]')
+    const parsed = JSON.parse(readCreativeItem(STORAGE_KEY, storageUserId()) || '[]')
     return Array.isArray(parsed)
       ? parsed.filter((item) => item && typeof item.url === 'string' && typeof item.prompt === 'string')
       : []
@@ -21,7 +32,7 @@ export function listGenBoxLibrary(): GenBoxLibraryItem[] {
 }
 
 function write(items: GenBoxLibraryItem[]): void {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(items.slice(0, 200))) } catch { /* storage unavailable */ }
+  writeCreativeItem(STORAGE_KEY, JSON.stringify(items.slice(0, 200)), storageUserId())
 }
 
 export function addGenBoxLibrary(item: Omit<GenBoxLibraryItem, 'id' | 'createdAt'>): 'added' | 'duplicate' {

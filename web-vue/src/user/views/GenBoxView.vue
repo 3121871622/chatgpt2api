@@ -18,7 +18,7 @@
     <section class="up-card up-genbox__setup">
       <div class="up-sectionhead">
         <div><p class="up-kicker">ONE PROMPT · MANY MODELS</p><h2>提示词与对比模型</h2></div>
-        <span class="up-field__hint">使用当前账号余额计费，失败不扣费</span>
+        <span class="up-field__hint">使用当前账号余额计费，失败不扣费；助手优化提示词按文本模型 token 计费</span>
       </div>
       <div class="up-genbox__prompthead">
         <label for="genbox-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
@@ -32,7 +32,7 @@
         <button v-for="m in imageModels" :key="m.model" type="button" class="up-genbox__model" :class="{ 'is-active': isSelected(m.model) }" :aria-pressed="isSelected(m.model)" :disabled="running" @click="toggleModel(m.model)">
           <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
           <span>{{ m.display_name || m.model }}</span>
-          <small>{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</small>
+          <small>{{ priceText(m) }}</small>
           <UiIcon v-if="isSelected(m.model)" name="check" :size="15" />
         </button>
       </div>
@@ -93,7 +93,7 @@ import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
-import { formatMoney } from '../format'
+import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
