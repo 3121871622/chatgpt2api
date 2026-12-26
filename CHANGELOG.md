@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.12] 2026-12-26 14:39 — 模型价格并入渠道模型（正式版）
+
+### Fixed — 模型价格看不到渠道获取的模型
+- 模型价格页现在额外加载 `listModelChannels()`，将各渠道绑定的模型并入模型目录行并显示「渠道模型」徽标；即使模型不在默认 11 项目录中，也能逐行定价、上架、编辑模型资料。
+- 模型价格页头部显示渠道模型数量；渠道模型默认计价单位按名称推断（`image/seedream/nano-banana/flux/midjourney/… → image`，`video/seedance → video_second`），仍可手动调整。
+- 后端 `seed_defaults`（一键初始化 0.1 元）现在也把渠道绑定模型纳入，并复用上述单位推断；不会覆盖已有价格。
+- 测试：新增 seed_defaults 纳入渠道图片/文本模型用例；相关 `test_user_model_management + test_user_billing + test_user_model_admin_api` 30 passed；`tsc --noEmit`、`npm run build` 通过。
+
+### Verification — 2.8.12
+- Edge 实测后台 `/admin/#/user-center` → 模型价格：已有渠道 `seedream-5.5`、`seedream-5.5-b` → 页面由「模型目录0」变为 **模型目录 13 个（渠道模型 2 个）· 已定价 11 · 未定价 2**，两行带「渠道模型」徽标；无 JS 异常/控制台错误。
+- 部署：2026-12-26 14:41 CST `qingmeng-gpt:2.8.12`（`sha256:69f2cfe3e044e01bcb23b31e3575fa52cbf85b8a34d1234cea1df610f7f371f5`），`/version=2.8.12`、healthy；DB 快照 `/root/qingmeng_before_292.sql.gz`（78,566,373B）；备份 tag `qingmeng/qingmeng-gpt:2.8.12-pre-210-20261226-064136`。
+
 ## [2.8.11] 2026-12-26 14:23 — 渠道获取模型按供应商分组（NewAPI vendor + 模型名推断，正式版）
 
 ### Added — 参考 NewAPI 的模型供应商

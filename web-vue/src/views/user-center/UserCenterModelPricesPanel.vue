@@ -7,7 +7,7 @@
           修改后点击右上角「保存全部更改」统一保存（每行也可单独保存）；「一键初始化」只把缺失的目录模型补为 0.1 元，不覆盖已有价格。
         </p>
         <p class="mt-1 text-[11px] text-muted-foreground">
-          模型目录 {{ rows.length }} 个 · 已定价 {{ prices.length }} 个 · 未定价 {{ unpricedCount }} 个
+          模型目录 {{ rows.length }} 个（渠道模型 {{ channelModels.length }} 个） · 已定价 {{ prices.length }} 个 · 未定价 {{ unpricedCount }} 个
         </p>
         <p class="mt-1 text-[11px] text-muted-foreground">
           「上架」控制模型是否在用户端模型广场展示并允许调用：下架后隐藏且请求会被拒绝。每行操作列的「立即上架 / 立即下架」可一键切换；也可勾选「上架」后点保存。每行的「模型资料」可编辑显示名称、厂商、标签、说明、请求参数和 API 请求示例。
@@ -107,6 +107,7 @@
         <td class="py-3 pl-4 pr-4 align-top">
           <div class="flex flex-wrap items-center gap-2">
             <p class="break-all font-mono text-xs font-medium text-foreground">{{ row.model }}</p>
+            <StateBadge v-if="channelModels.includes(row.model)" tone="info" size="xs" shape="rounded">渠道模型</StateBadge>
             <StateBadge v-if="!row.saved" tone="warning" size="xs" shape="rounded">未定价</StateBadge>
             <StateBadge v-else-if="rowDirty(row)" tone="info" size="xs" shape="rounded">未保存修改</StateBadge>
           </div>
@@ -246,6 +247,7 @@ const toast = useToast()
 const prices = ref<AdminModelPrice[]>([])
 const catalogModels = ref<string[]>([])
 const catalogImageModels = ref<string[]>([])
+const channelModels = ref<string[]>([])
 const drafts = reactive<Record<string, PriceDraft>>({})
 const loading = ref(false)
 const error = ref('')
@@ -405,9 +407,10 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    const [priceResult, catalogResult] = await Promise.allSettled([
+    const [priceResult, catalogResult, channelResult] = await Promise.allSettled([
       userCenterAdminApi.listModelPrices(),
       userCenterAdminApi.modelCatalog(),
+      userCenterAdminApi.listModelChannels(),
     ] as const)
     if (priceResult.status === 'fulfilled') {
       prices.value = priceResult.value
@@ -422,6 +425,24 @@ async function load() {
     } else {
       catalogError.value = errorMessage(catalogResult.reason, '模型目录加载失败')
       toast.warning('模型目录加载失败，仅显示已配置价格的模型')
+    }
+    if (channelResult.status === 'fulfilled') {
+      const channels = channelResult.value
+      const names = Array.from(new Set(channels.flatMap((channel) => channel.models || [])))
+      channelModels.value = names
+      const imageNames = channels
+        .filter((channel) => {
+          const capabilities = channel.capabilities || []
+          return capabilities.includes('image') && !capabilities.includes('text') && !capabilities.includes('video')
+        })
+        .flatMap((channel) => channel.models || [])
+      catalogModels.value = Array.from(new Set([...catalogModels.value, ...names]))
+      catalogImageModels.value = Array.from(new Set([...catalogImageModels.value, ...imageNames]))
+    } else {
+      channelModels.value = []
+      const message = errorMessage(channelResult.reason, '渠道模型加载失败')
+      catalogError.value = catalogError.value ? `${catalogError.value}；${message}` : message
+      toast.warning('渠道模型加载失败，暂只显示模型目录与已配置价格的模型')
     }
   } finally {
     rebuildDrafts()

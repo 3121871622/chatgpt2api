@@ -76,8 +76,10 @@ export function formatMultiplier(bp: number | null | undefined): string {
  * name containing video -> video_second, everything else -> token.
  */
 export function autoPriceUnit(model: string, isImageModel = false): PriceUnit {
-  if (isImageModel) return 'image'
-  if (String(model || '').toLowerCase().includes('video')) return 'video_second'
+  const lower = String(model || '').toLowerCase()
+  const imageHints = ['image', 'seedream', 'nano-banana', 'midjourney', 'ideogram', 'recraft', 'dall-e', 'dalle', 'flux']
+  if (isImageModel || imageHints.some((hint) => lower.includes(hint))) return 'image'
+  if (lower.includes('video') || lower.includes('seedance')) return 'video_second'
   return 'token'
 }
 

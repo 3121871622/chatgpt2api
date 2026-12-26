@@ -355,3 +355,19 @@ def test_channel_fetch_models_infers_vendor_from_model_name(tmp_path, monkeypatc
         ("seedream-5", "字节跳动"),
         ("gemini-4-neon", "Google"),
     ]
+
+
+def test_seed_defaults_includes_channel_bound_models(tmp_path, monkeypatch):
+    _, billing = _setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        channel_module.model_channel_service,
+        "list_channels",
+        lambda: [
+            {"models": ["channel-image-x", "channel-chat-x"], "capabilities": ["image", "text"]},
+        ],
+    )
+    billing.seed_defaults()
+    rows = {row["model"]: row for row in billing.list_prices()}
+    assert "channel-image-x" in rows and rows["channel-image-x"]["unit"] == "image"
+    assert "channel-chat-x" in rows and rows["channel-chat-x"]["unit"] == "token"
+    assert rows["channel-image-x"]["price_cents"] == 10

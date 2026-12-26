@@ -149,20 +149,19 @@ def _allowed_models_list(value: object) -> list[str]:
 def _auto_unit(model: str, image_models: Iterable[str] | None = None) -> str:
     """image model -> image; name containing video -> video_second; else token."""
     name = _clean(model)
-    if image_models is not None:
-        if name in set(image_models):
-            return "image"
-    else:
-        try:
-            from utils.helper import is_supported_image_model
+    if image_models is not None and name in set(image_models):
+        return "image"
+    try:
+        from utils.helper import is_supported_image_model
 
-            if is_supported_image_model(name):
-                return "image"
-        except Exception:
-            pass
-        if "image" in name.lower():
+        if is_supported_image_model(name):
             return "image"
-    if "video" in name.lower():
+    except Exception:
+        pass
+    lower = name.lower()
+    if "image" in lower or any(hint in lower for hint in ("seedream", "nano-banana", "midjourney", "ideogram", "recraft", "dall-e", "dalle", "flux")):
+        return "image"
+    if "video" in lower or "seedance" in lower:
         return "video_second"
     return "token"
 
@@ -827,6 +826,16 @@ class UserBillingService:
         catalog = get_model_catalog()
         image_models = list(catalog.image_models)
         all_models = list(dict.fromkeys([*catalog.chat_models, *catalog.image_models]))
+        channel_models: list[str] = []
+        try:
+            from services.model_channel_service import model_channel_service
+
+            for channel in model_channel_service.list_channels():
+                names = [str(item).strip() for item in (channel.get("models") or []) if str(item).strip()]
+                channel_models.extend(names)
+        except Exception:
+            channel_models = []
+        all_models = list(dict.fromkeys([*all_models, *channel_models]))
         image_set = set(image_models)
         with self._write() as session:
             self._ensure_default_group(session)
