@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.7.5] 2026-12-26 09:19 — 迁移进度台账更新 + 全量回归记录（迁移继续）
+
+### Docs / QA
+- 更新 `docs/creative-suite-progress.md` 至 2.7.4：补批注撤销/重做、画布项目复制、2.7.4 当前版本；修正“批注仍未撤销”和“将补复制”的旧描述，并写入全量回归结果。
+- 全量 `pytest -q`：**1272 passed, 1 skipped**（skip = 测试环境 console assets 未构建）；本版 `npx tsc --noEmit`、`npm run build` 通过。验收仍以真实 Edge 测过的版本为准。
+- 迁移仍**未全部完成**：仍需继续的视频/高级图像能力、插件市场、多智能体 Skills/CLI、画布音频/video 节点等；不把本版当作最终验收。
+
+### Verification — 2.7.5
+- `pytest -q` → **1272 passed, 1 skipped** in 125.53s；本版 `tsc --noEmit` / `npm run build` 通过；线上 `/version=2.7.5`、changelog API `current=2.7.5` / top release `2.7.5` / totals `202`。
+- 部署：2026-12-26 09:21 CST `qingmeng-gpt:2.7.5`（`sha256:163edc2401a3c3d1fe52cd319a42a0d781bb5bcf3a0e8b7b7d07d6781fedae50`），`/version=2.7.5`、healthy；DB 快照 `/root/qingmeng_before_275.sql.gz`（85,045,937B）；备份 tag `qingmeng/qingmeng-gpt:2.7.5-pre-210-20261226-012127`。本版无临时用户/数据变更，邮箱验证保持 true。
+
 ## [2.7.4] 2026-12-26 09:09 — GenBox 改图批注撤销 / 重做（迁移继续）
 
 ### Added — 批注历史
