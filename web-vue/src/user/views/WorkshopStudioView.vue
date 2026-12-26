@@ -20,6 +20,7 @@
       <button type="button" class="up-btn up-btn--sm" @click="newProject"><UiIcon name="plus" :size="13" />新建</button>
       <button type="button" class="up-btn up-btn--sm" @click="renameProject">重命名</button>
       <button type="button" class="up-btn up-btn--sm" @click="duplicateProject">复制</button>
+      <button type="button" class="up-btn up-btn--sm" @click="addNote">添加便签</button>
       <button type="button" class="up-btn up-btn--sm" @click="newCanvas">清空当前画布</button>
       <button type="button" class="up-btn up-btn--sm" :disabled="projects.length <= 1" @click="deleteProject">删除</button>
     </div>
@@ -82,13 +83,13 @@
           </div>
         </div>
 
-        <div v-if="!rounds.length" class="up-studio__empty">
+        <div v-if="!rounds.length && !notes.length" class="up-studio__empty">
           <UiIcon name="sparkles" :size="32" />
           <strong>画布还是空的</strong>
           <span>先在上方写一个提示词，点「生成新节点」；结果出来后可以拖动画布节点，也可以用结果图继续编辑。</span>
           <button type="button" class="up-btn up-btn--sm" @click="toggleLibrary">从素材库选择</button>
         </div>
-        <div v-if="rounds.length || canUndo || canRedo" class="up-studio__canvastools">
+        <div v-if="rounds.length || notes.length || canUndo || canRedo" class="up-studio__canvastools">
           <span class="up-field__hint">画布背景</span>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'dots' }" @click="background = 'dots'">点阵</button>
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': background === 'grid' }" @click="background = 'grid'">网格</button>
@@ -133,13 +134,17 @@
             <span class="up-studiominimap__viewport" :style="miniViewportStyle"></span>
           </div>
         </div>
-        <div ref="canvasEl" v-if="rounds.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @scroll.passive="syncViewport" @pointerdown="startPan" @wheel="onWheel">
+        <div ref="canvasEl" v-if="rounds.length || notes.length" class="up-studiocanvas" :class="`is-bg-${background}`" :style="{ height: `${Math.round(canvasHeight * zoom)}px` }" aria-label="提示词节点画布" @scroll.passive="syncViewport" @pointerdown="startPan" @wheel="onWheel">
           <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
           <svg v-if="edges.length" class="up-studioedges" :width="canvasWidth" :height="canvasHeight" :viewBox="`0 0 ${canvasWidth} ${canvasHeight}`" aria-hidden="true">
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
             <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
           <div v-if="selectionBox" class="up-studioselection" :style="selectionBoxStyle"></div>
+          <div v-for="note in notes" :key="note.id" class="up-canvasnote" :style="{ left: `${note.x}px`, top: `${note.y}px` }">
+            <button type="button" class="up-canvasnote__del" aria-label="删除便签" title="删除便签" @click.stop="removeNote(note.id)">×</button>
+            <textarea v-model="note.text" class="up-canvasnote__text" rows="3" maxlength="2000" placeholder="写点提示或想法…" @pointerdown.stop @click.stop></textarea>
+          </div>
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <div class="up-canvasnode__headleft">
@@ -242,17 +247,20 @@ type CanvasRound = {
   parentId?: string
 }
 type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; prompt: string }
-type CanvasProject = { id: string; name: string; rounds: CanvasRound[]; chat: ChatItem[]; background: 'dots' | 'grid' | 'plain'; updatedAt: number }
+type CanvasNote = { id: string; text: string; x: number; y: number }
+type CanvasProject = { id: string; name: string; rounds: CanvasRound[]; chat: ChatItem[]; notes: CanvasNote[]; background: 'dots' | 'grid' | 'plain'; updatedAt: number }
 
 const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
 const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
 const BG_KEY = 'qm_workshop_canvas_bg_v1'
+const NOTES_KEY = 'qm_workshop_canvas_notes_v1'
 const PROJECTS_KEY = 'qm_workshop_canvas_projects_v1'
 const ACTIVE_PROJECT_KEY = 'qm_workshop_canvas_active_project_v1'
 const route = useRoute()
 const pageError = ref('')
 const rounds = ref<CanvasRound[]>([])
 const chat = ref<ChatItem[]>([])
+const notes = ref<CanvasNote[]>([])
 const imageModels = ref<PriceItem[]>([])
 const chatModels = ref<PriceItem[]>([])
 const modelsLoaded = ref(false)
@@ -306,8 +314,8 @@ let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null 
 let pan: { sx: number; sy: number; sl: number; st: number } | null = null
 let boxStart: { x: number; y: number } | null = null
 
-const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360)))
-const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390)))
+const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360), ...notes.value.map((n) => Math.max(0, Number(n.y) || 0) + 160)))
+const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390), ...notes.value.map((n) => Math.max(0, Number(n.x) || 0) + 260)))
 const edges = computed(() => {
   const byId = new Map(rounds.value.map((round) => [round.id, round]))
   return rounds.value
@@ -357,11 +365,13 @@ function saveState(): void {
     localStorage.setItem(ROUNDS_KEY, JSON.stringify(rounds.value))
     localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)))
     localStorage.setItem(BG_KEY, background.value)
+    localStorage.setItem(NOTES_KEY, JSON.stringify(notes.value))
     if (activeProjectId.value) {
       const project = projects.value.find((item) => item.id === activeProjectId.value)
       if (project) {
         project.rounds = JSON.parse(JSON.stringify(rounds.value)) as CanvasRound[]
         project.chat = JSON.parse(JSON.stringify(chat.value.slice(-24))) as ChatItem[]
+        project.notes = JSON.parse(JSON.stringify(notes.value)) as CanvasNote[]
         project.background = background.value
         project.updatedAt = Date.now()
       }
@@ -376,6 +386,9 @@ function restoreState(): void {
     .filter((r) => r && typeof r.prompt === 'string')
     .map((r) => ({ ...r, images: Array.isArray(r.images) ? r.images : [], status: r.status === 'running' ? 'error' : r.status || 'error', error: r.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (r.error || ''), n: Number(r.n) || 1, x: Number(r.x) || 30, y: Number(r.y) || 30 }))
   chat.value = loadArray<ChatItem>(CHAT_KEY).filter((m) => m && (m.role === 'user' || m.role === 'assistant')).slice(-24)
+  notes.value = loadArray<CanvasNote>(NOTES_KEY)
+    .filter((n) => n && typeof n.text === 'string')
+    .map((n) => ({ id: typeof n.id === 'string' ? n.id : id(), text: n.text, x: Number(n.x) || 30, y: Number(n.y) || 30 }))
   try {
     const bg = localStorage.getItem(BG_KEY)
     if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
@@ -390,6 +403,7 @@ function cloneProjectData<T>(value: T): T {
 function applyProject(project: CanvasProject): void {
   rounds.value = cloneProjectData(project.rounds || [])
   chat.value = cloneProjectData(project.chat || [])
+  notes.value = cloneProjectData(project.notes || [])
   background.value = project.background || 'dots'
   selectedIds.value = []
   showLibrary.value = false
@@ -420,6 +434,11 @@ function restoreProjects(): void {
                   }))
               : [],
             chat: Array.isArray(item.chat) ? item.chat : [],
+            notes: Array.isArray(item.notes)
+              ? item.notes
+                  .filter((note: CanvasNote) => note && typeof note.text === 'string')
+                  .map((note: CanvasNote) => ({ id: typeof note.id === 'string' ? note.id : id(), text: note.text, x: Number(note.x) || 30, y: Number(note.y) || 30 }))
+              : [],
             background: item.background === 'grid' || item.background === 'plain' ? item.background : 'dots',
             updatedAt: Number(item.updatedAt) || Date.now(),
           }))
@@ -427,7 +446,7 @@ function restoreProjects(): void {
   } catch { projects.value = [] }
   if (!projects.value.length) {
     projects.value = [{
-      id: id(), name: '画布 1', rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value),
+      id: id(), name: '画布 1', rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value), notes: cloneProjectData(notes.value),
       background: background.value, updatedAt: Date.now(),
     }]
     activeProjectId.value = projects.value[0].id
@@ -474,7 +493,7 @@ function newProject(): void {
   let number = projects.value.length + 1
   while (projects.value.some((item) => item.name === `画布 ${number}`)) number += 1
   const project: CanvasProject = {
-    id: id(), name: `画布 ${number}`, rounds: [], chat: [], background: 'dots', updatedAt: Date.now(),
+    id: id(), name: `画布 ${number}`, rounds: [], chat: [], notes: [], background: 'dots', updatedAt: Date.now(),
   }
   projects.value.push(project)
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
@@ -506,7 +525,7 @@ function duplicateProject(): void {
   let number = 2
   while (projects.value.some((item) => item.name === name)) name = `${base} 副本 ${number++}`
   const copy: CanvasProject = {
-    id: id(), name, rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value.slice(-24)),
+    id: id(), name, rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value.slice(-24)), notes: cloneProjectData(notes.value),
     background: background.value, updatedAt: Date.now(),
   }
   projects.value.push(copy)
@@ -609,6 +628,17 @@ function removeRound(idValue: string): void {
   rounds.value = rounds.value.filter((r) => r.id !== idValue)
   saveState()
 }
+function addNote(): void {
+  const el = canvasEl.value
+  const x = el ? Math.round((el.scrollLeft + el.clientWidth / 2) / zoom.value - 110) : 30
+  const y = el ? Math.round((el.scrollTop + el.clientHeight / 2) / zoom.value - 70) : 24
+  notes.value.push({ id: id(), text: '', x: Math.max(2, x), y: Math.max(2, y) })
+  saveState()
+}
+function removeNote(noteId: string): void {
+  notes.value = notes.value.filter((note) => note.id !== noteId)
+  saveState()
+}
 function unlinkParent(round: CanvasRound): void {
   if (!round.parentId) return
   round.parentId = ''
@@ -617,9 +647,10 @@ function unlinkParent(round: CanvasRound): void {
 }
 
 function newCanvas(): void {
-  if ((rounds.value.length || chat.value.length) && !window.confirm('新画布会清空当前节点和助手对话，继续吗？')) return
+  if ((rounds.value.length || chat.value.length || notes.value.length) && !window.confirm('新画布会清空当前节点和助手对话，继续吗？')) return
   rounds.value = []
   chat.value = []
+  notes.value = []
   newPrompt.value = ''
   referenceUrl.value = ''
   referenceSourceId.value = ''
@@ -728,6 +759,7 @@ function exportCanvas(): void {
     exportedAt: new Date().toISOString(),
     rounds: rounds.value,
     chat: chat.value.slice(-24),
+    notes: notes.value,
   }
   const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' })
   const url = URL.createObjectURL(blob)
@@ -747,7 +779,7 @@ async function importCanvas(event: Event): Promise<void> {
     const parsed = JSON.parse(await file.text())
     const rawRounds = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.rounds) ? parsed.rounds : null)
     if (!rawRounds) throw new Error('缺少 rounds 数组')
-    if ((rounds.value.length || chat.value.length) && !window.confirm('导入会替换当前画布节点和助手对话，继续吗？')) return
+    if ((rounds.value.length || chat.value.length || notes.value.length) && !window.confirm('导入会替换当前画布节点和助手对话，继续吗？')) return
     rounds.value = rawRounds
       .filter((r: Partial<CanvasRound>) => r && typeof r.prompt === 'string')
       .slice(0, 60)
@@ -771,6 +803,11 @@ async function importCanvas(event: Event): Promise<void> {
       .filter((m: ChatItem) => m && (m.role === 'user' || m.role === 'assistant'))
       .slice(-24)
       .map((m: ChatItem) => ({ id: typeof m.id === 'string' ? m.id : id(), role: m.role, content: String(m.content || ''), prompt: String(m.prompt || '') }))
+    const rawNotes = Array.isArray(parsed?.notes) ? parsed.notes : []
+    notes.value = rawNotes
+      .filter((n: Partial<CanvasNote>) => n && typeof n.text === 'string')
+      .slice(0, 60)
+      .map((n: Partial<CanvasNote>) => ({ id: typeof n.id === 'string' && n.id ? n.id : id(), text: String(n.text || '').slice(0, 2000), x: Number(n.x) || 30, y: Number(n.y) || 30 }))
     newPrompt.value = ''
     referenceUrl.value = ''
     referenceSourceId.value = ''
@@ -1039,7 +1076,7 @@ function clearChat(): void {
   saveState()
 }
 
-watch([rounds, chat], saveState, { deep: true })
+watch([rounds, chat, notes], saveState, { deep: true })
 watch(rounds, scheduleHistory, { deep: true })
 watch(rounds, () => {
   const ids = new Set(rounds.value.map((round) => round.id))
@@ -1123,6 +1160,9 @@ onBeforeUnmount(() => {
 .up-studioedges { position: absolute; inset: 0; pointer-events: none; z-index: 0; color: hsl(var(--primary)); overflow: visible; }
 .up-studioedges line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; opacity: .55; }
 .up-studioselection { position: absolute; z-index: 2; pointer-events: none; border: 1px dashed hsl(var(--primary)); background: hsl(var(--primary) / .12); border-radius: 3px; }
+.up-canvasnote { position: absolute; z-index: 1; width: 220px; border: 1px solid #fcd34d; border-radius: 8px; background: #fef3c7; color: #422006; padding: 8px; box-shadow: 0 4px 15px rgb(120 80 0 / .12); }
+.up-canvasnote__del { position: absolute; right: 4px; top: 2px; border: 0; background: transparent; color: #92400e; cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 4px; }
+.up-canvasnote__text { width: 100%; min-height: 64px; border: 0; resize: vertical; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 1.55; outline: none; padding: 0 18px 0 0; box-sizing: border-box; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }
 .up-canvasnode { position: absolute; z-index: 1; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }

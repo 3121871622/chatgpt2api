@@ -8,6 +8,17 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.4] 2026-12-26 11:34 — 无限画布文本便签（正式版）
+
+### Added — 便签
+- 项目条新增「添加便签」：在视口中心放 220px 黄色 textarea 便签，可编辑（≤2000字符）、可删除；便签不进入生成/计费。只有便签时画布也显示；`canvasHeight/Width` 计入便签范围。
+- `notes` 按项目独立存 `qm_workshop_canvas_notes_v1`/CanvasProject，进 canvas 导出/导入 JSON；newCanvas 清空 notes。
+- 注意：便签不进入节点 undo 栈，也无拖拽；已支持编辑文本/删除。本批 2.8.3 后累积至 2.8.4 再升版。
+
+### Verification — 2.8.4
+- Edge 实测 `/user/#/canvas`：空画布项目条「添加便签」→ 出现 1 个 `.up-canvasnote`（rows3、placeholder 正确）→ 编辑为「便签测试内容」→ localStorage `qm_workshop_canvas_notes_v1` 与 projects[0].notes 同步 → 刷新后便签仍在、文本保留 → 删除后 notes0；无 JS 异常/控制台错误。
+- 部署：2026-12-26 11:36 CST `qingmeng-gpt:2.8.4`（`sha256:0f9f6b2207d6ba6fa56aaf5fd43635ee6dafefe227db16cbbd0b083ebb8563bc`），`/version=2.8.4`、healthy；DB 快照 `/root/qingmeng_before_284.sql.gz`（79,956,492B）；备份 tag `qingmeng/qingmeng-gpt:2.8.4-pre-210-20261226-033622`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.3] 2026-12-26 11:25 — 无限画布 Shift+拖拽空白框选（正式版）
 
 ### Added — 框选节点
