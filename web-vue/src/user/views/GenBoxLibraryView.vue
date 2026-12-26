@@ -19,6 +19,8 @@
       <span class="up-field__hint">{{ filtered.length }} / {{ items.length }} 张</span>
       <button type="button" class="up-btn up-btn--sm" :disabled="!items.length" @click="exportLibrary">导出媒体库</button>
       <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入媒体库</button>
+      <button type="button" class="up-btn up-btn--sm" :disabled="!filtered.length" @click="toggleSelectFiltered">{{ allFilteredSelected ? '取消全选' : '全选当前' }}</button>
+      <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
       <input ref="importInput" type="file" accept="application/json,.json" hidden @change="importLibrary" />
     </div>
 
@@ -31,6 +33,7 @@
     <div v-else-if="!filtered.length" class="up-genboxlibrary__empty"><span>没有匹配的媒体，换个关键词试试。</span></div>
     <div v-else class="up-genboxlibrarygrid">
       <article v-for="item in filtered" :key="item.id" class="up-card up-genboxmedia">
+        <label class="up-genboxmedia__select"><input type="checkbox" :checked="selectedIds.includes(item.id)" @change="toggleSelected(item.id)" />选择</label>
         <a :href="item.url" target="_blank" rel="noopener noreferrer" class="up-genboxmedia__image"><img :src="item.url" :alt="item.prompt.slice(0, 60)" loading="lazy" /></a>
         <div class="up-genboxmedia__body">
           <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : (item.source === 'klong' ? 'Klong' : '多模型对比')) }}</span><span class="up-mono">{{ item.model }}</span></div>
@@ -58,6 +61,7 @@ import { toastError, toastSuccess } from '../toast'
 const items = ref<GenBoxLibraryItem[]>([])
 const query = ref('')
 const sourceFilter = ref('')
+const selectedIds = ref<string[]>([])
 const importInput = ref<HTMLInputElement | null>(null)
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -66,11 +70,33 @@ const filtered = computed(() => {
     return !q || [item.prompt, item.model].join(' ').toLowerCase().includes(q)
   })
 })
-function load(): void { items.value = listGenBoxLibrary() }
+const allFilteredSelected = computed(() => filtered.value.length > 0 && filtered.value.every((item) => selectedIds.value.includes(item.id)))
+function toggleSelected(idValue: string): void {
+  selectedIds.value = selectedIds.value.includes(idValue) ? selectedIds.value.filter((id) => id !== idValue) : [...selectedIds.value, idValue]
+}
+function toggleSelectFiltered(): void {
+  const ids = filtered.value.map((item) => item.id)
+  selectedIds.value = allFilteredSelected.value
+    ? selectedIds.value.filter((id) => !ids.includes(id))
+    : Array.from(new Set([...selectedIds.value, ...ids]))
+}
+function load(): void {
+  items.value = listGenBoxLibrary()
+  const alive = new Set(items.value.map((item) => item.id))
+  selectedIds.value = selectedIds.value.filter((id) => alive.has(id))
+}
 function remove(item: GenBoxLibraryItem): void {
   if (!window.confirm('从 GenBox 媒体库删除这张图片？')) return
   removeGenBoxLibrary(item.id)
   load()
+}
+function removeSelected(): void {
+  if (!selectedIds.value.length) return
+  if (!window.confirm(`从 GenBox 媒体库删除选中的 ${selectedIds.value.length} 张图片？`)) return
+  for (const idValue of selectedIds.value) removeGenBoxLibrary(idValue)
+  selectedIds.value = []
+  load()
+  toastSuccess('已删除选中的媒体记录')
 }
 async function copyPrompt(item: GenBoxLibraryItem): Promise<void> {
   if (await copyText(item.prompt)) toastSuccess('提示词已复制')
@@ -114,7 +140,8 @@ onMounted(load)
 .up-genboxlibrary__empty { display: flex; flex-direction: column; gap: 7px; align-items: center; text-align: center; padding: 45px 14px; color: hsl(var(--muted-foreground)); font-size: 12px; border: 1px dashed hsl(var(--border)); border-radius: 12px; }
 .up-genboxlibrary__empty strong { color: hsl(var(--foreground)); font-size: 15px; }
 .up-genboxlibrarygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 11px; }
-.up-genboxmedia { overflow: hidden; display: flex; flex-direction: column; }
+.up-genboxmedia { position: relative; overflow: hidden; display: flex; flex-direction: column; }
+.up-genboxmedia__select { position: absolute; z-index: 1; left: 7px; top: 7px; display: flex; align-items: center; gap: 3px; border: 1px solid hsl(var(--border)); border-radius: 99px; padding: 2px 7px; background: hsl(var(--background) / .92); font-size: 10px; }
 .up-genboxmedia__image { display: block; background: hsl(var(--muted)); aspect-ratio: 4 / 3; overflow: hidden; }
 .up-genboxmedia__image img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .up-genboxmedia__body { display: flex; flex-direction: column; gap: 5px; padding: 10px; flex: 1; min-width: 0; }
