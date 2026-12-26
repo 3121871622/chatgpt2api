@@ -171,11 +171,18 @@ def create_router() -> APIRouter:
         uid = _user_id(user)
 
         def _load() -> list[dict[str, Any]]:
+            group_code = ""
             if group_id is None:
                 items = user_billing_service.pricing_for_user(uid)
+                group_code = str((user_billing_service.summary(uid).get("group") or {}).get("code") or "")
             else:
                 items = user_billing_service.pricing_for_group(group_id)
+                for group in user_billing_service.list_groups():
+                    if str(group.get("id")) == str(group_id):
+                        group_code = str(group.get("code") or "")
+                        break
             counts = model_channel_service.enabled_model_counts()
+            group_counts = model_channel_service.enabled_model_counts(group_code) if group_code else counts
             vendor_meta = model_vendor_service.vendor_meta()
             snapshot = public_status_service.snapshot("24h")
             health_by_model = {
@@ -187,10 +194,13 @@ def create_router() -> APIRouter:
                 if item.get("enabled") is False:
                     continue
                 model = str(item.get("model") or "")
+                channel_count = int(counts.get(model, 0))
+                if channel_count and group_code and not group_counts.get(model, 0):
+                    continue
                 detail = model_profile_service.get_detail(model)
                 for key, value in detail.items():
                     item.setdefault(key, value)
-                item["channel_count"] = int(counts.get(model, 0))
+                item["channel_count"] = int(group_counts.get(model, 0)) if group_code else channel_count
                 health_row = health_by_model.get(model) or {}
                 item["health"] = {
                     **health_from_counts(health_row),

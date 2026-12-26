@@ -151,6 +151,11 @@ def test_disabled_model_blocks_preflight_and_channel_crud(tmp_path, monkeypatch)
     assert updated["weight"] == 7 and updated["api_key_configured"] is True
     assert updated["groups"] == ["default", "vip"]
     assert channels.get_channel(created["id"])["groups"] == ["default", "vip"]
+    assert channels.enabled_model_counts("default")[token_model] == 1
+    assert channels.enabled_model_counts("vip")[token_model] == 1
+    channels.update(created["id"], {"groups": ["vip"]})
+    assert channels.enabled_model_counts("vip")[token_model] == 1
+    assert channels.enabled_model_counts("default").get(token_model, 0) == 0
     assert channels.update(created["id"], {"api_key": "sk-new-secret"})["api_key_configured"] is True
     with pytest.raises(ChannelError):
         channels.create({"name": "bad", "protocol": "unknown", "capabilities": ["text"]})

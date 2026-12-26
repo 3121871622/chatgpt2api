@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.14] 2026-12-26 15:29 — 按渠道分组过滤模型可见性（正式版）
+
+### Changed — 渠道分组开始参与模型广场可见性
+- `ModelChannelService.enabled_model_counts(group_code?)`：可选按分组过滤；
+- `/api/user/pricing` 先取用户当前分组（或 `group_id` 所选分组的 code），对有渠道绑定的模型要求同组渠道存在，否则不返回；无渠道绑定的旧目录模型仍显示（避免影响现有号池模型）；
+- `channel_count` 改为该分组下已启用渠道数（有 group_code 时）。
+- 测试：渠道分组过滤断言加入 `test_user_model_management.py`（30 passed）。
+
+### Verification — 2.8.14
+- Edge 实测：临时启用已有渠道（id2 `恐龙-字节绘画`，groups=`default`，models=`seedream-5.5 / seedream-5.5-b`）→ 默认组 `/api/user/pricing` 含 seedream（11条，channel_count=1）→ 切到 `huihua` 组后 9 条、**不含 seedream**、channel_count 空 → finally 恢复 `enabled=false` 并确认恢复成功；无 JS 异常/控制台错误。
+- 部署：2026-12-26 15:31 CST `qingmeng-gpt:2.8.14`（`sha256:b4a461ac24efade7effd9232a65c4921ff253ab859bf3674d392cd5d49836244`），`/version=2.8.14`、healthy；DB 快照 `/root/qingmeng_before_294.sql.gz`（77,400,054B）；备份 tag `qingmeng/qingmeng-gpt:2.8.14-pre-210-20261226-073142`。
+
 ## [2.8.13] 2026-12-26 15:08 — 渠道分组（NewAPI 对齐，正式版）
 
 ### Added — 渠道「分组」字段

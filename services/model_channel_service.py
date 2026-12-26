@@ -172,13 +172,16 @@ class ModelChannelService:
             groups = _groups_by_channel(db, [int(row.id)])
             return self._dict(row, groups.get(int(row.id)))
 
-    def enabled_model_counts(self) -> dict[str, int]:
+    def enabled_model_counts(self, group_code: str | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
         with portal.user_portal_service.Session() as db:
             rows = db.execute(
                 select(ModelChannelModel).where(ModelChannelModel.enabled.is_(True))
             ).scalars().all()
+            groups = _groups_by_channel(db, [int(row.id) for row in rows]) if group_code else {}
             for row in rows:
+                if group_code and group_code not in (groups.get(int(row.id)) or ["default"]):
+                    continue
                 try:
                     models = json.loads(str(row.models_json or "[]"))
                 except (TypeError, ValueError):
