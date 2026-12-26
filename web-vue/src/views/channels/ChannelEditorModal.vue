@@ -37,20 +37,39 @@
       </FormField>
       <FormField label="模型绑定" hint="上游模型名列表，用逗号或换行分隔；同一模型可绑定多个渠道，按优先级和权重调度。">
         <div class="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <span class="text-[11px] text-muted-foreground">可从上游自动获取模型列表；已手动填写的模型会保留并合并。</span>
+          <span class="text-[11px] text-muted-foreground">先获取上游模型列表，再勾选要填入的模型（不会自动全填）；已手填的保留。</span>
           <Button size="xs" variant="outline" type="button" :disabled="saving || fetchingModels" @click="fetchUpstreamModels">
             {{ fetchingModels ? '获取中…' : '从上游获取模型' }}
           </Button>
-          <select v-model="fetchMode" class="h-8 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary" aria-label="获取模型方式" title="自动：依次尝试渠道协议、OpenAI /v1/models、Gemini /v1beta/models 与 NewAPI /api/pricing">
+          <select v-model="fetchMode" class="h-8 rounded-lg border border-border bg-card px-2 text-xs text-foreground outline-none focus:border-primary" aria-label="获取模型方式" title="默认 NewAPI /api/pricing；可切换自动探测、OpenAI、Gemini">
+            <option value="newapi">NewAPI /api/pricing</option>
             <option value="auto">自动探测</option>
             <option value="openai">OpenAI /v1/models</option>
             <option value="gemini">Gemini /v1beta/models</option>
-            <option value="newapi">NewAPI /api/pricing</option>
           </select>
         </div>
         <textarea v-model="form.modelsText" rows="3" class="ui-textarea-sm font-mono text-[11px]" placeholder="gpt-6, gpt-image-2, sora-2"></textarea>
         <p v-if="modelsFetchNotice" class="mt-1 text-xs text-emerald-600">{{ modelsFetchNotice }}</p>
         <CalloutBox v-if="modelsFetchError" tone="error" size="sm" class="mt-2">{{ modelsFetchError }}</CalloutBox>
+        <div v-if="fetchedModels.length" class="mt-2 rounded-lg border border-border bg-muted/30 p-2.5">
+          <div class="flex flex-wrap items-center gap-2">
+            <strong class="text-xs">上游模型 {{ fetchedModels.length }} 个</strong>
+            <span class="text-[11px] text-muted-foreground">已选 {{ pickedModels.length }}，请勾选要填入的模型</span>
+            <span class="flex-1"></span>
+            <Button size="xs" variant="outline" type="button" :disabled="!visibleFetchedModels.length" @click="toggleVisiblePicked">{{ allVisiblePicked ? '取消全选筛选' : '全选当前筛选' }}</Button>
+            <Button size="xs" variant="outline" type="button" :disabled="!pickedModels.length" @click="appendPickedModels">填入所选{{ pickedModels.length ? ` (${pickedModels.length})` : '' }}</Button>
+            <Button size="xs" variant="outline" type="button" :disabled="!pickedModels.length" @click="replaceWithPickedModels">仅保留所选</Button>
+            <Button size="xs" variant="outline" type="button" @click="closeModelPicker">关闭</Button>
+          </div>
+          <input v-model="pickerQuery" class="ui-textarea-sm mt-2 h-8 w-full font-mono text-[11px]" placeholder="搜索要填入的模型名…" aria-label="搜索上游模型" />
+          <div class="mt-1.5 grid max-h-56 grid-cols-1 gap-1 overflow-auto sm:grid-cols-2">
+            <label v-for="model in visibleFetchedModels" :key="model" class="flex cursor-pointer items-center gap-2 rounded px-1.5 py-1 text-[11px] hover:bg-background">
+              <input type="checkbox" :checked="pickedModels.includes(model)" @change="togglePickedModel(model)" />
+              <span class="min-w-0 flex-1 break-all font-mono">{{ model }}</span>
+              <span v-if="existingModels.includes(model)" class="text-[10px] text-emerald-600">已绑定</span>
+            </label>
+          </div>
+        </div>
       </FormField>
       <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <FormField label="默认优先级" hint="数字越小越优先">
@@ -93,9 +112,12 @@ const loading = ref(false)
 const saving = ref(false)
 const error = ref('')
 const fetchingModels = ref(false)
-const fetchMode = ref<'auto' | 'openai' | 'gemini' | 'newapi'>('auto')
+const fetchMode = ref<'auto' | 'openai' | 'gemini' | 'newapi'>('newapi')
 const modelsFetchNotice = ref('')
 const modelsFetchError = ref('')
+const fetchedModels = ref<string[]>([])
+const pickedModels = ref<string[]>([])
+const pickerQuery = ref('')
 const form = reactive({
   name: '', protocol: 'openai', text: true, image: false, video: false, base_url: '', api_key: '',
   modelsText: '', priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
@@ -123,6 +145,12 @@ const protocolBase = computed(() => ({
   grok: 'https://api.x.ai/v1', ideogram: 'https://api.ideogram.ai',
   recraft: 'https://external.api.recraft.ai',
 }[form.protocol] || 'https://api.example.com/v1'))
+const existingModels = computed(() => splitModels(form.modelsText))
+const visibleFetchedModels = computed(() => {
+  const q = pickerQuery.value.trim().toLowerCase()
+  return fetchedModels.value.filter((model) => !q || model.toLowerCase().includes(q))
+})
+const allVisiblePicked = computed(() => visibleFetchedModels.value.length > 0 && visibleFetchedModels.value.every((model) => pickedModels.value.includes(model)))
 
 function fill(channel: AdminModelChannel | null): void {
   form.name = channel?.name || ''
@@ -143,12 +171,18 @@ function fill(channel: AdminModelChannel | null): void {
   fetchingModels.value = false
   modelsFetchNotice.value = ''
   modelsFetchError.value = ''
+  fetchedModels.value = []
+  pickedModels.value = []
+  pickerQuery.value = ''
 }
 
 async function fetchUpstreamModels(): Promise<void> {
   if (fetchingModels.value || saving.value) return
   modelsFetchError.value = ''
   modelsFetchNotice.value = ''
+  fetchedModels.value = []
+  pickedModels.value = []
+  pickerQuery.value = ''
   if (!form.base_url.trim()) {
     modelsFetchError.value = '请先填写上游地址，再获取模型。'
     return
@@ -162,16 +196,52 @@ async function fetchUpstreamModels(): Promise<void> {
       api_key: form.api_key.trim(),
       ...(props.channel ? { channel_id: props.channel.id } : {}),
     })
-    const merged = [...new Set([...splitModels(form.modelsText), ...(result.models || [])])]
-    form.modelsText = merged.join(', ')
+    fetchedModels.value = result.models || []
+    pickedModels.value = []
+    pickerQuery.value = ''
     const sourceLabels: Record<string, string> = { openai: 'OpenAI /v1/models', gemini: 'Gemini /v1beta/models', anthropic: 'Anthropic /v1/models', newapi: 'NewAPI /api/pricing' }
-    modelsFetchNotice.value = `已从 ${sourceLabels[result.source || ''] || '上游模型列表'} 获取 ${result.count || (result.models || []).length} 个模型，并合并到模型绑定。${result.warning ? ` ${result.warning}` : ''}`
+    modelsFetchNotice.value = `已从 ${sourceLabels[result.source || ''] || '上游模型列表'} 获取 ${result.count || (result.models || []).length} 个模型，请勾选要填入的模型。${result.warning ? ` ${result.warning}` : ''}`
     toast.success(`已获取 ${result.count || (result.models || []).length} 个模型`)
   } catch (err) {
     modelsFetchError.value = errorMessage(err, '获取上游模型失败，请检查上游地址和 API Key')
   } finally {
     fetchingModels.value = false
   }
+}
+
+function togglePickedModel(model: string): void {
+  pickedModels.value = pickedModels.value.includes(model) ? pickedModels.value.filter((item) => item !== model) : [...pickedModels.value, model]
+}
+
+function toggleVisiblePicked(): void {
+  const visible = visibleFetchedModels.value
+  pickedModels.value = allVisiblePicked.value
+    ? pickedModels.value.filter((model) => !visible.includes(model))
+    : Array.from(new Set([...pickedModels.value, ...visible]))
+}
+
+function appendPickedModels(): void {
+  const count = pickedModels.value.length
+  if (!count) return
+  form.modelsText = Array.from(new Set([...splitModels(form.modelsText), ...pickedModels.value])).join(', ')
+  closeModelPicker()
+  modelsFetchNotice.value = `已填入所选的 ${count} 个模型（保留原有手填/已绑定项）。`
+  toast.success(`已填入 ${count} 个模型`)
+}
+
+function replaceWithPickedModels(): void {
+  const count = pickedModels.value.length
+  if (!count) return
+  form.modelsText = pickedModels.value.join(', ')
+  closeModelPicker()
+  modelsFetchNotice.value = `已用所选 ${count} 个模型替换模型绑定。`
+  toast.success(`已填入 ${count} 个模型`)
+}
+
+function closeModelPicker(): void {
+  fetchedModels.value = []
+  pickedModels.value = []
+  pickerQuery.value = ''
 }
 
 function close(): void {
