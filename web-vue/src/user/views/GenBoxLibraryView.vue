@@ -14,7 +14,7 @@
         <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索提示词或模型" aria-label="搜索媒体库" />
       </div>
       <select v-model="sourceFilter" class="up-input up-genboxlibrary__filter" aria-label="按来源筛选">
-        <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option><option value="canvas">无限画布</option>
+        <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option><option value="canvas">无限画布</option><option value="klong">Klong</option>
       </select>
       <span class="up-field__hint">{{ filtered.length }} / {{ items.length }} 张</span>
     </div>
@@ -30,7 +30,7 @@
       <article v-for="item in filtered" :key="item.id" class="up-card up-genboxmedia">
         <a :href="item.url" target="_blank" rel="noopener noreferrer" class="up-genboxmedia__image"><img :src="item.url" :alt="item.prompt.slice(0, 60)" loading="lazy" /></a>
         <div class="up-genboxmedia__body">
-          <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : '多模型对比') }}</span><span class="up-mono">{{ item.model }}</span></div>
+          <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : (item.source === 'klong' ? 'Klong' : '多模型对比')) }}</span><span class="up-mono">{{ item.model }}</span></div>
           <p class="up-genboxmedia__prompt">{{ item.prompt }}</p>
           <p class="up-field__hint">{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</p>
           <footer>

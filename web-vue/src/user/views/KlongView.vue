@@ -43,7 +43,7 @@
             <div v-if="message.generating" class="up-klongmsg__wait"><UiIcon name="loader" :size="18" /><span>正在生成图片，通常需要几十秒…</span></div>
             <div v-else-if="message.error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ message.error }}</div></div>
             <div v-else-if="message.images?.length" class="up-klongmsg__images">
-              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><button type="button" class="up-linkbtn" @click="useResultAsReference(url)">作为参考图</button><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a><a :href="url" :download="`klong-result-${index + 1}.png`" class="up-link">下载</a></figcaption></figure>
+              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><button type="button" class="up-linkbtn" @click="useResultAsReference(url)">作为参考图</button><button type="button" class="up-linkbtn" @click="saveResultToLibrary(message, url)">存媒体库</button><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a><a :href="url" :download="`klong-result-${index + 1}.png`" class="up-link">下载</a></figcaption></figure>
             </div>
           </article>
         </div>
@@ -108,6 +108,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
+import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import type { PriceItem } from '../types'
 
@@ -218,6 +219,13 @@ async function useResultAsReference(url: string): Promise<void> {
   } catch (err) {
     error.value = errorMessage(err, '结果图设为参考图失败，请手动下载后上传')
   }
+}
+
+function saveResultToLibrary(message: KlongMessage, url: string): void {
+  const result = addGenBoxLibrary({
+    url, prompt: message.prompt || message.content || 'Klong 生成结果', model: imageModel.value || 'klong', source: 'klong',
+  })
+  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库（来源：Klong）' : '这张图已在媒体库中')
 }
 
 function save(): void { try { localStorage.setItem(KEY, JSON.stringify(messages.value.slice(-40))) } catch { /* noop */ } }

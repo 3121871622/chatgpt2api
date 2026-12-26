@@ -8,6 +8,19 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.7.9] 2026-12-26 10:49 — Klong 结果存 GenBox 媒体库 + 工坊带入 Klong（正式版）
+
+### Added — Klong 结果进入 GenBox 媒体库
+- Klong 生成结果 figcaption 新增「存媒体库」：`addGenBoxLibrary` 写 `source:'klong'`；GenBox 媒体库来源筛选/标签新增「Klong」；沿用 URL 去重，不调用后端、不重新上传。
+
+### Added — 创意工坊带入 Klong 对话
+- 创意工坊作品卡新增「带入Klong对话」：写 `sessionStorage.qm_klong_prefill` 后跳 `/klong`，由 Klong onMounted 消费并填入输入框（与提示词画廊既有「带入对话」一致）。
+- 本批把「Klong 结果存媒体库」「工坊带入 Klong」合并为一个正式版后一次升版（2.7.9），不逐功能提前占版本号。
+
+### Verification — 2.7.9
+- Edge 实测 `/user/#/klong`：预置结果图前有「作为参考图」「存媒体库」→ 点存媒体库 → localStorage 新增 `{prompt:'Klong 存库提示词',source:'klong',model:'klong'}`；跳转 `/genbox/library` → 1 条媒体、来源标签「Klong」、筛选 option 含「Klong」；`/workshop` 点「带入Klong对话」→ `/klong` 输入框 1202 字符、session key 已清空；无 JS 异常/控制台错误。
+- 部署：2026-12-26 10:50 CST `qingmeng-gpt:2.7.9`（`sha256:6d9d20bfab53997850db9c25d696400ff259b3a02bec571e1933dc72b20b0170`），`/version=2.7.9`、healthy；DB 快照 `/root/qingmeng_before_279.sql.gz`（85,732,529B）；备份 tag `qingmeng/qingmeng-gpt:2.7.9-pre-210-20261226-025039`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.7.8] 2026-12-26 10:38 — 跨菜单带入画布 + GenBox 媒体库去改图（正式版）
 
 ### Added — 提示词 → 画布
