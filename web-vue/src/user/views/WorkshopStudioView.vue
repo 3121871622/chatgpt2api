@@ -3,13 +3,23 @@
     <PageHead eyebrow="INFINITE CANVAS · BETA" title="无限画布">
       <template #actions>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
-        <button type="button" class="up-btn" @click="newCanvas"><UiIcon name="plus" :size="15" />新画布</button>
+        <button type="button" class="up-btn" @click="newProject"><UiIcon name="plus" :size="15" />新建画布</button>
       </template>
       把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手只帮你改提示词，不会自动生成或扣费。
     </PageHead>
 
     <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
       <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ pageError }}</div>
+    </div>
+
+    <div v-if="projects.length" class="up-canvasprojects" aria-label="画布项目">
+      <span class="up-field__hint">画布项目</span>
+      <select :value="activeProjectId" class="up-input up-canvasprojects__select" aria-label="选择画布项目" @change="switchProjectFromEvent">
+        <option v-for="project in projects" :key="project.id" :value="project.id">{{ project.name }}（{{ project.rounds.length }} 节点）</option>
+      </select>
+      <button type="button" class="up-btn up-btn--sm" @click="newProject"><UiIcon name="plus" :size="13" />新建</button>
+      <button type="button" class="up-btn up-btn--sm" @click="renameProject">重命名</button>
+      <button type="button" class="up-btn up-btn--sm" :disabled="projects.length <= 1" @click="deleteProject">删除</button>
     </div>
 
     <div class="up-studio__grid">
@@ -226,10 +236,13 @@ type CanvasRound = {
   parentId?: string
 }
 type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; prompt: string }
+type CanvasProject = { id: string; name: string; rounds: CanvasRound[]; chat: ChatItem[]; background: 'dots' | 'grid' | 'plain'; updatedAt: number }
 
 const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
 const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
 const BG_KEY = 'qm_workshop_canvas_bg_v1'
+const PROJECTS_KEY = 'qm_workshop_canvas_projects_v1'
+const ACTIVE_PROJECT_KEY = 'qm_workshop_canvas_active_project_v1'
 const route = useRoute()
 const pageError = ref('')
 const rounds = ref<CanvasRound[]>([])
@@ -251,6 +264,8 @@ const assistantBusy = ref(false)
 const chatModel = ref('')
 const draggedId = ref('')
 const background = ref<'dots' | 'grid' | 'plain'>('dots')
+const projects = ref<CanvasProject[]>([])
+const activeProjectId = ref('')
 const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
 const selectedIds = ref<string[]>([])
@@ -326,6 +341,17 @@ function saveState(): void {
     localStorage.setItem(ROUNDS_KEY, JSON.stringify(rounds.value))
     localStorage.setItem(CHAT_KEY, JSON.stringify(chat.value.slice(-24)))
     localStorage.setItem(BG_KEY, background.value)
+    if (activeProjectId.value) {
+      const project = projects.value.find((item) => item.id === activeProjectId.value)
+      if (project) {
+        project.rounds = JSON.parse(JSON.stringify(rounds.value)) as CanvasRound[]
+        project.chat = JSON.parse(JSON.stringify(chat.value.slice(-24))) as ChatItem[]
+        project.background = background.value
+        project.updatedAt = Date.now()
+      }
+      localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects.value))
+      localStorage.setItem(ACTIVE_PROJECT_KEY, activeProjectId.value)
+    }
   } catch { /* storage can be unavailable in private windows */ }
 }
 
@@ -339,6 +365,136 @@ function restoreState(): void {
     if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
   } catch { /* noop */ }
   if (rounds.value.some((r) => r.status === 'error')) saveState()
+}
+
+function cloneProjectData<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function applyProject(project: CanvasProject): void {
+  rounds.value = cloneProjectData(project.rounds || [])
+  chat.value = cloneProjectData(project.chat || [])
+  background.value = project.background || 'dots'
+  selectedIds.value = []
+  showLibrary.value = false
+  referenceUrl.value = ''
+  referenceSourceId.value = ''
+}
+
+function restoreProjects(): void {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PROJECTS_KEY) || '[]')
+    projects.value = Array.isArray(raw)
+      ? raw
+          .filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.rounds))
+          .map((item): CanvasProject => ({
+            id: item.id,
+            name: item.name,
+            rounds: Array.isArray(item.rounds)
+              ? item.rounds
+                  .filter((round: CanvasRound) => round && typeof round.prompt === 'string')
+                  .map((round: CanvasRound) => ({
+                    ...round,
+                    images: Array.isArray(round.images) ? round.images : [],
+                    status: round.status === 'running' ? 'error' : (round.status || 'error'),
+                    error: round.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (round.error || ''),
+                    n: Number(round.n) || 1,
+                    x: Number(round.x) || 30,
+                    y: Number(round.y) || 30,
+                  }))
+              : [],
+            chat: Array.isArray(item.chat) ? item.chat : [],
+            background: item.background === 'grid' || item.background === 'plain' ? item.background : 'dots',
+            updatedAt: Number(item.updatedAt) || Date.now(),
+          }))
+      : []
+  } catch { projects.value = [] }
+  if (!projects.value.length) {
+    projects.value = [{
+      id: id(), name: '画布 1', rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value),
+      background: background.value, updatedAt: Date.now(),
+    }]
+    activeProjectId.value = projects.value[0].id
+    saveState()
+    return
+  }
+  let storedActive = ''
+  try { storedActive = localStorage.getItem(ACTIVE_PROJECT_KEY) || '' } catch { /* noop */ }
+  activeProjectId.value = projects.value.some((item) => item.id === storedActive) ? storedActive : projects.value[0].id
+  const active = projects.value.find((item) => item.id === activeProjectId.value)
+  if (active) applyProject(active)
+  saveState()
+}
+
+function switchProject(idValue: string): void {
+  if (idValue === activeProjectId.value) return
+  if (rounds.value.some((round) => round.status === 'running')) {
+    toastError('有节点正在生成，完成后再切换画布')
+    return
+  }
+  const target = projects.value.find((item) => item.id === idValue)
+  if (!target) return
+  saveState()
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  activeProjectId.value = idValue
+  applyProject(target)
+  initHistory()
+  saveState()
+  toastSuccess(`已切换到「${target.name}」`)
+  void nextTick(syncViewport)
+}
+function switchProjectFromEvent(event: Event): void {
+  const target = event.target as HTMLSelectElement
+  const chosen = target.value
+  switchProject(chosen)
+  if (activeProjectId.value !== chosen) target.value = activeProjectId.value
+}
+function newProject(): void {
+  if (rounds.value.some((round) => round.status === 'running')) {
+    toastError('有节点正在生成，完成后再新建画布')
+    return
+  }
+  saveState()
+  let number = projects.value.length + 1
+  while (projects.value.some((item) => item.name === `画布 ${number}`)) number += 1
+  const project: CanvasProject = {
+    id: id(), name: `画布 ${number}`, rounds: [], chat: [], background: 'dots', updatedAt: Date.now(),
+  }
+  projects.value.push(project)
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  activeProjectId.value = project.id
+  applyProject(project)
+  initHistory()
+  saveState()
+  toastSuccess(`已新建「${project.name}」`)
+  void nextTick(syncViewport)
+}
+function renameProject(): void {
+  const current = projects.value.find((item) => item.id === activeProjectId.value)
+  if (!current) return
+  const value = window.prompt('画布名称', current.name)
+  if (value === null) return
+  const name = value.trim().slice(0, 40)
+  if (!name) { toastError('画布名称不能为空'); return }
+  current.name = name
+  saveState()
+  toastSuccess(`画布已重命名为「${name}」`)
+}
+function deleteProject(): void {
+  if (projects.value.length <= 1) { toastError('至少保留一个画布'); return }
+  if (rounds.value.some((round) => round.status === 'running')) { toastError('有节点正在生成，完成后再删除画布'); return }
+  const current = projects.value.find((item) => item.id === activeProjectId.value)
+  if (!current) return
+  if (!window.confirm(`删除画布「${current.name}」吗？其中的节点和对话会一并删除。`)) return
+  projects.value = projects.value.filter((item) => item.id !== current.id)
+  const next = projects.value[0]
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  activeProjectId.value = next.id
+  applyProject(next)
+  initHistory()
+  saveState()
+  toastSuccess(`已删除「${current.name}」，切换到「${next.name}」`)
+  void nextTick(syncViewport)
 }
 
 async function loadModels(): Promise<void> {
@@ -790,6 +946,7 @@ watch(rounds, () => {
 watch([zoom, rounds], () => { void nextTick(syncViewport) }, { deep: true })
 onMounted(async () => {
   restoreState()
+  restoreProjects()
   initHistory()
   window.addEventListener('keydown', onHistoryKey)
   await loadModels()
@@ -809,6 +966,8 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.up-canvasprojects { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+.up-canvasprojects__select { max-width: 280px; }
 .up-studio__grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 16px; align-items: start; }
 .up-studio__canvascol { min-width: 0; }
 .up-studio__composer { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
