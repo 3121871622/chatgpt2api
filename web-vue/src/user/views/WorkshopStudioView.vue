@@ -141,8 +141,9 @@
             <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
           <div v-if="selectionBox" class="up-studioselection" :style="selectionBoxStyle"></div>
-          <div v-for="note in notes" :key="note.id" class="up-canvasnote" :style="{ left: `${note.x}px`, top: `${note.y}px` }">
+          <div v-for="note in notes" :key="note.id" class="up-canvasnote" :style="{ left: `${note.x}px`, top: `${note.y}px` }" @pointerdown="startNoteDrag($event, note)">
             <button type="button" class="up-canvasnote__del" aria-label="删除便签" title="删除便签" @click.stop="removeNote(note.id)">×</button>
+            <span class="up-canvasnote__handle">便签 · 拖动</span>
             <textarea v-model="note.text" class="up-canvasnote__text" rows="3" maxlength="2000" placeholder="写点提示或想法…" @pointerdown.stop @click.stop></textarea>
           </div>
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)">
@@ -313,6 +314,7 @@ const importInput = ref<HTMLInputElement | null>(null)
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 let pan: { sx: number; sy: number; sl: number; st: number } | null = null
 let boxStart: { x: number; y: number } | null = null
+let noteDrag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 
 const canvasHeight = computed(() => Math.max(620, ...rounds.value.map((r) => Math.max(0, Number(r.y) || 0) + 360), ...notes.value.map((n) => Math.max(0, Number(n.y) || 0) + 160)))
 const canvasWidth = computed(() => Math.max(760, ...rounds.value.map((r) => Math.max(0, Number(r.x) || 0) + 390), ...notes.value.map((n) => Math.max(0, Number(n.x) || 0) + 260)))
@@ -637,6 +639,26 @@ function addNote(): void {
 }
 function removeNote(noteId: string): void {
   notes.value = notes.value.filter((note) => note.id !== noteId)
+  saveState()
+}
+function startNoteDrag(event: PointerEvent, note: CanvasNote): void {
+  if (event.button !== 0) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('button, textarea, input')) return
+  noteDrag = { id: note.id, sx: event.clientX, sy: event.clientY, ox: note.x, oy: note.y }
+  window.addEventListener('pointermove', onNoteDrag)
+  window.addEventListener('pointerup', endNoteDrag, { once: true })
+}
+function onNoteDrag(event: PointerEvent): void {
+  if (!noteDrag) return
+  const note = notes.value.find((item) => item.id === noteDrag?.id)
+  if (!note) return
+  note.x = Math.max(2, noteDrag.ox + (event.clientX - noteDrag.sx) / zoom.value)
+  note.y = Math.max(2, noteDrag.oy + (event.clientY - noteDrag.sy) / zoom.value)
+}
+function endNoteDrag(): void {
+  window.removeEventListener('pointermove', onNoteDrag)
+  noteDrag = null
   saveState()
 }
 function unlinkParent(round: CanvasRound): void {
@@ -1109,6 +1131,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointerup', endPan)
   window.removeEventListener('pointermove', onBoxSelectMove)
   window.removeEventListener('pointerup', endBoxSelect)
+  window.removeEventListener('pointermove', onNoteDrag)
+  window.removeEventListener('pointerup', endNoteDrag)
   window.removeEventListener('keydown', onHistoryKey)
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
   saveState()
@@ -1160,7 +1184,9 @@ onBeforeUnmount(() => {
 .up-studioedges { position: absolute; inset: 0; pointer-events: none; z-index: 0; color: hsl(var(--primary)); overflow: visible; }
 .up-studioedges line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; opacity: .55; }
 .up-studioselection { position: absolute; z-index: 2; pointer-events: none; border: 1px dashed hsl(var(--primary)); background: hsl(var(--primary) / .12); border-radius: 3px; }
-.up-canvasnote { position: absolute; z-index: 1; width: 220px; border: 1px solid #fcd34d; border-radius: 8px; background: #fef3c7; color: #422006; padding: 8px; box-shadow: 0 4px 15px rgb(120 80 0 / .12); }
+.up-canvasnote { position: absolute; z-index: 1; width: 220px; border: 1px solid #fcd34d; border-radius: 8px; background: #fef3c7; color: #422006; padding: 8px; box-shadow: 0 4px 15px rgb(120 80 0 / .12); cursor: grab; touch-action: none; }
+.up-canvasnote:active { cursor: grabbing; }
+.up-canvasnote__handle { display: block; font-size: 10px; color: #92400e; margin-bottom: 4px; user-select: none; }
 .up-canvasnote__del { position: absolute; right: 4px; top: 2px; border: 0; background: transparent; color: #92400e; cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 4px; }
 .up-canvasnote__text { width: 100%; min-height: 64px; border: 0; resize: vertical; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 1.55; outline: none; padding: 0 18px 0 0; box-sizing: border-box; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }

@@ -8,6 +8,16 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.5] 2026-12-26 11:43 — 无限画布便签拖动（正式版）
+
+### Added — 便签拖动
+- 便签新增「便签 · 拖动」把手（便签空白区域也可拖，textarea 内仍编辑）；`startNoteDrag`/`onNoteDrag` 按 client 位移 ÷ `zoom.value` 更新 x/y，pointerup 后 saveState；window listeners 在卸载时清理。
+- 本批 2.8.4 后累积至 2.8.5 再升一次版本，不提前占号。
+
+### Verification — 2.8.5
+- Edge 实测 `/user/#/canvas`：空画布添加便签 → 记录初始 `{x:30,y:24}` → 拖把手 client +100/+50 → localStorage 坐标变 `{x:130,y:74}`；随后 textarea 输入「拖动后文本仍可编辑」→ UI 与 storage 同步；无 JS 异常/控制台错误。
+- 部署：2026-12-26 11:45 CST `qingmeng-gpt:2.8.5`（`sha256:2f30a4db01bb24ee531d64f4876195c122e383393bbc5cd2508ad0731f365465`），`/version=2.8.5`、healthy；DB 快照 `/root/qingmeng_before_285.sql.gz`（79,739,709B）；备份 tag `qingmeng/qingmeng-gpt:2.8.5-pre-210-20261226-034513`。验收临时用户/会话/审计已清理，邮箱验证恢复 true。
+
 ## [2.8.4] 2026-12-26 11:34 — 无限画布文本便签（正式版）
 
 ### Added — 便签
