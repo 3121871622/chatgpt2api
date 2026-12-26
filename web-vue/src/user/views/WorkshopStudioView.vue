@@ -91,6 +91,7 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="copySelected">复制选中</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!clipboardCount" @click="pasteCopied">粘贴{{ clipboardCount ? ` (${clipboardCount})` : '' }}</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!rounds.length" title="按当前顺序整理为 3 列网格（可撤销）" @click="arrangeLayout">整理布局</button>
           <button type="button" class="up-btn up-btn--sm" @click="toggleLibrary">素材库</button>
           <span class="up-studio__toolspacer"></span>
           <button type="button" class="up-btn up-btn--sm" @click="exportCanvas">导出画布</button>
@@ -483,10 +484,19 @@ async function redo(): Promise<void> {
 }
 
 function onHistoryKey(event: KeyboardEvent): void {
-  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
   const key = event.key.toLowerCase()
+  if (key === 'escape') {
+    if (selectedIds.value.length) selectedIds.value = []
+    return
+  }
+  if ((key === 'delete' || key === 'backspace') && selectedIds.value.length) {
+    event.preventDefault()
+    removeSelected()
+    return
+  }
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
   if (key === 'z') {
     event.preventDefault()
     if (event.shiftKey) void redo()
@@ -494,6 +504,15 @@ function onHistoryKey(event: KeyboardEvent): void {
   } else if (key === 'y') {
     event.preventDefault()
     void redo()
+  } else if (key === 'c' && selectedIds.value.length) {
+    event.preventDefault()
+    copySelected()
+  } else if (key === 'v' && clipboardCount.value) {
+    event.preventDefault()
+    pasteCopied()
+  } else if (key === 'a' && rounds.value.length) {
+    event.preventDefault()
+    toggleSelectAll()
   }
 }
 
@@ -566,6 +585,17 @@ async function importCanvas(event: Event): Promise<void> {
 
 function absoluteUrl(url: string): string {
   try { return new URL(url, window.location.origin).href } catch { return url }
+}
+
+function arrangeLayout(): void {
+  if (!rounds.value.length) return
+  const ordered = [...rounds.value].sort((a, b) => (a.y - b.y) || (a.x - b.x))
+  ordered.forEach((round, index) => {
+    round.x = 30 + (index % 3) * 386
+    round.y = 24 + Math.floor(index / 3) * 384
+  })
+  saveState()
+  toastSuccess(`已整理 ${ordered.length} 个节点布局（可撤销）`)
 }
 
 function toggleLibrary(): void {
