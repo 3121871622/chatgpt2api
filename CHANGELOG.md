@@ -8,6 +8,14 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.33] 2026-12-27 21:12 — 展示图全量轻压缩（加载更快，省 50% 存储）
+
+- 将 `data/workshop_covers` 全部 **1288 张**展示图从 640×640 WebP q82 重新编码为 **480×480 WebP q76**；文件名/`cover_url` 不变，数据库无需改动。
+- 实测：总大小 **83.46MB → 41.73MB（-50%）**，平均 **63.2KB → 31.6KB**，最大 **195KB → 95KB**，单张最小3.4KB；480px 对当前260px卡片（约2x）与详情预览仍清晰，压缩克制。
+- 另：2.8.32 的工坊列表已改摘要响应（gzip 98.7KB/5.6s）+ 详情懒取 full prompt；本次压缩进一步降低首屏24张图的传输量，解决“图看不到/加载太慢”。
+- 验证：`pytest tests/test_vane_workshop.py tests/test_user_workshop.py` →12 passed；tsc/build通过；上线后页面首屏第一行4张封面全部 naturalWidth=480、dataURL 为本地 `/api/user/workshop/covers/...`，0 JS/console error；原640图备份保留在 `migration_20261220/workshop_covers_before_compress/`。
+- 线上 `/data/workshop_covers` 还清理了2788张未被当前1036条作品引用的旧/重复图，目录由 `608MB` 降至 `34MB`（压缩1036张有效图+移除旧图）；GitHub仓库1288张压缩后约41.7MB（原83.5MB）。2026-12-27 21:15 CST 上线 `qingmeng-gpt:2.8.33`（`sha256:f879dcea4cddd43b030d660af587b9381030e17d116fe73db053cf414df313ce`），DB快照 `/root/qingmeng_before_313.sql.gz`（61,758,290B），备份 tag `qingmeng/qingmeng-gpt:2.8.33-pre-210-20261227-131504`。
+
 ## [2.8.32] 2026-12-27 20:30 — 修复创意工坊加载超时（无法连接服务器）
 
 - **原因**：扩容后 `/api/user/workshop/items` 返回1036条含完整中文 prompt 的响应约2.36MB（gzip后约664KB）；在慢链路约需22s，超过用户端 axios 25s 超时，前端返回 `status=0`，显示“创意工坊加载失败 无法连接服务器，请检查网络后重试”。服务端日志均为200，非接口异常。

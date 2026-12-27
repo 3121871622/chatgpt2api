@@ -58,7 +58,7 @@ def test_vane_data_is_complete_chinese_and_has_valid_local_covers():
         assert cover_path.stat().st_size < 200_000
         with Image.open(cover_path) as image:
             assert image.format == "WEBP"
-            assert image.width == 640
+            assert image.width == 480
         assert theme["cover_original_path"]
         assert theme["source_path"] and theme["doc_path"]
         assert CJK.search(theme["name"]) and CJK.search(theme["summary"])
@@ -107,7 +107,7 @@ def test_vane_data_is_complete_chinese_and_has_valid_local_covers():
         assert item_cover_path.is_file(), item_cover_path
         assert item_cover_path.stat().st_size < 200_000
         with Image.open(item_cover_path) as image:
-            assert image.format == "WEBP" and image.width == 640 and image.height == 640
+            assert image.format == "WEBP" and image.width == 480 and image.height == 480
         seen_item_covers.add(item["cover_url"])
         assert item["reference_image_urls"] == []
         assert set(item["params"]["slots"]) == set(re.findall(r"【[^【】]+】", item["prompt"]))
