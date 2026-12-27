@@ -36,6 +36,7 @@ const refreshing = ref(false)
 const detailOpen = ref(false)
 const detailItem = ref<PriceItem | null>(null)
 const detailTab = ref<'overview' | 'performance' | 'api'>('overview')
+const filtersOpen = ref(false)
 
 function kindOf(item: PriceItem): 'chat' | 'image' | 'video' {
   if (item.kind === 'image' || item.kind === 'chat' || item.kind === 'video') return item.kind
@@ -101,6 +102,14 @@ const hasActiveFilters = computed(() => !!(
   query.value.trim() || kindFilter.value !== 'all' || vendorFilter.value || tagFilter.value
   || endpointFilter.value || billingFilter.value || selectedGroupId.value || sortBy.value !== 'name'
 ))
+const activeAsideFilterCount = computed(() => [
+  selectedGroupId.value !== '',
+  kindFilter.value !== 'all',
+  vendorFilter.value !== '',
+  billingFilter.value !== '',
+  tagFilter.value !== '',
+  endpointFilter.value !== '',
+].filter(Boolean).length)
 const kindCounts = computed(() => ({
   all: items.value.length,
   chat: items.value.filter((item) => kindOf(item) === 'chat').length,
@@ -289,11 +298,24 @@ watch(selectedGroupId, () => { void loadPricing() })
     </PageHead>
 
     <div class="up-plazalayout">
-      <aside class="up-plazaside" aria-label="模型筛选">
+      <aside class="up-plazaside" :class="{ 'is-open': filtersOpen }" aria-label="模型筛选">
         <div class="up-plazaside__head">
           <h2 class="up-plazaside__title">筛选</h2>
+          <span v-if="activeAsideFilterCount" class="up-plazaside__count">已选 {{ activeAsideFilterCount }} 项</span>
           <button v-if="hasActiveFilters" type="button" class="up-linkbtn" @click="clearFilters">重置</button>
         </div>
+        <button
+          type="button"
+          class="up-plazafiltertoggle"
+          :aria-expanded="filtersOpen ? 'true' : 'false'"
+          aria-controls="plaza-filters-body"
+          @click="filtersOpen = !filtersOpen"
+        >
+          <UiIcon name="chevron-down" :size="16" class="up-plazafiltertoggle__icon" />
+          <span>筛选 · {{ filtersOpen ? '收起' : '展开' }}</span>
+          <span v-if="activeAsideFilterCount" class="up-plazafiltertoggle__meta">已选 {{ activeAsideFilterCount }} 项</span>
+        </button>
+        <div id="plaza-filters-body" class="up-plazaside__body">
         <div class="up-filtergroup">
           <p class="up-filtergroup__label">分组</p>
           <select v-model="selectedGroupId" class="up-priceselect up-plazaside__select" aria-label="按分组查看价格或切换使用分组">
@@ -342,6 +364,7 @@ watch(selectedGroupId, () => { void loadPricing() })
           <p class="up-filtergroup__label">端点类型</p>
           <button type="button" class="up-filterchoice" :class="{ 'is-active': !endpointFilter }" :aria-pressed="!endpointFilter" @click="endpointFilter = ''">全部 <span>{{ items.length }}</span></button>
           <button v-for="option in endpointOptions" :key="option.value" type="button" class="up-filterchoice" :class="{ 'is-active': endpointFilter === option.value }" :aria-pressed="endpointFilter === option.value" @click="endpointFilter = option.value">{{ option.value }} <span>{{ option.count }}</span></button>
+        </div>
         </div>
       </aside>
       <div class="up-plazamain">
@@ -729,6 +752,47 @@ watch(selectedGroupId, () => { void loadPricing() })
   font-size: 14px;
   font-weight: 600;
 }
+.up-plazaside__count {
+  margin-left: auto;
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  white-space: nowrap;
+}
+.up-plazafiltertoggle {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 36px;
+  margin-top: 8px;
+  padding: 6px 9px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 8px;
+  background: hsl(var(--muted) / 0.35);
+  color: hsl(var(--foreground));
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.up-plazafiltertoggle:hover {
+  border-color: hsl(var(--primary) / 0.4);
+  background: hsl(var(--primary) / 0.06);
+}
+.up-plazafiltertoggle__icon {
+  flex: none;
+  transition: transform 0.15s ease;
+}
+.up-plazafiltertoggle[aria-expanded="true"] .up-plazafiltertoggle__icon {
+  transform: rotate(180deg);
+}
+.up-plazafiltertoggle__meta {
+  margin-left: auto;
+  color: hsl(var(--muted-foreground));
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
 .up-filtergroup {
   display: flex;
   flex-direction: column;
@@ -909,8 +973,11 @@ watch(selectedGroupId, () => { void loadPricing() })
 .up-modelperf__bars > span { border-radius: 3px; }
 @media (max-width: 900px) {
   .up-plazalayout { grid-template-columns: 1fr; }
-  .up-plazaside { position: static; }
-  .up-plazaside__head + .up-filtergroup { margin-top: 8px; }
+  .up-plazaside { position: static; padding: 12px; }
+  .up-plazafiltertoggle { display: flex; }
+  .up-plazaside__body { display: none; }
+  .up-plazaside.is-open .up-plazaside__body { display: block; }
+  .up-plazaside__body .up-filtergroup:first-child { margin-top: 8px; }
 }
 .up-pricehero {
   display: flex;
@@ -1064,6 +1131,8 @@ watch(selectedGroupId, () => { void loadPricing() })
   flex: none;
   align-items: center;
   justify-content: center;
+  min-width: 24px;
+  min-height: 24px;
   padding: 3px;
   border: 0;
   border-radius: 5px;

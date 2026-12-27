@@ -397,6 +397,8 @@ onMounted(() => {
   line-height: 1.5;
 }
 .up-usage-expand {
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   font-size: 11px;
 }

@@ -625,6 +625,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 24px;
   font-size: 12px;
   cursor: pointer;
 }

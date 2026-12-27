@@ -407,7 +407,7 @@ watch(runs, persistRuns, { deep: true, immediate: true })
 .up-genbox__pickerprice { flex: none; margin-left: auto; color: hsl(var(--muted-foreground)); font-size: 11px; white-space: nowrap; }
 .up-genbox__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .up-genbox__chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 4px 3px 8px; border: 1px solid hsl(var(--primary) / .28); border-radius: 999px; background: hsl(var(--primary) / .07); color: hsl(var(--foreground)); font-size: 11px; }
-.up-genbox__chip button { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: 0; border-radius: 50%; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; font-size: 14px; line-height: 1; }
+.up-genbox__chip button { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; width: 24px; height: 24px; border: 0; border-radius: 50%; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; font-size: 14px; line-height: 1; }
 .up-genbox__chip button:hover:not(:disabled) { background: hsl(var(--primary) / .15); color: hsl(var(--foreground)); }
 .up-genbox__chip button:disabled { cursor: not-allowed; opacity: .5; }
 .up-genbox__advanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; }

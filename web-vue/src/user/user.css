@@ -766,6 +766,8 @@ body.up-drawer-open {
 .up-link {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  min-width: 24px;
   min-height: 24px;
   color: hsl(var(--primary));
   font-weight: 500;
@@ -787,7 +789,10 @@ body.up-drawer-open {
 .up-linkbtn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
+  min-width: 24px;
+  min-height: 24px;
   padding: 0;
   border: 0;
   background: none;
@@ -1019,7 +1024,7 @@ body.up-drawer-open {
 .up-badge--warning {
   border-color: hsl(var(--tone-warning-border) / 0.35);
   background: hsl(var(--tone-warning-bg));
-  color: hsl(var(--tone-warning-strong));
+  color: hsl(var(--tone-warning-foreground));
 }
 
 .up-badge--danger {
@@ -2731,7 +2736,7 @@ html[data-palette="default"] .up-table thead th {
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 900px) {
   .up-tablewrap,
   .up-tablewrap--plain {
     overflow: visible;

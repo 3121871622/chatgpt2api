@@ -7,6 +7,7 @@
       </template>
       对话式创作：说出想法，Agent 整理成完整提示词并生成图像。提示词画廊与 Agent 技能已在同菜单提供；Agent 改写与图片生成的实际费用以调用账单为准。
     </PageHead>
+    <CreativeCloudStatus :status="klongCloudStatus" :message="klongCloudMessage" />
 
     <div class="up-klong__grid">
       <section class="up-card up-klong__chat">
@@ -166,11 +167,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
@@ -191,6 +194,33 @@ type KlongMessage = {
 }
 type KlongSession = { id: string; title: string; messages: KlongMessage[]; updatedAt: number }
 
+function normalizeKlongMessages(raw: unknown): KlongMessage[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+    .map((m) => ({
+      ...m,
+      images: Array.isArray(m.images) ? m.images : [],
+      prompt: typeof m.prompt === 'string' ? m.prompt : '',
+      content: typeof m.content === 'string' ? m.content : '',
+      error: '',
+      generating: false,
+    }))
+    .slice(-40) as KlongMessage[]
+}
+function normalizeKlongSessions(raw: unknown): KlongSession[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string' && Array.isArray(item.messages))
+    .slice(0, 20)
+    .map((item): KlongSession => ({
+      id: item.id,
+      title: item.title,
+      messages: Array.isArray(item.messages) ? item.messages as KlongMessage[] : [],
+      updatedAt: Number(item.updatedAt) || Date.now(),
+    }))
+}
+
 const KEY = 'qm_klong_agent_chat_v1'
 const SESSIONS_KEY = 'qm_klong_sessions_v1'
 const auth = useUserAuthStore()
@@ -206,6 +236,28 @@ const skills = [
 const messages = ref<KlongMessage[]>([])
 const generatingAny = computed(() => messages.value.some((message) => message.generating))
 const sessions = ref<KlongSession[]>([])
+const klongCloud = useCreativeCloudState({
+  channels: [
+    {
+      namespace: 'klong_chat',
+      readState: () => messages.value.slice(-40),
+      applyState: (value) => { messages.value = normalizeKlongMessages(value) },
+      writeLocal: (value) => { writeCreativeItem(KEY, JSON.stringify(value.slice(-40)), auth.user?.id) },
+      normalize: normalizeKlongMessages,
+      shouldSeed: (value) => value.length > 0,
+    },
+    {
+      namespace: 'klong_sessions',
+      readState: () => sessions.value.slice(0, 20),
+      applyState: (value) => { sessions.value = normalizeKlongSessions(value) },
+      writeLocal: (value) => { writeCreativeItem(SESSIONS_KEY, JSON.stringify(value.slice(0, 20)), auth.user?.id) },
+      normalize: normalizeKlongSessions,
+      shouldSeed: (value) => value.length > 0,
+    },
+  ],
+  getUserId: () => auth.user?.id || undefined,
+})
+const { status: klongCloudStatus, message: klongCloudMessage } = klongCloud
 const showSessions = ref(false)
 const chatImportInput = ref<HTMLInputElement | null>(null)
 const skillId = ref('none')
@@ -398,7 +450,10 @@ function saveResultToLibrary(message: KlongMessage, url: string): void {
   toastSuccess(result === 'added' ? '已存入 图像工坊 · 媒体库（来源：对话画师）' : '这张图已在媒体库中')
 }
 
-function save(): void { writeCreativeItem(KEY, JSON.stringify(messages.value.slice(-40)), auth.user?.id) }
+function save(): void {
+  writeCreativeItem(KEY, JSON.stringify(messages.value.slice(-40)), auth.user?.id)
+  klongCloud.schedule()
+}
 function restore(): void {
   try {
     const parsed = JSON.parse(readCreativeItem(KEY, auth.user?.id) || '[]')
@@ -509,6 +564,7 @@ function clearChat(): void {
 }
 function persistSessions(): void {
   writeCreativeItem(SESSIONS_KEY, JSON.stringify(sessions.value.slice(0, 20)), auth.user?.id)
+  klongCloud.schedule()
 }
 function restoreSessions(): void {
   try {
@@ -603,6 +659,7 @@ watch(messages, save, { deep: true })
 onMounted(async () => {
   restore()
   restoreSessions()
+  void klongCloud.start()
   try {
     const prefill = sessionStorage.getItem('qm_klong_prefill')
     if (prefill) { draft.value = prefill; sessionStorage.removeItem('qm_klong_prefill') }

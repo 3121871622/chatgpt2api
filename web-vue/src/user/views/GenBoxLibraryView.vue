@@ -5,8 +5,9 @@
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>
       </template>
-      图像工坊的结果在这里统一沉淀：图片、提示词、模型、来源与时间。媒体库存浏览器本地，不会额外扣费或写入用户画廊。
+      图像工坊的结果在这里统一沉淀：图片、提示词、模型、来源与时间。媒体库同步到当前账号云端，本机保留缓存以支持离线使用，不会额外扣费或写入用户画廊。
     </PageHead>
+    <CreativeCloudStatus :status="genboxLibraryCloudStatus" :message="genboxLibraryCloudMessage" />
 
     <div class="up-genboxlibrary__tools">
       <div class="up-search">
@@ -51,11 +52,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
-import { importGenBoxLibrary, listGenBoxLibrary, removeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { genboxLibraryCloudMessage, genboxLibraryCloudStatus, importGenBoxLibrary, listGenBoxLibrary, removeGenBoxLibrary, subscribeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { toastError, toastSuccess } from '../toast'
 
 const items = ref<GenBoxLibraryItem[]>([])
@@ -130,7 +132,15 @@ async function importLibrary(event: Event): Promise<void> {
     toastError(err instanceof Error ? err.message : '媒体库 JSON 无法解析')
   }
 }
-onMounted(load)
+let stopLibrarySubscription: (() => void) | null = null
+onMounted(() => {
+  stopLibrarySubscription = subscribeGenBoxLibrary(load)
+  load()
+})
+onBeforeUnmount(() => {
+  stopLibrarySubscription?.()
+  stopLibrarySubscription = null
+})
 </script>
 
 <style scoped>
@@ -141,7 +151,7 @@ onMounted(load)
 .up-genboxlibrary__empty strong { color: hsl(var(--foreground)); font-size: 15px; }
 .up-genboxlibrarygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 11px; }
 .up-genboxmedia { position: relative; overflow: hidden; display: flex; flex-direction: column; }
-.up-genboxmedia__select { position: absolute; z-index: 1; left: 7px; top: 7px; display: flex; align-items: center; gap: 3px; border: 1px solid hsl(var(--border)); border-radius: 99px; padding: 2px 7px; background: hsl(var(--background) / .92); font-size: 10px; }
+.up-genboxmedia__select { position: absolute; z-index: 1; left: 7px; top: 7px; display: flex; align-items: center; gap: 3px; min-width: 24px; min-height: 24px; border: 1px solid hsl(var(--border)); border-radius: 99px; padding: 2px 7px; background: hsl(var(--background) / .92); font-size: 10px; }
 .up-genboxmedia__image { display: block; background: hsl(var(--muted)); aspect-ratio: 4 / 3; overflow: hidden; }
 .up-genboxmedia__image img { width: 100%; height: 100%; display: block; object-fit: cover; }
 .up-genboxmedia__body { display: flex; flex-direction: column; gap: 5px; padding: 10px; flex: 1; min-width: 0; }

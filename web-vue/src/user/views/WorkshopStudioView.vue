@@ -7,6 +7,7 @@
       </template>
       把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手会按所选文本模型的 token 用量计费，不会自动生成图片。
     </PageHead>
+    <CreativeCloudStatus :status="canvasCloudStatus" :message="canvasCloudMessage" />
 
     <CreativeGroupSelect class="up-studio__groupselect" />
     <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
@@ -154,7 +155,7 @@
           <div v-for="note in notes" :key="note.id" class="up-canvasnote" :style="{ left: `${note.x}px`, top: `${note.y}px` }" @pointerdown="startNoteDrag($event, note)">
             <button type="button" class="up-canvasnote__del" aria-label="删除便签" title="删除便签" @click.stop="removeNote(note.id)">×</button>
             <span class="up-canvasnote__handle">便签 · 拖动</span>
-            <textarea v-model="note.text" class="up-canvasnote__text" rows="3" maxlength="2000" placeholder="写点提示或想法…" @pointerdown.stop @click.stop></textarea>
+            <textarea v-model="note.text" class="up-canvasnote__text" aria-label="便签内容" rows="3" maxlength="2000" placeholder="写点提示或想法…" @pointerdown.stop @click.stop></textarea>
           </div>
           <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id), 'is-hovered': hoveredNodeId === round.id, 'is-lineage': lineage.parents.has(round.id) || lineage.children.has(round.id), 'is-upstream': lineage.parents.has(round.id), 'is-downstream': lineage.children.has(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)" @pointerenter="setHoveredNode(round.id)" @pointerleave="clearHoveredNode(round.id)">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
@@ -237,14 +238,16 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog, useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { normalizeModelCapabilities, useModelCapabilities } from '../composables/useModelCapabilities'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { priceIsFree, priceText } from '../format'
-import { addGenBoxLibrary, listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
+import { addGenBoxLibrary, listGenBoxLibrary, subscribeGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { useUserAuthStore } from '../stores/auth'
 import { toastError, toastSuccess } from '../toast'
 import type { CreativeOperation } from '../types'
@@ -271,6 +274,58 @@ type CanvasProject = { id: string; name: string; rounds: CanvasRound[]; chat: Ch
 type CanvasBox = { round: CanvasRound; x: number; y: number; w: number; h: number }
 type AlignMode = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom'
 type LineageState = { active: boolean; focus: Set<string>; parents: Set<string>; children: Set<string>; edges: Set<string> }
+
+function normalizeCanvasRounds(raw: unknown): CanvasRound[] {
+  const list = Array.isArray(raw) ? raw : []
+  return list
+    .filter((round: any) => round && typeof round.prompt === 'string')
+    .map((round: any): CanvasRound => ({
+      ...round,
+      images: Array.isArray(round.images) ? round.images : [],
+      status: round.status === 'running' ? 'error' : (round.status || 'error'),
+      error: round.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (round.error || ''),
+      n: Number(round.n) || 1,
+      x: Number(round.x) || 30,
+      y: Number(round.y) || 30,
+    }))
+}
+function normalizeCanvasChat(raw: unknown): ChatItem[] {
+  const list = Array.isArray(raw) ? raw : []
+  return list
+    .filter((message: any) => message && (message.role === 'user' || message.role === 'assistant'))
+    .slice(-24) as ChatItem[]
+}
+function normalizeCanvasNotes(raw: unknown): CanvasNote[] {
+  const list = Array.isArray(raw) ? raw : []
+  return list
+    .filter((note: any) => note && typeof note.text === 'string')
+    .map((note: any): CanvasNote => ({
+      id: typeof note.id === 'string' ? note.id : id(),
+      text: note.text,
+      x: Number(note.x) || 30,
+      y: Number(note.y) || 30,
+    }))
+}
+function normalizeCanvasBackground(raw: unknown): 'dots' | 'grid' | 'plain' {
+  return raw === 'grid' || raw === 'plain' ? raw : 'dots'
+}
+function normalizeCanvasProjects(raw: unknown): CanvasProject[] {
+  const list = Array.isArray(raw) ? raw : []
+  return list
+    .filter((item: any) => item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.rounds))
+    .map((item: any): CanvasProject => ({
+      id: item.id,
+      name: item.name,
+      rounds: normalizeCanvasRounds(item.rounds),
+      chat: Array.isArray(item.chat) ? item.chat : [],
+      notes: normalizeCanvasNotes(item.notes),
+      background: item.background === 'grid' || item.background === 'plain' ? item.background : 'dots',
+      updatedAt: Number(item.updatedAt) || Date.now(),
+    }))
+}
+function normalizeCanvasActiveProject(raw: unknown): string {
+  return typeof raw === 'string' ? raw : ''
+}
 
 const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
 const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
@@ -380,6 +435,62 @@ let historyTimer: number | null = null
 let historyGuard = false
 const importInput = ref<HTMLInputElement | null>(null)
 
+const canvasCloud = useCreativeCloudState({
+  channels: [
+    {
+      namespace: 'canvas_projects',
+      readState: () => projects.value,
+      applyState: (value) => { projects.value = normalizeCanvasProjects(value) },
+      writeLocal: (value) => { writeCreativeItem(PROJECTS_KEY, JSON.stringify(value), auth.user?.id) },
+      normalize: normalizeCanvasProjects,
+      shouldSeed: (value) => value.length > 0,
+    },
+    {
+      namespace: 'canvas_active_project',
+      readState: () => activeProjectId.value,
+      applyState: (value) => { activeProjectId.value = normalizeCanvasActiveProject(value) },
+      writeLocal: (value) => { writeCreativeItem(ACTIVE_PROJECT_KEY, value, auth.user?.id) },
+      normalize: normalizeCanvasActiveProject,
+      shouldSeed: (value) => !!value,
+    },
+    {
+      namespace: 'canvas_rounds',
+      readState: () => rounds.value,
+      applyState: (value) => { rounds.value = normalizeCanvasRounds(value) },
+      writeLocal: (value) => { writeCreativeItem(ROUNDS_KEY, JSON.stringify(value), auth.user?.id) },
+      normalize: normalizeCanvasRounds,
+      shouldSeed: (value) => value.length > 0,
+    },
+    {
+      namespace: 'canvas_chat',
+      readState: () => chat.value,
+      applyState: (value) => { chat.value = normalizeCanvasChat(value) },
+      writeLocal: (value) => { writeCreativeItem(CHAT_KEY, JSON.stringify(value.slice(-24)), auth.user?.id) },
+      normalize: normalizeCanvasChat,
+      shouldSeed: (value) => value.length > 0,
+    },
+    {
+      namespace: 'canvas_notes',
+      readState: () => notes.value,
+      applyState: (value) => { notes.value = normalizeCanvasNotes(value) },
+      writeLocal: (value) => { writeCreativeItem(NOTES_KEY, JSON.stringify(value), auth.user?.id) },
+      normalize: normalizeCanvasNotes,
+      shouldSeed: (value) => value.length > 0,
+    },
+    {
+      namespace: 'canvas_bg',
+      readState: () => background.value,
+      applyState: (value) => { background.value = normalizeCanvasBackground(value) },
+      writeLocal: (value) => { writeCreativeItem(BG_KEY, value, auth.user?.id) },
+      normalize: normalizeCanvasBackground,
+    },
+  ],
+  getUserId: () => auth.user?.id || undefined,
+  afterLoad: ({ loadedNamespaces }) => reconcileCanvasCloudState(loadedNamespaces),
+})
+const { status: canvasCloudStatus, message: canvasCloudMessage } = canvasCloud
+let stopLibrarySubscription: (() => void) | null = null
+
 let drag: { id: string; sx: number; sy: number; ox: number; oy: number } | null = null
 let pan: { sx: number; sy: number; sl: number; st: number } | null = null
 let boxStart: { x: number; y: number } | null = null
@@ -473,16 +584,13 @@ function saveState(): void {
       writeCreativeItem(ACTIVE_PROJECT_KEY, activeProjectId.value, auth.user?.id)
     }
   } catch { /* storage can be unavailable in private windows */ }
+  canvasCloud.schedule()
 }
 
 function restoreState(): void {
-  rounds.value = loadArray<CanvasRound>(ROUNDS_KEY)
-    .filter((r) => r && typeof r.prompt === 'string')
-    .map((r) => ({ ...r, images: Array.isArray(r.images) ? r.images : [], status: r.status === 'running' ? 'error' : r.status || 'error', error: r.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (r.error || ''), n: Number(r.n) || 1, x: Number(r.x) || 30, y: Number(r.y) || 30 }))
-  chat.value = loadArray<ChatItem>(CHAT_KEY).filter((m) => m && (m.role === 'user' || m.role === 'assistant')).slice(-24)
-  notes.value = loadArray<CanvasNote>(NOTES_KEY)
-    .filter((n) => n && typeof n.text === 'string')
-    .map((n) => ({ id: typeof n.id === 'string' ? n.id : id(), text: n.text, x: Number(n.x) || 30, y: Number(n.y) || 30 }))
+  rounds.value = normalizeCanvasRounds(loadArray(ROUNDS_KEY))
+  chat.value = normalizeCanvasChat(loadArray(CHAT_KEY))
+  notes.value = normalizeCanvasNotes(loadArray(NOTES_KEY))
   const bg = readCreativeItem(BG_KEY, auth.user?.id)
   if (bg === 'dots' || bg === 'grid' || bg === 'plain') background.value = bg
   if (rounds.value.some((r) => r.status === 'error')) saveState()
@@ -507,35 +615,7 @@ function applyProject(project: CanvasProject): void {
 function restoreProjects(): void {
   try {
     const raw = JSON.parse(readCreativeItem(PROJECTS_KEY, auth.user?.id) || '[]')
-    projects.value = Array.isArray(raw)
-      ? raw
-          .filter((item) => item && typeof item.id === 'string' && typeof item.name === 'string' && Array.isArray(item.rounds))
-          .map((item): CanvasProject => ({
-            id: item.id,
-            name: item.name,
-            rounds: Array.isArray(item.rounds)
-              ? item.rounds
-                  .filter((round: CanvasRound) => round && typeof round.prompt === 'string')
-                  .map((round: CanvasRound) => ({
-                    ...round,
-                    images: Array.isArray(round.images) ? round.images : [],
-                    status: round.status === 'running' ? 'error' : (round.status || 'error'),
-                    error: round.status === 'running' ? '上次页面刷新中断了生成，请点重试' : (round.error || ''),
-                    n: Number(round.n) || 1,
-                    x: Number(round.x) || 30,
-                    y: Number(round.y) || 30,
-                  }))
-              : [],
-            chat: Array.isArray(item.chat) ? item.chat : [],
-            notes: Array.isArray(item.notes)
-              ? item.notes
-                  .filter((note: CanvasNote) => note && typeof note.text === 'string')
-                  .map((note: CanvasNote) => ({ id: typeof note.id === 'string' ? note.id : id(), text: note.text, x: Number(note.x) || 30, y: Number(note.y) || 30 }))
-              : [],
-            background: item.background === 'grid' || item.background === 'plain' ? item.background : 'dots',
-            updatedAt: Number(item.updatedAt) || Date.now(),
-          }))
-      : []
+    projects.value = normalizeCanvasProjects(raw)
   } catch { projects.value = [] }
   if (!projects.value.length) {
     projects.value = [{
@@ -552,6 +632,31 @@ function restoreProjects(): void {
   const active = projects.value.find((item) => item.id === activeProjectId.value)
   if (active) applyProject(active)
   saveState()
+}
+
+function reconcileCanvasCloudState(loadedNamespaces: string[]): void {
+  if (!projects.value.length) {
+    projects.value = [{
+      id: id(), name: '画布 1', rounds: cloneProjectData(rounds.value), chat: cloneProjectData(chat.value.slice(-24)), notes: cloneProjectData(notes.value),
+      background: background.value, updatedAt: Date.now(),
+    }]
+  }
+  let active = projects.value.find((item) => item.id === activeProjectId.value)
+  if (!active) {
+    active = projects.value[0]
+    activeProjectId.value = active.id
+  }
+  // A first-release client may only have written canvas_projects; the active
+  // project snapshot is the best fallback for the per-view channels it omitted.
+  if (!loadedNamespaces.includes('canvas_rounds')) rounds.value = cloneProjectData(active.rounds || [])
+  if (!loadedNamespaces.includes('canvas_chat')) chat.value = cloneProjectData(active.chat || [])
+  if (!loadedNamespaces.includes('canvas_notes')) notes.value = cloneProjectData(active.notes || [])
+  if (!loadedNamespaces.includes('canvas_bg')) background.value = normalizeCanvasBackground(active.background)
+  selectedIds.value = []
+  hoveredNodeId.value = ''
+  saveState()
+  initHistory()
+  void nextTick(syncViewport)
 }
 
 function switchProject(idValue: string): void {
@@ -1315,6 +1420,11 @@ onMounted(async () => {
   restoreProjects()
   initHistory()
   window.addEventListener('keydown', onHistoryKey)
+  stopLibrarySubscription = subscribeGenBoxLibrary(() => {
+    if (showLibrary.value) libraryItems.value = listGenBoxLibrary()
+  })
+  libraryItems.value = listGenBoxLibrary()
+  void canvasCloud.start()
   await Promise.all([ensureImageModels(), ensureChatModels()])
   await loadFromQuery()
   try {
@@ -1339,6 +1449,8 @@ onBeforeUnmount(() => {
   window.removeEventListener('pointermove', onNoteDrag)
   window.removeEventListener('pointerup', endNoteDrag)
   window.removeEventListener('keydown', onHistoryKey)
+  stopLibrarySubscription?.()
+  stopLibrarySubscription = null
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
   saveState()
 })
@@ -1377,7 +1489,7 @@ onBeforeUnmount(() => {
 .up-canvaslibrary__item > div { display: flex; gap: 7px; flex-wrap: wrap; }
 .up-minimaprow { display: flex; align-items: flex-end; gap: 8px; margin-top: 8px; }
 .up-studiominimap { position: relative; flex: none; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--card)); overflow: hidden; cursor: pointer; }
-.up-studiominimap__node { position: absolute; border: 0; border-radius: 2px; padding: 0; background: hsl(var(--primary) / .38); cursor: pointer; }
+.up-studiominimap__node { position: absolute; min-width: 24px; min-height: 24px; border: 0; border-radius: 2px; padding: 0; background: hsl(var(--primary) / .38); cursor: pointer; }
 .up-studiominimap__node:hover { background: hsl(var(--primary)); }
 .up-studiominimap__viewport { position: absolute; border: 1.5px solid hsl(var(--primary)); border-radius: 2px; background: hsl(var(--primary) / .12); pointer-events: none; box-sizing: border-box; }
 .up-studiocanvas { position: relative; margin-top: 14px; border: 1px solid hsl(var(--border)); border-radius: 12px; overflow: auto; background-color: hsl(var(--muted) / 0.35); background-image: radial-gradient(hsl(var(--border)) 1px, transparent 1px); background-size: 22px 22px; }
@@ -1394,8 +1506,8 @@ onBeforeUnmount(() => {
 .up-canvasnote { position: absolute; z-index: 1; width: 220px; border: 1px solid #fcd34d; border-radius: 8px; background: #fef3c7; color: #422006; padding: 8px; box-shadow: 0 4px 15px rgb(120 80 0 / .12); cursor: grab; touch-action: none; }
 .up-canvasnote:active { cursor: grabbing; }
 .up-canvasnote__handle { display: block; font-size: 10px; color: #92400e; margin-bottom: 4px; user-select: none; }
-.up-canvasnote__del { position: absolute; right: 4px; top: 2px; border: 0; background: transparent; color: #92400e; cursor: pointer; font-size: 16px; line-height: 1; padding: 2px 4px; }
-.up-canvasnote__text { width: 100%; min-height: 64px; border: 0; resize: vertical; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 1.55; outline: none; padding: 0 18px 0 0; box-sizing: border-box; }
+.up-canvasnote__del { position: absolute; right: 2px; top: 1px; display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; width: 24px; height: 24px; border: 0; background: transparent; color: #92400e; cursor: pointer; font-size: 16px; line-height: 1; padding: 0; }
+.up-canvasnote__text { width: 100%; min-height: 64px; border: 0; resize: vertical; background: transparent; color: inherit; font: inherit; font-size: 12px; line-height: 1.55; outline: none; padding: 0 26px 0 0; box-sizing: border-box; }
 .up-studiocanvas.is-bg-grid { background-image: linear-gradient(hsl(var(--border)) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--border)) 1px, transparent 1px); background-size: 24px 24px; }
 .up-studiocanvas.is-bg-plain { background-image: none; }
 .up-canvasnode { position: absolute; z-index: 1; width: 354px; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card)); box-shadow: 0 5px 18px hsl(var(--foreground) / 0.06); padding: 11px; display: flex; flex-direction: column; gap: 8px; }
@@ -1405,12 +1517,12 @@ onBeforeUnmount(() => {
 .up-canvasnode__head:active { cursor: grabbing; }
 .up-canvasnode__headleft { display: flex; align-items: center; gap: 6px; }
 .up-canvasnode__lineage { border-radius: 999px; background: hsl(var(--primary) / .12); color: hsl(var(--primary)); font-size: 10px; line-height: 1; padding: 2px 5px; white-space: nowrap; }
-.up-canvasnode__select { width: 17px; height: 17px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: transparent; color: hsl(var(--primary-foreground)); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
+.up-canvasnode__select { width: 24px; height: 24px; min-width: 24px; min-height: 24px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: transparent; color: hsl(var(--primary-foreground)); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
 .up-canvasnode.is-selected { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
 .up-canvasnode.is-selected .up-canvasnode__select { background: hsl(var(--primary)); border-color: hsl(var(--primary)); }
 .up-canvasnode.is-hovered { border-color: hsl(var(--primary) / .65); }
 .up-canvasnode.is-lineage { box-shadow: 0 0 0 2px hsl(var(--primary) / .55), 0 5px 18px hsl(var(--foreground) / .06); }
-.up-canvasnode__del { border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
+.up-canvasnode__del { display: inline-flex; align-items: center; justify-content: center; min-width: 24px; min-height: 24px; border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
 .up-canvasnode__prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; max-height: 158px; overflow: auto; }
 .up-canvasnode__meta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-canvasnode__linkmeta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }

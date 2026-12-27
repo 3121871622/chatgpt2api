@@ -8,6 +8,12 @@ import type {
   CheckinStatus,
   CreativeCatalogResponse,
   CreativeOperation,
+  CreativeStateConflictData,
+  CreativeStateDeleteResult,
+  CreativeStateListResult,
+  CreativeStateNamespace,
+  CreativeStatePayload,
+  CreativeStateSaveResult,
   LedgerItem,
   ListResult,
   LoginSession,
@@ -494,6 +500,40 @@ export const assetsApi = {
   exportZip: (ids: number[]) => exportUserAssetsZip(ids),
 }
 
+export const creativeStateApi = {
+  get: (namespace: CreativeStateNamespace) =>
+    request<CreativeStatePayload>({
+      url: `/api/user/creative/state/${namespace}`,
+      method: 'GET',
+    }),
+  put: (namespace: CreativeStateNamespace, state: unknown, baseRevision?: number | null) =>
+    request<CreativeStateSaveResult>({
+      url: `/api/user/creative/state/${namespace}`,
+      method: 'PUT',
+      data: baseRevision === undefined ? { state } : { state, base_revision: baseRevision },
+    }),
+  delete: (namespace: CreativeStateNamespace) =>
+    request<CreativeStateDeleteResult>({
+      url: `/api/user/creative/state/${namespace}`,
+      method: 'DELETE',
+    }),
+  list: () => request<CreativeStateListResult>({ url: '/api/user/creative/state', method: 'GET' }),
+}
+
+export function creativeStateConflictData(error: unknown): CreativeStateConflictData | null {
+  if (errorStatus(error) !== 409 || errorCode(error) !== 'state_conflict') return null
+  if (!axios.isAxiosError(error)) return null
+  const detail = asRecord(asRecord(error.response?.data)?.detail)
+  const current = asRecord(detail?.current)
+  if (!current) return null
+  const revision = Number(current.revision)
+  return {
+    revision: Number.isFinite(revision) ? revision : 0,
+    state: current.state,
+    updated_at: typeof current.updated_at === 'string' ? current.updated_at : '',
+  }
+}
+
 export type WalletSnapshot = WalletInfo
 
 const CODE_TEXT: Record<string, string> = {
@@ -543,6 +583,10 @@ const CODE_TEXT: Record<string, string> = {
   asset_too_large: '图片过大，超出资产库大小限制',
   asset_quota_exceeded: '资产存储空间不足，请先删除部分资产后重试',
   asset_export_limit_exceeded: '批量导出超出限制，请减少选择后重试',
+  state_conflict: '另一设备已更新，请刷新/合并',
+  state_too_large: '云端数据过大，无法保存',
+  invalid_state: '云端数据格式无效',
+  invalid_namespace: '不支持的云端数据类型',
   no_available_account: '暂无可用账号，请稍后重试',
   invalid_api_key: 'API 密钥无效或已失效',
   permission_denied: '当前操作没有权限',

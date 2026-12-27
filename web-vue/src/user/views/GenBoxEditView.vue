@@ -13,23 +13,65 @@
 
     <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div></div>
 
+    <div class="up-genboxedit__historybar" aria-label="编辑历史">
+      <span class="up-field__hint">撤销范围：修改要求、批注、图形与改图版本；快捷键 Ctrl/⌘+Z 撤销，Ctrl/⌘+Shift+Z 或 Ctrl+Y 重做。</span>
+      <div class="up-genboxedit__historyactions">
+        <button type="button" class="up-btn up-btn--sm" data-history-action="undo" :disabled="!canUndo" aria-keyshortcuts="Control+Z Meta+Z" @click="undoHistory">撤销</button>
+        <button type="button" class="up-btn up-btn--sm" data-history-action="redo" :disabled="!canRedo" aria-keyshortcuts="Control+Shift+Z Control+Y" @click="redoHistory">重做</button>
+      </div>
+    </div>
+
     <div class="up-genboxedit__grid">
       <section class="up-card up-genboxedit__form">
         <div class="up-sectionhead"><div><p class="up-kicker">SOURCE IMAGE</p><h2>底图与修改要求</h2></div><span class="up-field__hint">单张图片 ≤50MB</span></div>
         <div class="up-genboxedit__drop" :class="{ 'is-annotating': annotationMode }" @click="addAnnotation">
-          <div v-if="sourcePreview" class="up-genboxedit__stage" :class="{ 'is-drawing': annotationMode && drawTool !== 'pin' }" @pointerdown="startShape" @pointermove="moveShape" @pointerup="endShape" @pointercancel="endShape">
+          <div
+            v-if="sourcePreview"
+            class="up-genboxedit__stage"
+            :class="{ 'is-drawing': annotationMode && drawTool !== 'pin', 'is-annotating': annotationMode, 'is-erasing': annotationMode && drawTool === 'eraser' }"
+            @pointerdown="startShape"
+            @pointermove="moveShape"
+            @pointerup="endShape"
+            @pointercancel="endShape"
+          >
             <img :src="sourcePreview" alt="待修改的底图" />
             <svg v-if="allShapes.length" class="up-genboxedit__shapes" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <defs>
                 <marker id="genbox-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#e11d48" /></marker>
               </defs>
               <template v-for="shape in allShapes" :key="shape.id">
-                <rect v-if="shape.type === 'rect'" :x="Math.min(shape.x1, shape.x2)" :y="Math.min(shape.y1, shape.y2)" :width="Math.abs(shape.x2 - shape.x1)" :height="Math.abs(shape.y2 - shape.y1)" />
-                <ellipse v-else-if="shape.type === 'ellipse'" :cx="(shape.x1 + shape.x2) / 2" :cy="(shape.y1 + shape.y2) / 2" :rx="Math.abs(shape.x2 - shape.x1) / 2" :ry="Math.abs(shape.y2 - shape.y1) / 2" />
-                <line v-else-if="shape.type === 'arrow'" :x1="shape.x1" :y1="shape.y1" :x2="shape.x2" :y2="shape.y2" marker-end="url(#genbox-arrow)" />
-                <polyline v-else :points="(shape.points || []).map((p) => `${p[0]},${p[1]}`).join(' ')" />
+                <g
+                  class="up-genboxedit__shapehit"
+                  :class="{ 'is-passthrough': annotationMode && drawTool === 'eraser' }"
+                  :data-shape-id="shape.id"
+                  :data-shape-type="shape.type"
+                  @pointerdown.stop="onShapePointerDown(shape, $event)"
+                  @click.stop
+                >
+                  <rect v-if="shape.type === 'rect'" :x="Math.min(shape.x1, shape.x2)" :y="Math.min(shape.y1, shape.y2)" :width="Math.abs(shape.x2 - shape.x1)" :height="Math.abs(shape.y2 - shape.y1)" />
+                  <ellipse v-else-if="shape.type === 'ellipse'" :cx="(shape.x1 + shape.x2) / 2" :cy="(shape.y1 + shape.y2) / 2" :rx="Math.abs(shape.x2 - shape.x1) / 2" :ry="Math.abs(shape.y2 - shape.y1) / 2" />
+                  <line v-else-if="shape.type === 'arrow'" :x1="shape.x1" :y1="shape.y1" :x2="shape.x2" :y2="shape.y2" marker-end="url(#genbox-arrow)" />
+                  <polyline v-else :points="(shape.points || []).map((p) => `${p[0]},${p[1]}`).join(' ')" />
+                </g>
               </template>
             </svg>
+            <div v-if="shapeTextLabels.length" class="up-genboxedit__shapelabels" aria-hidden="true">
+              <span v-for="label in shapeTextLabels" :key="label.id" class="up-genboxedit__shapelabel" :style="label.style">{{ label.text }}</span>
+            </div>
+            <div v-if="showShapeHandles && selectedShapeBounds" class="up-genboxedit__handles" aria-label="形状缩放控制点" @click.stop>
+              <span class="up-genboxedit__selectionbox" :style="selectionBoxStyle"></span>
+              <button
+                v-for="handle in SHAPE_HANDLES"
+                :key="handle"
+                type="button"
+                class="up-genboxedit__handle"
+                :class="`is-${handle}`"
+                :style="handleStyle(handle)"
+                :data-handle="handle"
+                :aria-label="`形状批注缩放：${handleName(handle)}`"
+                @pointerdown.stop.prevent="startResize(handle, $event)"
+              />
+            </div>
             <div v-if="annotations.length" class="up-genboxedit__pins" aria-hidden="true">
               <span v-for="(annotation, index) in annotations" :key="annotation.id" :style="{ left: `${annotation.x}%`, top: `${annotation.y}%` }">{{ index + 1 }}</span>
             </div>
@@ -45,16 +87,38 @@
         <div v-if="annotationMode" class="up-genboxedit__tools">
           <button v-for="tool in drawTools" :key="tool.id" type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': drawTool === tool.id }" @click.stop="drawTool = tool.id">{{ tool.label }}</button>
           <span style="flex: 1 1 auto"></span>
-          <button type="button" class="up-btn up-btn--sm" :disabled="!canMarkUndo" @click="undoMarks">撤销</button>
-          <button type="button" class="up-btn up-btn--sm" :disabled="!canMarkRedo" @click="redoMarks">重做</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canUndo" @click="undoHistory">撤销</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redoHistory">重做</button>
         </div>
+        <p v-if="annotationMode" class="up-field__hint">拖拽图形可移动；选中后拖 8 个控制点可缩放。橡皮会擦除经过的图形，但不会删除文字批注。图形文字会随标注一起发送并导出。</p>
         <div v-if="annotations.length || shapes.length" class="up-genboxedit__annotationlist">
           <div v-for="(annotation, index) in annotations" :key="annotation.id" class="up-genboxedit__annotationrow">
             <span class="up-genboxedit__pin">{{ index + 1 }}</span>
-            <input v-model="annotation.text" class="up-input" maxlength="240" :placeholder="`第 ${index + 1} 处要怎么改？`" />
+            <input v-model="annotation.text" class="up-input" maxlength="240" :aria-label="`第 ${index + 1} 处批注文字`" :placeholder="`第 ${index + 1} 处要怎么改？`" />
             <button type="button" class="up-linkbtn" @click="removeAnnotation(annotation.id)">移除</button>
           </div>
-          <p v-if="shapes.length" class="up-field__hint">图形批注 {{ shapes.length }} 个（红框/椭圆/箭头/笔迹会一起发给模型）</p>
+          <div v-if="shapes.length" class="up-genboxedit__shapelist">
+            <div
+              v-for="(shape, index) in shapes"
+              :key="shape.id"
+              class="up-genboxedit__annotationrow"
+              :class="{ 'is-selected': shape.id === selectedShapeId }"
+              :data-shape-id="shape.id"
+              @focusin="selectShape(shape.id)"
+            >
+              <span class="up-genboxedit__shapetype">{{ shapeToolLabel(shape) }} {{ index + 1 }}</span>
+              <input
+                v-model="shape.text"
+                class="up-input"
+                maxlength="240"
+                :aria-label="`${shapeToolLabel(shape)}批注 ${index + 1} 的文字`"
+                :placeholder="shapeTextPlaceholder(shape)"
+              />
+              <button type="button" class="up-linkbtn" @click="selectShape(shape.id)">选中</button>
+              <button type="button" class="up-linkbtn" @click="removeShape(shape.id)">移除</button>
+            </div>
+          </div>
+          <p v-if="shapes.length" class="up-field__hint">图形批注 {{ shapes.length }} 个（红框/椭圆/箭头/笔迹会一起发给模型，文字会随标注导出）</p>
           <button type="button" class="up-linkbtn" @click="clearMarks">清除全部批注</button>
         </div>
         <div class="up-genboxedit__prompthead">
@@ -111,7 +175,7 @@
           <details v-if="versions.length > 1" class="up-genboxedit__history">
             <summary>历史版本（{{ versions.length }}）</summary>
             <div class="up-genboxedit__historylist">
-              <button v-for="(version, index) in versions" :key="version.id" type="button" class="up-genboxedit__historyitem" :class="{ 'is-active': version.id === latest.id }" @click="activeId = version.id">
+              <button v-for="(version, index) in versions" :key="version.id" type="button" class="up-genboxedit__historyitem" :class="{ 'is-active': version.id === latest.id }" @click="selectVersion(version.id)">
                 <img v-if="version.after" :src="version.after" :alt="`版本 ${versions.length - index}`" /><span v-else class="up-genboxedit__historymissing">无图</span><span>V{{ versions.length - index }}</span>
               </button>
             </div>
@@ -142,11 +206,20 @@ const route = useRoute()
 type EditVersion = { id: string; before: string; after: string; prompt: string; model: string; at: number }
 type Annotation = { id: string; x: number; y: number; text: string }
 type ShapeType = 'rect' | 'ellipse' | 'arrow' | 'brush'
-type DrawTool = 'pin' | ShapeType
-type DrawShape = { id: string; type: ShapeType; x1: number; y1: number; x2: number; y2: number; points?: number[][] }
+type DrawTool = 'pin' | ShapeType | 'eraser'
+type DrawShape = { id: string; type: ShapeType; x1: number; y1: number; x2: number; y2: number; points?: number[][]; text?: string }
+type ShapeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
+type ShapeBounds = { left: number; top: number; right: number; bottom: number }
+type Point = { x: number; y: number }
+type EditSnapshot = { prompt: string; annotations: Annotation[]; shapes: DrawShape[]; versions: EditVersion[]; activeId: string }
+type ShapeInteraction =
+  | { kind: 'move'; shapeId: string; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
+  | { kind: 'resize'; shapeId: string; handle: ShapeHandle; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
+const SHAPE_HANDLES: ShapeHandle[] = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w']
+const HANDLE_NAMES: Record<ShapeHandle, string> = { nw: '左上', n: '上', ne: '右上', e: '右', se: '右下', s: '下', sw: '左下', w: '左' }
 const drawTools: { id: DrawTool; label: string }[] = [
   { id: 'pin', label: '编号' }, { id: 'rect', label: '矩形' }, { id: 'ellipse', label: '椭圆' },
-  { id: 'arrow', label: '箭头' }, { id: 'brush', label: '画笔' },
+  { id: 'arrow', label: '箭头' }, { id: 'brush', label: '画笔' }, { id: 'eraser', label: '橡皮' },
 ]
 const model = ref('')
 const prompt = ref('')
@@ -197,63 +270,207 @@ const drawTool = ref<DrawTool>('pin')
 const shapes = ref<DrawShape[]>([])
 const draftShape = ref<DrawShape | null>(null)
 const allShapes = computed(() => draftShape.value ? [...shapes.value, draftShape.value] : shapes.value)
-const markUndo = ref<string[]>([])
-const markRedo = ref<string[]>([])
-const canMarkUndo = computed(() => markUndo.value.length > 1)
-const canMarkRedo = computed(() => markRedo.value.length > 0)
-let markTimer: number | null = null
-let markGuard = false
+const selectedShapeId = ref('')
+const selectedShape = computed(() => shapes.value.find((shape) => shape.id === selectedShapeId.value) || null)
+const selectedShapeBounds = computed<ShapeBounds | null>(() => selectedShape.value ? shapeBounds(selectedShape.value) : null)
+const shapeTextLabels = computed(() =>
+  shapes.value
+    .filter((shape) => !!shape.text?.trim())
+    .map((shape) => ({
+      id: shape.id,
+      text: (shape.text || '').trim().slice(0, 80),
+      style: {
+        left: `${shapeBounds(shape).left}%`,
+        top: `${shapeBounds(shape).top}%`,
+      },
+    })),
+)
+const showShapeHandles = computed(
+  () => !!selectedShape.value && !(annotationMode.value && drawTool.value === 'eraser'),
+)
+const selectionBoxStyle = computed(() => {
+  const bounds = selectedShapeBounds.value
+  if (!bounds) return {}
+  return {
+    left: `${bounds.left}%`,
+    top: `${bounds.top}%`,
+    width: `${Math.max(0, bounds.right - bounds.left)}%`,
+    height: `${Math.max(0, bounds.bottom - bounds.top)}%`,
+  }
+})
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+const canUndo = computed(() => {
+  const stack = undoStack.value
+  if (!stack.length) return false
+  if (stack.length > 1) return true
+  return snapshotState() !== stack[stack.length - 1]
+})
+const canRedo = computed(() => redoStack.value.length > 0)
+let historyTimer: number | null = null
+let historyGuard = false
+let shapeInteraction: ShapeInteraction | null = null
+let eraserActive = false
+let eraserLastPoint: Point | null = null
 const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
 const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
 
-function markSnapshot(): string {
-  return JSON.stringify({ annotations: annotations.value, shapes: shapes.value })
+function shapeBounds(shape: DrawShape): ShapeBounds {
+  if (shape.type === 'brush' && shape.points?.length) {
+    const xs = shape.points.map((point) => Number(point[0]))
+    const ys = shape.points.map((point) => Number(point[1]))
+    return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) }
+  }
+  return {
+    left: Math.min(shape.x1, shape.x2),
+    top: Math.min(shape.y1, shape.y2),
+    right: Math.max(shape.x1, shape.x2),
+    bottom: Math.max(shape.y1, shape.y2),
+  }
 }
-function initMarkHistory(): void {
-  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
-  markUndo.value = [markSnapshot()]
-  markRedo.value = []
+
+function shapeToolLabel(shape: DrawShape): string {
+  if (shape.type === 'rect') return '矩形'
+  if (shape.type === 'ellipse') return '椭圆'
+  if (shape.type === 'arrow') return '箭头'
+  return '画笔'
 }
-function scheduleMarkHistory(): void {
-  if (markGuard) return
-  if (markTimer !== null) window.clearTimeout(markTimer)
-  markTimer = window.setTimeout(() => {
-    markTimer = null
-    const snapshot = markSnapshot()
-    if (snapshot === markUndo.value[markUndo.value.length - 1]) return
-    markUndo.value = [...markUndo.value, snapshot].slice(-50)
-    markRedo.value = []
+
+function shapeTextPlaceholder(shape: DrawShape): string {
+  return `给这个${shapeToolLabel(shape)}补一句修改说明（可选）`
+}
+
+function handleName(handle: ShapeHandle): string {
+  return HANDLE_NAMES[handle]
+}
+
+function handleStyle(handle: ShapeHandle): Record<string, string> {
+  const bounds = selectedShapeBounds.value
+  if (!bounds) return {}
+  const x = handle.includes('w') ? bounds.left : handle.includes('e') ? bounds.right : (bounds.left + bounds.right) / 2
+  const y = handle.includes('n') ? bounds.top : handle.includes('s') ? bounds.bottom : (bounds.top + bounds.bottom) / 2
+  return { left: `${x}%`, top: `${y}%` }
+}
+
+function cloneShape(shape: DrawShape): DrawShape {
+  return {
+    ...shape,
+    ...(Array.isArray(shape.points) ? { points: shape.points.map((point) => [Number(point[0]), Number(point[1])]) } : {}),
+  }
+}
+
+function selectShape(shapeId: string): void {
+  if (shapes.value.some((shape) => shape.id === shapeId)) selectedShapeId.value = shapeId
+}
+
+function removeShape(shapeId: string): void {
+  shapes.value = shapes.value.filter((shape) => shape.id !== shapeId)
+  if (selectedShapeId.value === shapeId) selectedShapeId.value = ''
+  if (shapeInteraction?.shapeId === shapeId) shapeInteraction = null
+}
+
+function snapshotState(): string {
+  return JSON.stringify({
+    prompt: prompt.value,
+    annotations: annotations.value,
+    shapes: shapes.value,
+    versions: versions.value,
+    activeId: activeId.value,
+  })
+}
+
+function initHistory(): void {
+  if (historyTimer !== null) {
+    window.clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  undoStack.value = [snapshotState()]
+  redoStack.value = []
+}
+
+function commitHistoryNow(): void {
+  if (historyTimer !== null) {
+    window.clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  if (historyGuard) return
+  const snapshot = snapshotState()
+  if (snapshot === undoStack.value[undoStack.value.length - 1]) return
+  undoStack.value = [...undoStack.value, snapshot].slice(-50)
+  redoStack.value = []
+}
+
+function scheduleHistory(): void {
+  if (historyGuard) return
+  if (historyTimer !== null) window.clearTimeout(historyTimer)
+  if (snapshotState() !== undoStack.value[undoStack.value.length - 1]) redoStack.value = []
+  historyTimer = window.setTimeout(() => {
+    historyTimer = null
+    const snapshot = snapshotState()
+    if (snapshot === undoStack.value[undoStack.value.length - 1]) return
+    undoStack.value = [...undoStack.value, snapshot].slice(-50)
+    redoStack.value = []
   }, 350)
 }
-async function undoMarks(): Promise<void> {
-  if (!canMarkUndo.value) return
-  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
-  const current = markSnapshot()
-  if (current !== markUndo.value[markUndo.value.length - 1]) markUndo.value = [...markUndo.value, current]
-  const previous = markUndo.value[markUndo.value.length - 2]
-  markUndo.value = markUndo.value.slice(0, -1)
-  markRedo.value = [...markRedo.value, current]
-  markGuard = true
-  const data = JSON.parse(previous) as { annotations?: Annotation[]; shapes?: DrawShape[] }
-  annotations.value = data.annotations || []
-  shapes.value = data.shapes || []
-  draftShape.value = null
-  await nextTick()
-  markGuard = false
+
+async function applyEditSnapshot(snapshot: string): Promise<void> {
+  const data = JSON.parse(snapshot) as Partial<EditSnapshot>
+  historyGuard = true
+  try {
+    prompt.value = typeof data.prompt === 'string' ? data.prompt : ''
+    annotations.value = Array.isArray(data.annotations) ? data.annotations.map((item) => ({ ...item })) : []
+    shapes.value = Array.isArray(data.shapes) ? data.shapes.map(cloneShape) : []
+    versions.value = Array.isArray(data.versions) ? data.versions.map((version) => ({ ...version })) : []
+    activeId.value = typeof data.activeId === 'string' ? data.activeId : ''
+    draftShape.value = null
+    shapeInteraction = null
+    eraserActive = false
+    eraserLastPoint = null
+    if (selectedShapeId.value && !shapes.value.some((shape) => shape.id === selectedShapeId.value)) selectedShapeId.value = ''
+    await nextTick()
+  } finally {
+    historyGuard = false
+  }
 }
-async function redoMarks(): Promise<void> {
-  if (!canMarkRedo.value) return
-  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
-  const next = markRedo.value[markRedo.value.length - 1]
-  markRedo.value = markRedo.value.slice(0, -1)
-  markUndo.value = [...markUndo.value, next]
-  markGuard = true
-  const data = JSON.parse(next) as { annotations?: Annotation[]; shapes?: DrawShape[] }
-  annotations.value = data.annotations || []
-  shapes.value = data.shapes || []
-  draftShape.value = null
-  await nextTick()
-  markGuard = false
+
+async function undoHistory(): Promise<void> {
+  if (!canUndo.value) return
+  if (historyTimer !== null) {
+    window.clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  const current = snapshotState()
+  const stack = [...undoStack.value]
+  if (current !== stack[stack.length - 1]) stack.push(current)
+  if (stack.length < 2) return
+  const previous = stack[stack.length - 2]
+  undoStack.value = stack.slice(0, -1)
+  redoStack.value = [...redoStack.value, current]
+  await applyEditSnapshot(previous)
+}
+
+async function redoHistory(): Promise<void> {
+  if (!canRedo.value) return
+  if (historyTimer !== null) {
+    window.clearTimeout(historyTimer)
+    historyTimer = null
+  }
+  const next = redoStack.value[redoStack.value.length - 1]
+  redoStack.value = redoStack.value.slice(0, -1)
+  undoStack.value = [...undoStack.value, next]
+  await applyEditSnapshot(next)
+}
+
+function handleHistoryKeydown(event: KeyboardEvent): void {
+  if (event.defaultPrevented || event.isComposing) return
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return
+  const key = event.key.toLowerCase()
+  const isUndo = key === 'z' && !event.shiftKey
+  const isRedo = (key === 'z' && event.shiftKey) || (key === 'y' && !event.shiftKey)
+  if (!isUndo && !isRedo) return
+  event.preventDefault()
+  if (isUndo) void undoHistory()
+  else void redoHistory()
 }
 
 function pickFile(event: Event): void {
@@ -273,7 +490,11 @@ function pickFile(event: Event): void {
   shapes.value = []
   draftShape.value = null
   annotationMode.value = false
-  initMarkHistory()
+  selectedShapeId.value = ''
+  shapeInteraction = null
+  eraserActive = false
+  eraserLastPoint = null
+  initHistory()
   error.value = ''
 }
 function useAsSource(url: string): void {
@@ -287,7 +508,11 @@ function useAsSource(url: string): void {
   shapes.value = []
   draftShape.value = null
   annotationMode.value = false
-  initMarkHistory()
+  selectedShapeId.value = ''
+  shapeInteraction = null
+  eraserActive = false
+  eraserLastPoint = null
+  initHistory()
   document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   document.getElementById('genbox-edit-prompt')?.focus()
 }
@@ -303,6 +528,7 @@ function addAnnotation(event: MouseEvent): void {
     y: Math.round(Math.min(100, Math.max(0, ((event.clientY - rect.top) / rect.height) * 100)) * 10) / 10,
     text: '',
   })
+  selectedShapeId.value = ''
   event.stopPropagation()
 }
 function removeAnnotation(annotationId: string): void {
@@ -317,6 +543,10 @@ function clearMarks(): void {
   annotations.value = []
   shapes.value = []
   draftShape.value = null
+  selectedShapeId.value = ''
+  shapeInteraction = null
+  eraserActive = false
+  eraserLastPoint = null
 }
 function normalizedPoint(event: PointerEvent | MouseEvent): { x: number; y: number } | null {
   const img = document.querySelector('.up-genboxedit__drop img') as HTMLImageElement | null
@@ -328,12 +558,166 @@ function normalizedPoint(event: PointerEvent | MouseEvent): { x: number; y: numb
     y: Math.round(Math.min(100, Math.max(0, ((event.clientY - rect.top) / rect.height) * 100)) * 10) / 10,
   }
 }
+function clampValue(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value))
+}
+function round2(value: number): number {
+  return Math.round(value * 100) / 100
+}
+function shapeHitByPoint(shape: DrawShape, point: Point, tolerance = 3): boolean {
+  const bounds = shapeBounds(shape)
+  return point.x >= bounds.left - tolerance && point.x <= bounds.right + tolerance
+    && point.y >= bounds.top - tolerance && point.y <= bounds.bottom + tolerance
+}
+function eraseShapesAt(point: Point): void {
+  if (!shapes.value.length) return
+  const nextShapes = shapes.value.filter((shape) => !shapeHitByPoint(shape, point))
+  if (nextShapes.length === shapes.value.length) return
+  shapes.value = nextShapes
+  if (selectedShapeId.value && !nextShapes.some((shape) => shape.id === selectedShapeId.value)) selectedShapeId.value = ''
+}
+function startEraser(event: PointerEvent, point: Point): void {
+  commitHistoryNow()
+  eraserActive = true
+  eraserLastPoint = point
+  eraseShapesAt(point)
+  try { (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId) } catch { /* synthetic pointer */ }
+}
+function continueEraser(point: Point): void {
+  if (!eraserActive) return
+  const last = eraserLastPoint || point
+  const distance = Math.hypot(point.x - last.x, point.y - last.y)
+  const steps = Math.max(1, Math.ceil(distance / 1.5))
+  for (let index = 1; index <= steps; index += 1) {
+    eraseShapesAt({
+      x: last.x + ((point.x - last.x) * index) / steps,
+      y: last.y + ((point.y - last.y) * index) / steps,
+    })
+  }
+  eraserLastPoint = point
+}
+function onShapePointerDown(shape: DrawShape, event: PointerEvent): void {
+  if (event.button !== 0) return
+  const point = normalizedPoint(event)
+  if (!point) return
+  if (annotationMode.value && drawTool.value === 'eraser') {
+    startShape(event)
+    return
+  }
+  event.preventDefault()
+  selectShape(shape.id)
+  commitHistoryNow()
+  shapeInteraction = {
+    kind: 'move',
+    shapeId: shape.id,
+    startPoint: point,
+    startShape: cloneShape(shape),
+    bounds: shapeBounds(shape),
+    captureEl: event.currentTarget as Element | null,
+  }
+  try { (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId) } catch { /* synthetic pointer */ }
+}
+function startResize(handle: ShapeHandle, event: PointerEvent): void {
+  if (event.button !== 0) return
+  const shape = selectedShape.value
+  const point = normalizedPoint(event)
+  if (!shape || !point) return
+  event.preventDefault()
+  commitHistoryNow()
+  shapeInteraction = {
+    kind: 'resize',
+    shapeId: shape.id,
+    handle,
+    startPoint: point,
+    startShape: cloneShape(shape),
+    bounds: shapeBounds(shape),
+    captureEl: event.currentTarget as Element | null,
+  }
+  try { (event.currentTarget as Element | null)?.setPointerCapture?.(event.pointerId) } catch { /* synthetic pointer */ }
+}
+function updateShapeInteraction(event: PointerEvent): void {
+  const interaction = shapeInteraction
+  if (!interaction) return
+  const point = normalizedPoint(event)
+  if (!point) return
+  const shape = shapes.value.find((item) => item.id === interaction.shapeId)
+  if (!shape) {
+    shapeInteraction = null
+    return
+  }
+  event.preventDefault()
+  const startShape = interaction.startShape
+  if (interaction.kind === 'move') {
+    const dx = clampValue(point.x - interaction.startPoint.x, -interaction.bounds.left, 100 - interaction.bounds.right)
+    const dy = clampValue(point.y - interaction.startPoint.y, -interaction.bounds.top, 100 - interaction.bounds.bottom)
+    if (startShape.points?.length) {
+      shape.points = startShape.points.map(([px, py]) => [round2(px + dx), round2(py + dy)])
+    }
+    shape.x1 = round2(startShape.x1 + dx)
+    shape.y1 = round2(startShape.y1 + dy)
+    shape.x2 = round2(startShape.x2 + dx)
+    shape.y2 = round2(startShape.y2 + dy)
+    return
+  }
+  const handle = interaction.handle
+  const bounds = interaction.bounds
+  const dx = point.x - interaction.startPoint.x
+  const dy = point.y - interaction.startPoint.y
+  const minSize = 0.8
+  let left = bounds.left
+  let right = bounds.right
+  let top = bounds.top
+  let bottom = bounds.bottom
+  if (handle.includes('w')) left = clampValue(bounds.left + dx, 0, Math.max(0, right - minSize))
+  if (handle.includes('e')) right = clampValue(bounds.right + dx, Math.min(100, left + minSize), 100)
+  if (handle.includes('n')) top = clampValue(bounds.top + dy, 0, Math.max(0, bottom - minSize))
+  if (handle.includes('s')) bottom = clampValue(bounds.bottom + dy, Math.min(100, top + minSize), 100)
+  if (startShape.type === 'brush' && startShape.points?.length) {
+    const width = bounds.right - bounds.left
+    const height = bounds.bottom - bounds.top
+    shape.points = startShape.points.map(([px, py]) => [
+      round2(left + (width > 0.0001 ? ((px - bounds.left) / width) * (right - left) : (right - left) / 2)),
+      round2(top + (height > 0.0001 ? ((py - bounds.top) / height) * (bottom - top) : (bottom - top) / 2)),
+    ])
+    shape.x1 = round2(left)
+    shape.x2 = round2(right)
+    shape.y1 = round2(top)
+    shape.y2 = round2(bottom)
+    return
+  }
+  if (startShape.x2 >= startShape.x1) {
+    shape.x1 = round2(left)
+    shape.x2 = round2(right)
+  } else {
+    shape.x1 = round2(right)
+    shape.x2 = round2(left)
+  }
+  if (startShape.y2 >= startShape.y1) {
+    shape.y1 = round2(top)
+    shape.y2 = round2(bottom)
+  } else {
+    shape.y1 = round2(bottom)
+    shape.y2 = round2(top)
+  }
+}
+function endShapeInteraction(event: PointerEvent): void {
+  if (!shapeInteraction) return
+  const captureEl = shapeInteraction.captureEl
+  shapeInteraction = null
+  try { captureEl?.releasePointerCapture?.(event.pointerId) } catch { /* synthetic pointer */ }
+}
 function startShape(event: PointerEvent): void {
-  if (!annotationMode.value || drawTool.value === 'pin' || event.button !== 0) return
+  if (!annotationMode.value || event.button !== 0) return
+  const tool = drawTool.value
+  if (tool === 'pin') return
   const point = normalizedPoint(event)
   if (!point) return
   event.preventDefault()
-  const tool = drawTool.value
+  if (tool === 'eraser') {
+    startEraser(event, point)
+    return
+  }
+  selectedShapeId.value = ''
   draftShape.value = {
     id: uid(), type: tool, x1: point.x, y1: point.y, x2: point.x, y2: point.y,
     ...(tool === 'brush' ? { points: [[point.x, point.y]] } : {}),
@@ -341,6 +725,15 @@ function startShape(event: PointerEvent): void {
   try { (event.currentTarget as HTMLElement).setPointerCapture?.(event.pointerId) } catch { /* synthetic pointer or unsupported */ }
 }
 function moveShape(event: PointerEvent): void {
+  if (shapeInteraction) {
+    updateShapeInteraction(event)
+    return
+  }
+  if (eraserActive) {
+    const eraserPoint = normalizedPoint(event)
+    if (eraserPoint) continueEraser(eraserPoint)
+    return
+  }
   const shape = draftShape.value
   if (!shape) return
   const point = normalizedPoint(event)
@@ -355,14 +748,30 @@ function moveShape(event: PointerEvent): void {
   }
 }
 function endShape(event: PointerEvent): void {
+  if (shapeInteraction) {
+    endShapeInteraction(event)
+    return
+  }
+  if (eraserActive) {
+    eraserActive = false
+    eraserLastPoint = null
+    try { (event.currentTarget as Element | null)?.releasePointerCapture?.(event.pointerId) } catch { /* noop */ }
+    return
+  }
   const shape = draftShape.value
   if (!shape) return
+  let added = false
   if (shape.type === 'brush') {
-    if ((shape.points || []).length > 1) shapes.value.push(shape)
+    if ((shape.points || []).length > 1) {
+      shapes.value.push(shape)
+      added = true
+    }
   } else if (Math.hypot(shape.x2 - shape.x1, shape.y2 - shape.y1) > 1.2) {
     shapes.value.push(shape)
+    added = true
   }
   draftShape.value = null
+  if (added) selectedShapeId.value = shape.id
   try { (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId) } catch { /* noop */ }
 }
 async function annotatedFile(): Promise<File | null> {
@@ -436,6 +845,34 @@ async function annotatedFile(): Promise<File | null> {
     }
   }
   ctx.restore()
+  ctx.save()
+  for (const shape of shapes.value) {
+    const label = (shape.text || '').trim()
+    if (!label) continue
+    const bounds = shapeBounds(shape)
+    const fontSize = Math.max(13, Math.round(Math.min(canvas.width, canvas.height) * 0.028))
+    const pad = Math.max(4, Math.round(fontSize * 0.3))
+    ctx.font = `600 ${fontSize}px sans-serif`
+    ctx.textAlign = 'left'
+    ctx.textBaseline = 'top'
+    const maxTextWidth = Math.max(30, canvas.width - pad * 2 - 8)
+    let shown = label.replace(/\s+/g, ' ')
+    if (ctx.measureText(shown).width > maxTextWidth) {
+      while (shown.length > 1 && ctx.measureText(`${shown}…`).width > maxTextWidth) shown = shown.slice(0, -1)
+      shown = `${shown}…`
+    }
+    const boxWidth = Math.min(canvas.width, Math.ceil(ctx.measureText(shown).width) + pad * 2)
+    const boxHeight = fontSize + pad * 2
+    const boxX = clampValue((bounds.left / 100) * canvas.width, 0, Math.max(0, canvas.width - boxWidth))
+    let boxY = (bounds.top / 100) * canvas.height - boxHeight - Math.max(2, line * 0.5)
+    if (boxY < 0) boxY = Math.min(canvas.height - boxHeight, (bounds.top / 100) * canvas.height + Math.max(2, line * 0.5))
+    boxY = clampValue(boxY, 0, Math.max(0, canvas.height - boxHeight))
+    ctx.fillStyle = 'rgba(225, 29, 72, 0.94)'
+    ctx.fillRect(boxX, boxY, boxWidth, boxHeight)
+    ctx.fillStyle = '#ffffff'
+    ctx.fillText(shown, boxX + pad, boxY + pad)
+  }
+  ctx.restore()
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
   return blob ? new File([blob], 'genbox-annotated.png', { type: 'image/png' }) : null
 }
@@ -454,7 +891,8 @@ async function generate(): Promise<void> {
   error.value = ''
   try {
     const numberedNotes = annotations.value.map((item, index) => `${index + 1}. ${item.text.trim() || '按该位置调整画面'}`).join('\n')
-    const shapeNote = shapes.value.length ? `图中还有 ${shapes.value.length} 个红色图形标出的修改区域，请一并遵循。` : ''
+    const shapeNotes = shapes.value.map((shape, index) => `${index + 1}. ${shapeToolLabel(shape)}：${(shape.text || '').trim() || '按红色图形标出的区域修改'}`).join('\n')
+    const shapeNote = shapeNotes ? `图中红色图形标出的修改区域（含图形文字）：\n${shapeNotes}` : ''
     const annotationNotes = annotations.value.length || shapes.value.length
       ? '\n\n请优先按图片中红色标注修改：\n' + [numberedNotes, shapeNote].filter(Boolean).join('\n')
       : ''
@@ -476,6 +914,7 @@ async function generate(): Promise<void> {
     }
     const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    commitHistoryNow()
     const version: EditVersion = { id: uid(), before, after: images[0], prompt: text, model: model.value, at: Date.now() }
     versions.value = [version, ...versions.value].slice(0, MAX_STORED_EDIT_VERSIONS)
     activeId.value = version.id
@@ -483,7 +922,10 @@ async function generate(): Promise<void> {
     shapes.value = []
     draftShape.value = null
     annotationMode.value = false
-    initMarkHistory()
+    selectedShapeId.value = ''
+    shapeInteraction = null
+    eraserActive = false
+    eraserLastPoint = null
     toastSuccess('已生成新版本')
   } catch (err) {
     error.value = errorMessage(err, '改图失败，请稍后重试')
@@ -543,10 +985,17 @@ function persistVersions(): void {
 function clearVersions(): void {
   if (running.value || !versions.value.length) return
   if (!window.confirm('清空全部改图历史吗？仅清除本机当前账号的改图记录，不影响媒体库。')) return
+  commitHistoryNow()
   versions.value = []
   activeId.value = ''
   persistVersions()
   toastSuccess('已清空改图历史')
+}
+
+function selectVersion(versionId: string): void {
+  if (activeId.value === versionId) return
+  commitHistoryNow()
+  activeId.value = versionId
 }
 
 async function enhancePrompt(): Promise<void> {
@@ -569,9 +1018,10 @@ async function enhancePrompt(): Promise<void> {
 
 restoreVersions()
 watch([versions, activeId], persistVersions, { deep: true, immediate: true })
-watch([annotations, shapes], scheduleMarkHistory, { deep: true })
+watch([prompt, annotations, shapes, versions, activeId], scheduleHistory, { deep: true })
 onMounted(() => {
-  initMarkHistory()
+  initHistory()
+  window.addEventListener('keydown', handleHistoryKeydown)
   const from = String(route.query.from || '').trim()
   if (from) {
     useAsSource(from)
@@ -579,7 +1029,8 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
-  if (markTimer !== null) { window.clearTimeout(markTimer); markTimer = null }
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  window.removeEventListener('keydown', handleHistoryKeydown)
   for (const url of createdObjectUrls) URL.revokeObjectURL(url)
   createdObjectUrls.clear()
 })
@@ -588,12 +1039,32 @@ onBeforeUnmount(() => {
 <style scoped>
 .up-genboxedit__grid { display: grid; grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); gap: 14px; align-items: start; }
 .up-genboxedit__form, .up-genboxedit__versions { padding: 17px; display: flex; flex-direction: column; gap: 9px; }
+.up-genboxedit__historybar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.up-genboxedit__historyactions { display: flex; gap: 6px; flex: none; }
 .up-genboxedit__drop { min-height: 200px; border-radius: 10px; border: 1px dashed hsl(var(--border)); background: hsl(var(--muted) / .35); display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .up-genboxedit__stage { position: relative; display: inline-block; max-width: 100%; line-height: 0; }
 .up-genboxedit__drop.is-annotating .up-genboxedit__stage { cursor: crosshair; }
 .up-genboxedit__stage.is-drawing { touch-action: none; }
+.up-genboxedit__stage.is-annotating { touch-action: none; }
+.up-genboxedit__drop.is-annotating .up-genboxedit__stage.is-erasing { cursor: cell; }
 .up-genboxedit__shapes { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
 .up-genboxedit__shapes :where(rect, ellipse, line, polyline) { fill: none; stroke: #e11d48; stroke-width: 2.5; vector-effect: non-scaling-stroke; }
+.up-genboxedit__shapehit { pointer-events: visibleStroke; cursor: move; }
+.up-genboxedit__shapehit > * { pointer-events: visibleStroke; }
+.up-genboxedit__shapehit.is-passthrough, .up-genboxedit__shapehit.is-passthrough > * { pointer-events: none; cursor: crosshair; }
+.up-genboxedit__shapelabels { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
+.up-genboxedit__shapelabel { position: absolute; display: block; max-width: 72%; overflow: hidden; padding: 1px 5px; border-radius: 4px; background: #e11d48; color: #fff; font-size: 10px; line-height: 1.5; text-overflow: ellipsis; white-space: nowrap; box-shadow: 0 1px 4px rgb(0 0 0 / .2); transform: translateY(calc(-100% - 4px)); }
+.up-genboxedit__handles { position: absolute; inset: 0; pointer-events: none; }
+.up-genboxedit__selectionbox { position: absolute; border: 1px dashed #e11d48; pointer-events: none; box-shadow: 0 0 0 1px rgb(255 255 255 / .8); }
+.up-genboxedit__handle { position: absolute; width: 13px; height: 13px; margin: -6.5px 0 0 -6.5px; padding: 0; border: 2px solid #e11d48; border-radius: 3px; background: #fff; pointer-events: auto; touch-action: none; }
+.up-genboxedit__handle.is-nw, .up-genboxedit__handle.is-se { cursor: nwse-resize; }
+.up-genboxedit__handle.is-ne, .up-genboxedit__handle.is-sw { cursor: nesw-resize; }
+.up-genboxedit__handle.is-n, .up-genboxedit__handle.is-s { cursor: ns-resize; }
+.up-genboxedit__handle.is-e, .up-genboxedit__handle.is-w { cursor: ew-resize; }
+.up-genboxedit__handle:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.up-genboxedit__shapelist { display: flex; flex-direction: column; gap: 5px; }
+.up-genboxedit__shapetype { flex: none; min-width: 52px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-genboxedit__annotationrow.is-selected { border-radius: 4px; outline: 1px solid hsl(var(--primary)); outline-offset: 2px; }
 .up-genboxedit__tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .up-genboxedit__pins { position: absolute; inset: 0; pointer-events: none; }
 .up-genboxedit__pins span { position: absolute; transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: #e11d48; color: white; border: 2px solid white; font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 5px rgb(0 0 0 / .35); }
@@ -627,4 +1098,9 @@ onBeforeUnmount(() => {
 .up-genboxedit__historymissing { display: inline-flex; align-items: center; justify-content: center; width: 55px; height: 55px; border-radius: 5px; background: hsl(var(--muted)); font-size: 10px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__historyitem span { font-size: 10px; color: hsl(var(--muted-foreground)); }
 @media (max-width: 1000px) { .up-genboxedit__grid { grid-template-columns: 1fr; } }
+@media (max-width: 640px) {
+  .up-genboxedit__historybar { align-items: flex-start; }
+  .up-genboxedit__annotationrow { flex-wrap: wrap; }
+  .up-genboxedit__annotationrow .up-input { flex: 1 1 160px; }
+}
 </style>

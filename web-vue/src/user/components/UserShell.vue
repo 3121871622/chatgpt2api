@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserAuthStore } from '../stores/auth'
 import { usePortalStore } from '../stores/portal'
 import { formatMoney, initials } from '../format'
+import { disposeGenBoxLibraryCloudSync, ensureGenBoxLibraryCloudSync } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import { isDarkTheme, toggleUserTheme } from '../theme'
 import UiIcon from './UiIcon.vue'
@@ -88,11 +89,13 @@ watch(navOpen, (open) => {
 
 onMounted(() => {
   void portal.refresh()
+  ensureGenBoxLibraryCloudSync()
   document.addEventListener('pointerdown', onDocPointerDown)
   document.addEventListener('keydown', onDocKeydown)
 })
 
 onBeforeUnmount(() => {
+  disposeGenBoxLibraryCloudSync()
   document.removeEventListener('pointerdown', onDocPointerDown)
   document.removeEventListener('keydown', onDocKeydown)
   document.body.classList.remove('up-drawer-open')

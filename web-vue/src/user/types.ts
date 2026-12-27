@@ -527,3 +527,53 @@ export interface UserAssetExportResult {
   filename: string
   count: number
 }
+
+export type CreativeStateNamespace =
+  | 'genbox_library'
+  | 'genbox_compare_runs'
+  | 'genbox_edit_versions'
+  | 'genbox_edit_versions_active'
+  | 'genbox_edit_active'
+  | 'klong_chat'
+  | 'klong_sessions'
+  | 'canvas_projects'
+  | 'canvas_active_project'
+  | 'canvas_rounds'
+  | 'canvas_chat'
+  | 'canvas_notes'
+  | 'canvas_bg'
+
+export interface CreativeStatePayload {
+  namespace: CreativeStateNamespace
+  state: unknown
+  revision: number
+  updated_at: string
+  exists: boolean
+}
+
+export interface CreativeStateSaveResult extends CreativeStatePayload {
+  unchanged?: boolean
+}
+
+export interface CreativeStateDeleteResult {
+  ok: boolean
+  namespace: CreativeStateNamespace
+  deleted: boolean
+}
+
+export interface CreativeStateListEntry {
+  namespace: CreativeStateNamespace
+  revision: number
+  updated_at: string
+  bytes: number
+}
+
+export interface CreativeStateListResult {
+  namespaces: CreativeStateListEntry[]
+}
+
+export interface CreativeStateConflictData {
+  revision: number
+  state: unknown
+  updated_at: string
+}

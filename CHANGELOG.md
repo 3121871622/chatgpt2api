@@ -8,6 +8,27 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.29] 2026-12-27 17:00 — 创意深化：G10 批注、G08 云同步、G15 响应式修复（正式版）
+
+### Added — G08 创意状态服务端持久化
+- 新表 `portal_creative_state(user_id, namespace, state_json, revision, updated_at, created_at)` + `services/user_creative_state_service.py` + `api/user_creative_state.py`（cookie+CSRF）：`GET/PUT/DELETE /api/user/creative/state/{namespace}`，13 个白名单 namespace，2MiB/层深32/仅JSON，revision 乐观锁/409 current、LWW（base_revision=null）、幂等 delete、owner隔离。
+- 前端云同步 `useCreativeCloudState`/`CreativeCloudStatus`：`genbox_library`、`klong_chat`、`klong_sessions`、canvas 六 namespace；远端有则替换并写 scoped local；远端空而本地有→ seed PUT(base0)；本地改动 500ms 去抖 PUT（带 revision+CSRF），防 echo/循环/旧用户串；409 保留 local、停止自动重试并提示；404/离线本地仍可用。三页显示云同步状态。
+
+### Added — G10 GenBoxEdit 批注补全
+- `DrawShape.text`（矩形/椭圆/箭头/画笔通用文字输入、舞台标签、导出PNG fillText、prompt 带图形文字）；全页撤销栈 `{prompt,annotations,shapes,versions,activeId}`，350ms防抖+Ctrl/Cmd+Z/Ctrl+Shift+Z/Ctrl+Y，undo/redo 与 G03 localStorage 持久化兼容；8点拖拽/缩放手柄（390/1440 坐标验证）；橡皮整形状 bbox 擦除（保留文字批注）；顶部撤销重做工具栏。
+
+### Fixed — G15 QA 验收修复
+- QA 报告确认 0 P0 / 2 P1 / 8 P2，0 JS error，42 次页面加载无页面级横向溢出。已修：768 用量表格被裁（`user.css` 表格卡片断点 720→900）；≤900 模型广场筛选墙改为默认收起（390 首卡 top 2205→758 <844，768 1992→545，1440 不变）；多处触控目标补≥24px；画布便签 textarea 加 aria-label；warning badge 对比度4.36→≥4.5；后台 `<html lang>` 改 zh-CN。
+- 未做（记录）：后台可选 P2 窄屏内部滚动（用户日志/模型价格/segmented tabs）；G07 异步任务表/视频等仍在 backlog。
+
+### Validation
+- `pytest -q` → **1535 passed, 1 skipped**；`tsc --noEmit`、`npm run build` 通过。
+- G10 browser 239/239（含旧205+34）、G08 static 47/47、browser 285/285（含旧239+46）；G15 sweep 3视口×13用户路由 tiny/unlabeled/noName/contrast/clipped/errors全0（allError0/unhandled[]）。
+
+### Verification — 2.8.29
+- 真实线上临时用户：`klong_chat` 初始 exists=false/revision0；PUT(base_revision0) 200→rev1；stale PUT(base0) 409 `state_conflict`；正确 base PUT→rev2；GET state 同步；DELETE 200 deleted=true；0 JS/console error。G08 云同步三页 UI 与 G10 批注/撤销（239/239）、G15 390/768/1440 sweep 结果以合并前 mock 验收为准。
+- 部署：2026-12-27 17:02 CST `qingmeng-gpt:2.8.29`（`sha256:f3624d7c6d2fd757960c661b9cc27711e85491b5eb6bbcab77737fc77bad2a02`），`/version=2.8.29`、healthy；DB 快照 `/root/qingmeng_before_309.sql.gz`（51,504,776B）；备份 tag `qingmeng/qingmeng-gpt:2.8.29-pre-210-20261227-090154`。
+
 ## [2.8.28] 2026-12-27 15:32 — 企业化升级第一批：Vane 中文工坊、用户日志、个人资产、渠道本地化、安全加固（正式版）
 
 ### Phase 1 — 内容 / 用户日志 / 清理 / 界面

@@ -284,6 +284,9 @@ onMounted(() => { void load() })
 .up-wshophero__counts strong { color: hsl(var(--foreground)); font-family: var(--font-mono); font-size: 36px; line-height: 1; }
 .up-wshoptools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .up-wshoptools__search { flex: 1 1 300px; max-width: 480px; }
+.up-wshoptools .up-viewtoggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / 0.3); }
+.up-wshoptools .up-viewtoggle button { min-height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
+.up-wshoptools .up-viewtoggle button.is-active { background: hsl(var(--card)); color: hsl(var(--foreground)); box-shadow: 0 1px 2px hsl(var(--foreground) / 0.08); }
 .up-wshoptags { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
 .up-wshoptag { padding: 4px 9px; border: 1px solid hsl(var(--border)); border-radius: 999px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
 .up-wshoptag:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / 0.35); }
@@ -299,7 +302,7 @@ onMounted(() => { void load() })
 .up-wshopcard__type { position: absolute; top: 9px; left: 9px; padding: 3px 8px; border-radius: 999px; background: hsl(0 0% 0% / 0.58); color: #fff; font-size: 10px; backdrop-filter: blur(6px); }
 .up-wshopcard__body { display: flex; flex-direction: column; gap: 7px; padding: 12px 13px 13px; }
 .up-wshopcard__titleline { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.up-wshopcard__title { min-width: 0; padding: 0; overflow: hidden; border: 0; background: transparent; color: hsl(var(--foreground)); font-size: 14px; font-weight: 650; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+.up-wshopcard__title { min-width: 0; min-height: 24px; padding: 0; overflow: hidden; border: 0; background: transparent; color: hsl(var(--foreground)); font-size: 14px; font-weight: 650; text-align: left; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .up-wshopcard__author { flex: none; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-wshopcard__desc { display: -webkit-box; margin: 0; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.6; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .up-wshopcard__model { display: flex; align-items: center; gap: 5px; margin: 0; color: hsl(var(--muted-foreground)); font-size: 10px; }
