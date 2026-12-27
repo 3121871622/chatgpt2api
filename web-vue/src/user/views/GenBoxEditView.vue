@@ -1,6 +1,6 @@
 <template>
   <div class="up-view up-genboxedit">
-    <PageHead eyebrow="GENBOX · PRECISION EDIT" title="GenBox 精准改图">
+    <PageHead eyebrow="图像工坊 · 精准改图" title="图像工坊 · 精准改图">
       <template #actions>
         <RouterLink to="/genbox/library" class="up-btn">媒体库</RouterLink>
         <RouterLink to="/genbox/expand" class="up-btn">扩图</RouterLink>
@@ -496,7 +496,7 @@ function saveLatest(): void {
   const version = latest.value
   if (!version || !version.after) return
   const result = addGenBoxLibrary({ url: version.after, prompt: version.prompt, model: version.model, source: 'edit' })
-  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
+  toastSuccess(result === 'added' ? '已存入 图像工坊 · 媒体库' : '这张图已在媒体库中')
 }
 
 function restoreVersions(): void {
@@ -575,7 +575,7 @@ onMounted(() => {
   const from = String(route.query.from || '').trim()
   if (from) {
     useAsSource(from)
-    sourceName.value = '来自 GenBox 媒体库'
+    sourceName.value = '来自 图像工坊 · 媒体库'
   }
 })
 onBeforeUnmount(() => {

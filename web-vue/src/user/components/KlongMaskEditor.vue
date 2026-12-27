@@ -2,7 +2,7 @@
   <AppDialog
     :open="open"
     title="在线画蒙版"
-    eyebrow="KLONG · MASK EDITOR"
+    eyebrow="对话画师 · 蒙版编辑"
     width="900px"
     :closable="!busy"
     @close="requestClose"
@@ -71,7 +71,7 @@
 
         <div v-show="ready" class="up-klongmask__stagewrap">
           <div class="up-klongmask__stage">
-            <img :src="referenceUrl" alt="Klong 参考图（蒙版底图）" draggable="false" />
+            <img :src="referenceUrl" alt="对话画师参考图（蒙版底图）" draggable="false" />
             <canvas
               ref="overlayCanvas"
               class="up-klongmask__canvas"
@@ -92,7 +92,7 @@
         </p>
       </div>
 
-      <p v-else-if="!loading" class="up-field__hint">请先在 Klong 生成设置中选择参考图。</p>
+      <p v-else-if="!loading" class="up-field__hint">请先在对话画师生成设置中选择参考图。</p>
     </div>
 
     <template #footer>

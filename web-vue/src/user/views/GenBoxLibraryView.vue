@@ -1,11 +1,11 @@
 <template>
   <div class="up-view up-genboxlibrary">
-    <PageHead eyebrow="GENBOX · LOCAL MEDIA LIBRARY" title="GenBox 媒体库">
+    <PageHead eyebrow="图像工坊 · 本地媒体库" title="图像工坊 · 媒体库">
       <template #actions>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>
       </template>
-      GenBox 的结果在这里统一沉淀：图片、提示词、模型、来源与时间。媒体库存浏览器本地，不会额外扣费或写入用户画廊。
+      图像工坊的结果在这里统一沉淀：图片、提示词、模型、来源与时间。媒体库存浏览器本地，不会额外扣费或写入用户画廊。
     </PageHead>
 
     <div class="up-genboxlibrary__tools">
@@ -14,7 +14,7 @@
         <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索提示词或模型" aria-label="搜索媒体库" />
       </div>
       <select v-model="sourceFilter" class="up-input up-genboxlibrary__filter" aria-label="按来源筛选">
-        <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option><option value="canvas">无限画布</option><option value="klong">Klong</option>
+        <option value="">全部来源</option><option value="compare">多模型对比</option><option value="edit">精准改图</option><option value="canvas">无限画布</option><option value="klong">对话画师</option>
       </select>
       <span class="up-field__hint">{{ filtered.length }} / {{ items.length }} 张</span>
       <button type="button" class="up-btn up-btn--sm" :disabled="!items.length" @click="exportLibrary">导出媒体库</button>
@@ -36,7 +36,7 @@
         <label class="up-genboxmedia__select"><input type="checkbox" :checked="selectedIds.includes(item.id)" @change="toggleSelected(item.id)" />选择</label>
         <a :href="item.url" target="_blank" rel="noopener noreferrer" class="up-genboxmedia__image"><img :src="item.url" :alt="item.prompt.slice(0, 60)" loading="lazy" /></a>
         <div class="up-genboxmedia__body">
-          <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : (item.source === 'klong' ? 'Klong' : '多模型对比')) }}</span><span class="up-mono">{{ item.model }}</span></div>
+          <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : (item.source === 'klong' ? '对话画师' : '多模型对比')) }}</span><span class="up-mono">{{ item.model }}</span></div>
           <p class="up-genboxmedia__prompt">{{ item.prompt }}</p>
           <p class="up-field__hint">{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</p>
           <footer>
@@ -86,13 +86,13 @@ function load(): void {
   selectedIds.value = selectedIds.value.filter((id) => alive.has(id))
 }
 function remove(item: GenBoxLibraryItem): void {
-  if (!window.confirm('从 GenBox 媒体库删除这张图片？')) return
+  if (!window.confirm('从 图像工坊 · 媒体库删除这张图片？')) return
   removeGenBoxLibrary(item.id)
   load()
 }
 function removeSelected(): void {
   if (!selectedIds.value.length) return
-  if (!window.confirm(`从 GenBox 媒体库删除选中的 ${selectedIds.value.length} 张图片？`)) return
+  if (!window.confirm(`从 图像工坊 · 媒体库删除选中的 ${selectedIds.value.length} 张图片？`)) return
   for (const idValue of selectedIds.value) removeGenBoxLibrary(idValue)
   selectedIds.value = []
   load()

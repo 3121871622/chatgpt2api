@@ -1,6 +1,6 @@
 <template>
   <div class="up-view up-klong">
-    <PageHead eyebrow="KLONG · AGENT STUDIO" title="Klong 智能体工作台">
+    <PageHead eyebrow="对话画师 · 智能体工作台" title="对话画师 · 智能体工作台">
       <template #actions>
         <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
@@ -38,7 +38,7 @@
         </div>
         <div v-else class="up-klong__log">
           <article v-for="message in messages" :key="message.id" class="up-klongmsg" :class="`is-${message.role}`">
-            <span class="up-klongmsg__role">{{ message.role === 'user' ? '你' : 'Klong Agent' }}</span>
+            <span class="up-klongmsg__role">{{ message.role === 'user' ? '你' : '对话画师 Agent' }}</span>
             <p class="up-klongmsg__text">{{ message.content }}</p>
             <pre v-if="message.prompt" class="up-klongmsg__prompt">{{ message.prompt }}</pre>
             <div v-if="message.role === 'assistant' && message.prompt" class="up-klongmsg__actions">
@@ -67,7 +67,7 @@
         </form>
       </section>
 
-      <aside class="up-card up-klong__settings" aria-label="Klong 模型设置">
+      <aside class="up-card up-klong__settings" aria-label="对话画师模型设置">
         <p class="up-kicker">MODEL SETTINGS</p>
         <h2>生成设置</h2>
         <CreativeGroupSelect />
@@ -97,7 +97,7 @@
           <label for="klong-reference" class="up-btn up-btn--sm up-klong__pick">选择参考图（可选）</label>
           <input id="klong-reference" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-klong__file" @change="pickReference" />
           <div v-if="referencePreview" class="up-klong__refpreview">
-            <img :src="referencePreview" alt="Klong 参考图" />
+            <img :src="referencePreview" alt="对话画师参考图" />
             <div><strong>{{ referenceName }}</strong><span>生成时会改用图片编辑接口</span></div>
             <button type="button" class="up-linkbtn" @click="clearReference">移除</button>
           </div>
@@ -128,7 +128,7 @@
             >在线画蒙版</button>
           </div>
           <div v-if="maskPreview" class="up-klong__refpreview">
-            <img :src="maskPreview" alt="Klong 蒙版" />
+            <img :src="maskPreview" alt="对话画师蒙版" />
             <div><strong>{{ maskName }}</strong><span>透明区域 = 让模型重绘</span></div>
             <button type="button" class="up-linkbtn" @click="clearMask">清除蒙版</button>
           </div>
@@ -376,9 +376,9 @@ async function useResultAsReference(url: string): Promise<void> {
 
 function saveResultToLibrary(message: KlongMessage, url: string): void {
   const result = addGenBoxLibrary({
-    url, prompt: message.prompt || message.content || 'Klong 生成结果', model: imageModel.value || 'klong', source: 'klong',
+    url, prompt: message.prompt || message.content || '对话画师生成结果', model: imageModel.value || 'klong', source: 'klong',
   })
-  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库（来源：Klong）' : '这张图已在媒体库中')
+  toastSuccess(result === 'added' ? '已存入 图像工坊 · 媒体库（来源：对话画师）' : '这张图已在媒体库中')
 }
 
 function save(): void { writeCreativeItem(KEY, JSON.stringify(messages.value.slice(-40)), auth.user?.id) }
@@ -475,7 +475,7 @@ function editPrompt(message: KlongMessage): void {
 }
 
 function clearChat(): void {
-  if (messages.value.length && !window.confirm('清空 Klong Agent 对话吗？')) return
+  if (messages.value.length && !window.confirm('清空 对话画师 Agent 对话吗？')) return
   messages.value = []
   error.value = ''
   save()
@@ -498,7 +498,7 @@ function restoreSessions(): void {
 }
 function saveSession(): void {
   if (!messages.value.length) { error.value = '当前对话为空，无需保存'; return }
-  const firstUser = messages.value.find((m) => m.role === 'user')?.content || 'Klong 历史会话'
+  const firstUser = messages.value.find((m) => m.role === 'user')?.content || '对话画师历史会话'
   const value = window.prompt('会话名称', firstUser.slice(0, 24))
   if (value === null) return
   const title = value.trim().slice(0, 60)

@@ -128,10 +128,10 @@
         </div>
         <div v-if="showLibrary" class="up-canvaslibrary">
           <div class="up-canvaslibrary__head">
-            <div><p class="up-kicker">ASSET LIBRARY</p><strong>画布素材库</strong><span class="up-field__hint">来自 GenBox 媒体库（本地）</span></div>
+            <div><p class="up-kicker">ASSET LIBRARY</p><strong>画布素材库</strong><span class="up-field__hint">来自 图像工坊 · 媒体库（本地）</span></div>
             <div class="up-canvaslibrary__headactions"><RouterLink to="/genbox/library" class="up-btn up-btn--sm">管理媒体库</RouterLink><button type="button" class="up-linkbtn" @click="showLibrary = false">关闭</button></div>
           </div>
-          <p v-if="!libraryItems.length" class="up-field__hint">还没有素材：在 GenBox 多模型对比或精准改图点「存入媒体库」，这里就会出现。</p>
+          <p v-if="!libraryItems.length" class="up-field__hint">还没有素材：在 图像工坊多模型对比或精准改图点「存入媒体库」，这里就会出现。</p>
           <div v-else class="up-canvaslibrary__grid">
             <article v-for="item in libraryItems.slice(0, 12)" :key="item.id" class="up-canvaslibrary__item">
               <img :src="item.url" alt="素材预览" loading="lazy" />
@@ -1056,7 +1056,7 @@ function useLibraryPrompt(item: GenBoxLibraryItem): void {
 }
 function saveImageToLibrary(round: CanvasRound, url: string): void {
   const result = addGenBoxLibrary({ url, prompt: round.prompt, model: round.model, source: 'canvas' })
-  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库（来源：无限画布）' : '这张图已在媒体库中')
+  toastSuccess(result === 'added' ? '已存入 图像工坊 · 媒体库（来源：无限画布）' : '这张图已在媒体库中')
 }
 
 function clearReference(): void {

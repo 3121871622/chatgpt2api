@@ -99,7 +99,7 @@
                 开始创作 <UiIcon name="arrow-right" :size="14" />
               </RouterLink>
               <button type="button" class="up-btn up-btn--sm" @click="bringToCanvas(item)">带入画布</button>
-              <button type="button" class="up-btn up-btn--sm" @click="bringToKlong(item)">带入Klong对话</button>
+              <button type="button" class="up-btn up-btn--sm" @click="bringToKlong(item)">带入对话画师</button>
             </div>
           </div>
         </article>
@@ -249,7 +249,7 @@ function bringToCanvas(item: WorkshopItem): void {
 }
 function bringToKlong(item: WorkshopItem): void {
   try { sessionStorage.setItem('qm_klong_prefill', item.prompt) } catch { /* noop */ }
-  toastSuccess('已带入 Klong 对话输入框')
+  toastSuccess('已带入对话画师输入框')
   void router.push('/klong')
 }
 

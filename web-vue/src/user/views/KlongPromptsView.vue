@@ -1,10 +1,10 @@
 <template>
   <div class="up-view up-klongprompts">
-    <PageHead eyebrow="KLONG · PROMPT GALLERY" title="Klong 提示词画廊">
+    <PageHead eyebrow="对话画师 · 提示词画廊" title="对话画师 · 提示词画廊">
       <template #actions>
         <RouterLink to="/klong" class="up-btn"><UiIcon name="arrow-left" :size="15" />对话绘画</RouterLink>
       </template>
-      从工坊的 2500+ 提示词里搜索、按标签筛选；喜欢就复制，或点「带入对话」直接送到 Klong Agent 的输入框。
+      从工坊的 2500+ 提示词里搜索、按标签筛选；喜欢就复制，或点「带入对话」直接送到 对话画师 Agent 的输入框。
     </PageHead>
 
     <div v-if="loading" class="up-alert" role="status"><UiIcon name="loader" :size="16" /><div class="up-alert__body">正在读取提示词画廊…</div></div>
@@ -97,7 +97,7 @@ async function copyPrompt(item: WorkshopItem): Promise<void> {
 }
 function bringToKlong(item: WorkshopItem): void {
   try { sessionStorage.setItem('qm_klong_prefill', item.prompt) } catch { /* noop */ }
-  toastSuccess('已带入 Klong 对话输入框')
+  toastSuccess('已带入对话画师输入框')
   void router.push('/klong')
 }
 function bringToCanvas(item: WorkshopItem): void {

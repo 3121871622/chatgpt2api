@@ -1,6 +1,6 @@
 <template>
   <div class="up-view up-genboxcutout">
-    <PageHead eyebrow="GENBOX · CUTOUT" title="GenBox 抠图">
+    <PageHead eyebrow="图像工坊 · 抠图" title="图像工坊 · 抠图">
       <template #actions>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>

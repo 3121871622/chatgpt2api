@@ -1,6 +1,6 @@
 <template>
   <div class="up-view up-genboxexpand">
-    <PageHead eyebrow="GENBOX · OUTPAINT" title="GenBox 扩图">
+    <PageHead eyebrow="图像工坊 · 扩图" title="图像工坊 · 扩图">
       <template #actions>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>
@@ -556,7 +556,7 @@ function saveResult(force = false): void {
   const result = addGenBoxLibrary({ url: resultUrl.value, prompt: prompt.value.trim() || '扩图', model: model.value, source: 'edit' })
   overrideOpen.value = false
   if (result === 'duplicate') toastSuccess('这张图已在媒体库中')
-  else toastSuccess(force ? '已按风险确认存入 GenBox 媒体库' : '已存入 GenBox 媒体库')
+  else toastSuccess(force ? '已按风险确认存入 图像工坊 · 媒体库' : '已存入 图像工坊 · 媒体库')
 }
 
 onBeforeUnmount(() => {
