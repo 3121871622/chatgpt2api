@@ -8,6 +8,22 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.21] 2026-12-27 09:17 — 创意四入口接通 OpenAI 兼容渠道（huihua seedream）+ 模型选择下拉框（正式版）
+
+### Added — P1 OpenAI-compatible creative adapter
+- 新增 `services/creative_adapters/openai_compat.py` 并注册 `protocol=openai`：支持 chat.complete、image.generate、image.edit；按 channel base_url 归一化到 `/v1/chat/completions|/v1/images/generations|/v1/images/edits`（兼容末尾 `/` 或已有 `/v1`）；`api_key_sealed` 只在 server-side Authorization 头解密使用，不进日志/响应。
+- creative catalog eligibility 增加 adapter_is_ready：openai 渠道必须有 key + http(s) base_url，capability 决定 operation（id2 当前 caps=`image` → 只开放 image.generate；无 image_edit 不开放 edit）；official 优先；`resolve` 返回 channel_id/protocol，`LoggedCall` 记 route metadata（无 secret）。
+- 错误映射：401/403 → 502 upstream_auth_error，429 → 503 upstream_rate_limited，5xx → 502 upstream_error，timeout → 504 upstream_timeout，坏 JSON → 502 upstream_error；失败经 LoggedCall 记录且不扣费。
+- 当前生产 id2（base_url=https://api.klong.lat/，groups=[huihua]，models=seedream-5.5/5.5-b，capabilities=image）将只在 huihua 分组的 creative catalog / image.generate 中出现；default 组看不到。测试全部 mock HTTP：19 passed；全量 pytest 1315 passed, 1 skipped。
+
+### Changed — 模型选择统一改下拉框
+- WorkshopCreateView、WorkshopStudioView 平铺模型按钮改 `<select>`（显示名 · 单价/免费）；GenBoxView 多模型对比改默认收起的 `<details>` 下拉勾选清单 + 已选 chips/summary（支持 Esc、至少1个、最多4个、运行中禁用）；GenBoxEdit/Expand/Klong 原本已是 select 未改。目录 loading/error/empty、fallback、operation 切换（编辑/生成/助手）、价格/预估文案均保留。
+- 验证：`tsc --noEmit`、`npm run build` 通过；子代理截图 / 交互 60/60、静态 25/25、旧回归 40/40/56/56/28/28 通过；0 JS 异常/0 console error。
+
+### Verification — 2.8.21
+- 真实线上：临时用户 default 组 catalog `image.generate` 为 7 个官方模型、不含 seedream；模型广场将当前使用分组切到 `绘画 huihua` 后 catalog 为 9 个（官方 7 + `seedream-5.5` / `seedream-5.5-b`），`hasSeed=true`。调用 `/api/user/workshop/generate` model=`seedream-5.5` 返回 **HTTP 200 + 1 张图 URL**（r2 图床 URL，生成端点 `https://api.klong.lat/v1/images/generations`）；无 JS 异常/控制台错误。测试临时用户的 10 元测试余额和用户记录已清理。
+- 部署：2026-12-27 09:19 CST `qingmeng-gpt:2.8.21`（`sha256:55f870fe306b9cdb0867a4b3b80f8e2c5a3c0d4713804b7f3f6c88200f4bec71`），`/version=2.8.21`、healthy；DB 快照 `/root/qingmeng_before_301.sql.gz`（50,707,819B）；备份 tag `qingmeng/qingmeng-gpt:2.8.21-pre-210-20261227-011926`。
+
 ## [2.8.20] 2026-12-27 08:46 — 创意统一能力目录(P0)、模型价格同步预览、无配额账号文本可用（正式版）
 
 ### Added — 创意四入口统一能力目录（P0）

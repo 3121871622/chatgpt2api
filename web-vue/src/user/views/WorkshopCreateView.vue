@@ -49,14 +49,11 @@
           <p v-else class="up-createupload__empty">还没有参考图，点右上角「选择图片」上传要编辑的图片。</p>
         </div>
 
-        <div v-if="imageModels.length" class="up-createform__models">
-          <button v-for="m in imageModels" :key="m.model" type="button" class="up-createmodel" :class="{ 'is-active': model === m.model }" :aria-pressed="model === m.model" @click="model = m.model">
-            <span class="up-createmodel__top">
-              <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
-              <span class="up-createmodel__name">{{ m.display_name || m.model }}</span>
-            </span>
-            <span class="up-createmodel__price">{{ priceText(m) }}</span>
-          </button>
+        <div v-if="imageModels.length" class="up-field up-createform__modelfield">
+          <label for="workshop-model" class="up-label">生成模型 <span class="up-required">*</span></label>
+          <select id="workshop-model" v-model="model" class="up-input">
+            <option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option>
+          </select>
         </div>
         <p v-else-if="modelsLoading" class="up-field__hint">正在读取当前操作可用的图像模型…</p>
         <p v-else-if="modelsError" class="up-field__hint">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></p>
@@ -133,7 +130,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
-import ProviderIcon from '../components/ProviderIcon.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -301,13 +297,7 @@ onBeforeUnmount(revokeReferencePreviews)
 .up-createfrom strong { overflow: hidden; font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 .up-createfrom span { color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-createform__prompt { width: 100%; min-height: 170px; resize: vertical; line-height: 1.65; }
-.up-createform__models { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 7px; }
-.up-createmodel { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 10px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card)); color: hsl(var(--foreground)); text-align: left; cursor: pointer; }
-.up-createmodel:hover { border-color: hsl(var(--primary) / 0.4); }
-.up-createmodel.is-active { border-color: hsl(var(--primary) / 0.55); background: hsl(var(--primary) / 0.08); }
-.up-createmodel__name { max-width: 100%; overflow: hidden; font-size: 12px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.up-createmodel__top { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
-.up-createmodel__price { color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-createform__modelfield { gap: 5px; }
 .up-createadvanced { border-top: 1px solid hsl(var(--border)); padding-top: 11px; }
 .up-createadvanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; user-select: none; }
 .up-createadvanced__grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; padding-top: 12px; }

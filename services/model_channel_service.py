@@ -173,6 +173,22 @@ class ModelChannelService:
             groups = _groups_by_channel(db, [int(row.id)])
             return self._dict(row, groups.get(int(row.id)))
 
+    def get_channel_execution_config(self, channel_id: int) -> dict[str, Any] | None:
+        """Server-side-only channel record for an adapter, including raw API key.
+
+        This payload must never be serialized into an HTTP response or written
+        to logs/call records.  The normal admin list view continues to expose
+        only the masked ``api_key_preview`` from :meth:`get_channel`.
+        """
+        with portal.user_portal_service.Session() as db:
+            row = db.get(ModelChannelModel, int(channel_id))
+            if row is None:
+                return None
+            groups = _groups_by_channel(db, [int(row.id)]).get(int(row.id)) or ["default"]
+            data = self._dict(row, groups)
+            data["api_key"] = unseal_user_key(str(row.api_key_sealed or "")) or ""
+            return data
+
     def enabled_model_counts(self, group_code: str | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
         with portal.user_portal_service.Session() as db:

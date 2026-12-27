@@ -205,6 +205,7 @@ def create_router() -> APIRouter:
         call = LoggedCall(
             identity, "/v1/chat/completions", model, "创意工坊创意助手", request_text=message,
         )
+        creative_invocation_service.attach_route_metadata(call, decision)
         try:
             await run_in_threadpool(check_request, message)
         except HTTPException as exc:
@@ -218,7 +219,11 @@ def create_router() -> APIRouter:
             "base_url": resolve_image_base_url(request),
         }
         result = await call.run(
-            creative_invocation_service.handler_for(CHAT_COMPLETE, protocol=decision["protocol"]),
+            creative_invocation_service.handler_for(
+                CHAT_COMPLETE,
+                protocol=decision["protocol"],
+                channel_id=decision.get("channel_id"),
+            ),
             payload,
         )
         reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
@@ -257,6 +262,7 @@ def create_router() -> APIRouter:
         call = LoggedCall(
             identity, "/v1/images/generations", model, "创意工坊文生图", request_text=prompt,
         )
+        creative_invocation_service.attach_route_metadata(call, decision)
         try:
             await run_in_threadpool(check_request, prompt)
         except HTTPException as exc:
@@ -273,7 +279,11 @@ def create_router() -> APIRouter:
             "base_url": resolve_image_base_url(request),
         }
         result = await call.run(
-            creative_invocation_service.handler_for(IMAGE_GENERATE, protocol=decision["protocol"]),
+            creative_invocation_service.handler_for(
+                IMAGE_GENERATE,
+                protocol=decision["protocol"],
+                channel_id=decision.get("channel_id"),
+            ),
             payload,
         )
         if isinstance(result, dict):
@@ -313,6 +323,7 @@ def create_router() -> APIRouter:
         call = LoggedCall(
             identity, "/v1/images/edits", model, "创意工坊图片编辑", request_text=prompt,
         )
+        creative_invocation_service.attach_route_metadata(call, decision)
         try:
             await run_in_threadpool(check_request, prompt)
         except HTTPException as exc:
@@ -323,7 +334,11 @@ def create_router() -> APIRouter:
             payload["mask"] = await read_image_sources(mask_sources)
         payload["base_url"] = resolve_image_base_url(request)
         result = await call.run(
-            creative_invocation_service.handler_for(IMAGE_EDIT, protocol=decision["protocol"]),
+            creative_invocation_service.handler_for(
+                IMAGE_EDIT,
+                protocol=decision["protocol"],
+                channel_id=decision.get("channel_id"),
+            ),
             payload,
         )
         if isinstance(result, dict):

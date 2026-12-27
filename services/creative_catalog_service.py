@@ -1,20 +1,20 @@
 """Creative catalog and invocation eligibility for cookie-authenticated users.
 
-This is the P0 slice of the creative-workshop design: only the official pool
-adapter exists.  A model is callable for an operation when all of the
+The registered adapters are the official pool and OpenAI-compatible HTTP
+channels (P1).  A model is callable for an operation when all of the
 following hold:
 
 * its price row exists and is enabled;
 * the current user's group is allowed to use the model;
 * an enabled channel bound to that group lists the model, the channel
-  capability covers the operation and a registered adapter implements it;
+  capability covers the operation, a registered adapter implements it and the
+  channel has what that adapter needs (base URL + API key for HTTP channels);
 * the model kind and its price unit match the operation's family.
 
 The catalog returns callable items only.  Each item still carries
 ``callable`` / ``unavailable_reason`` so consumers can use one stable shape
-when later phases expose pending items.  Non-official protocols have no
-adapter yet, so their channel models are intentionally absent from the
-catalog and cannot be sent into the built-in handlers by mistake.
+when later phases expose pending items.  Protocols without an adapter or a
+misconfigured HTTP channel never appear as callable.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ from typing import Any, Iterable
 
 from fastapi import HTTPException
 
-from services.creative_adapters import adapter_operations
+from services.creative_adapters import adapter_is_ready, adapter_operations
 import services.model_channel_service as channel_module
 import services.model_profile_service as profile_module
 import services.user_billing_service as billing_module
@@ -125,7 +125,24 @@ class CreativeCatalogService:
             groups = [str(item) for item in (channel.get("groups") or ["default"])]
             if group_code in groups:
                 eligible.append(channel)
-        return eligible
+
+        def rank(channel: dict[str, Any]) -> tuple[int, int, int]:
+            # The official pool always goes first, even if an admin gives a
+            # third-party channel a numerically better priority.  Within the
+            # same class, keep the list_channels order: lower priority value
+            # first, then newer channel id.
+            protocol = _clean(channel.get("protocol")).lower()
+            try:
+                priority = int(channel.get("priority") or 0)
+            except (TypeError, ValueError):
+                priority = 0
+            try:
+                channel_id = int(channel.get("id") or 0)
+            except (TypeError, ValueError):
+                channel_id = 0
+            return (0 if protocol == "official" else 1, priority, -channel_id)
+
+        return sorted(eligible, key=rank)
 
     @staticmethod
     def _channel_lists_model(channel: dict[str, Any], model: str) -> bool:
@@ -159,6 +176,8 @@ class CreativeCatalogService:
                 capabilities = {str(item) for item in (channel.get("capabilities") or [])}
                 if required_cap not in capabilities:
                     continue
+                if not adapter_is_ready(channel.get("protocol"), channel):
+                    continue
                 if operation not in adapter_operations(channel.get("protocol")):
                     continue
                 candidates.append(operation)
@@ -175,6 +194,8 @@ class CreativeCatalogService:
                 continue
             capabilities = {str(item) for item in (channel.get("capabilities") or [])}
             if required_cap not in capabilities:
+                continue
+            if not adapter_is_ready(channel.get("protocol"), channel):
                 continue
             if operation in adapter_operations(channel.get("protocol")):
                 return channel
@@ -244,7 +265,7 @@ class CreativeCatalogService:
         }
 
     def resolve_for_invoke(self, user_id: str, operation: object, model: object) -> dict[str, Any]:
-        """Validate one invocation and return the selected official route.
+        """Validate one invocation and return the selected channel route.
 
         Raises :class:`CreativeCatalogError` (an ``HTTPException``) with a
         user-readable message and a machine code.  Callers must use the
@@ -293,6 +314,22 @@ class CreativeCatalogService:
             model=model, price_item=price_item, detail=detail, channels=model_channels
         )
         if operation not in operations:
+            required_cap = REQUIRED_CHANNEL_CAP[operation]
+            adapter_candidates = [
+                channel for channel in model_channels
+                if operation in adapter_operations(channel.get("protocol"))
+                and required_cap in {str(item) for item in (channel.get("capabilities") or [])}
+            ]
+            if adapter_candidates and not any(
+                adapter_is_ready(channel.get("protocol"), channel) for channel in adapter_candidates
+            ):
+                raise _catalog_error(
+                    409,
+                    "model_not_available",
+                    "该模型渠道尚未配置完成，请联系管理员",
+                    model=model,
+                    operation=operation,
+                )
             raise _catalog_error(
                 422,
                 "operation_not_supported",

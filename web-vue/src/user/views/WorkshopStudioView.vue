@@ -43,12 +43,11 @@
           <label for="studio-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
           <textarea id="studio-prompt" v-model="newPrompt" class="up-textarea up-studio__prompt" rows="4" maxlength="50000" placeholder="描述画面、风格和构图；也可以把右侧助手的提示词带到这里"></textarea>
 
-          <div v-if="imageModels.length" class="up-studio__models" role="group" aria-label="图像模型">
-            <button v-for="m in imageModels" :key="m.model" type="button" class="up-studiomodel" :class="{ 'is-active': newModel === m.model }" :aria-pressed="newModel === m.model" @click="newModel = m.model">
-              <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="18" />
-              <span>{{ m.display_name || m.model }}</span>
-              <small>{{ priceText(m) }}</small>
-            </button>
+          <div v-if="imageModels.length" class="up-field up-studio__modelfield">
+            <label for="studio-model" class="up-label">{{ referenceUrl ? '参考图编辑模型' : '图像模型' }} <span class="up-required">*</span></label>
+            <select id="studio-model" v-model="newModel" class="up-input">
+              <option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option>
+            </select>
           </div>
           <p v-else-if="imageModelsLoading" class="up-field__hint">正在读取当前操作可用的图像模型…</p>
           <p v-else-if="imageModelsLoaded && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
@@ -227,7 +226,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
-import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog, useCreativeCatalog } from '../composables/useCreativeCatalog'
@@ -1196,10 +1194,7 @@ onBeforeUnmount(() => {
 .up-studio__canvascol { min-width: 0; }
 .up-studio__composer { padding: 18px; display: flex; flex-direction: column; gap: 10px; }
 .up-studio__prompt { resize: vertical; }
-.up-studio__models { display: flex; flex-wrap: wrap; gap: 6px; }
-.up-studiomodel { display: inline-flex; align-items: center; gap: 6px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: transparent; color: hsl(var(--foreground)); padding: 6px 8px; cursor: pointer; font-size: 12px; }
-.up-studiomodel small { color: hsl(var(--muted-foreground)); }
-.up-studiomodel.is-active { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.08); }
+.up-studio__modelfield { gap: 5px; }
 .up-studio__advanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-studio__advgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
 .up-studio__advgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }

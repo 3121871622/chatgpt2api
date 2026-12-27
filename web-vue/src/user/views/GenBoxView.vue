@@ -30,13 +30,37 @@
       <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
       <textarea id="genbox-prompt" v-model="prompt" class="up-textarea up-genbox__prompt" rows="4" maxlength="50000" placeholder="输入同一段提示词，例如：清晨海边的玻璃小屋，暖色阳光，电影感，超清细节"></textarea>
       <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 最多同时对比 4 个模型</p>
-      <div class="up-genbox__models" role="group" aria-label="选择对比模型">
-        <button v-for="m in imageModels" :key="m.model" type="button" class="up-genbox__model" :class="{ 'is-active': isSelected(m.model) }" :aria-pressed="isSelected(m.model)" :disabled="running" @click="toggleModel(m.model)">
-          <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
-          <span>{{ m.display_name || m.model }}</span>
-          <small>{{ priceText(m) }}</small>
-          <UiIcon v-if="isSelected(m.model)" name="check" :size="15" />
-        </button>
+      <div v-if="imageModels.length" class="up-genbox__pickerwrap">
+        <div class="up-genbox__pickerhead">
+          <span id="genbox-models-label" class="up-label">对比模型 <span class="up-required">*</span></span>
+          <span class="up-field__hint">多选 · 最多 {{ MAX_COMPARE }} 个</span>
+        </div>
+        <details ref="modelPicker" class="up-genbox__picker" aria-labelledby="genbox-models-label" @keydown.esc="closeModelPicker">
+          <summary class="up-genbox__pickersummary" aria-label="展开选择对比模型">
+            <span class="up-genbox__pickersummarytext">{{ selectedSummary }}</span>
+            <UiIcon name="chevron-down" :size="16" />
+          </summary>
+          <div class="up-genbox__pickerpanel">
+            <div class="up-genbox__pickerpanelhead">
+              <span>可选模型 {{ imageModels.length }} 个</span>
+              <button type="button" class="up-linkbtn" :disabled="running || !selected.length" @click="clearSelectedModels">清空已选</button>
+            </div>
+            <label v-for="m in imageModels" :key="m.model" class="up-genbox__pickerrow" :class="{ 'is-selected': isSelected(m.model), 'is-disabled': running || (!isSelected(m.model) && selected.length >= MAX_COMPARE) }">
+              <input type="checkbox" :checked="isSelected(m.model)" :disabled="running || (!isSelected(m.model) && selected.length >= MAX_COMPARE)" @change="toggleModel(m.model)" />
+              <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="18" />
+              <span class="up-genbox__pickername">{{ m.display_name || m.model }}<small v-if="m.display_name && m.display_name !== m.model">{{ m.model }}</small></span>
+              <small class="up-genbox__pickerprice">{{ priceText(m) }}</small>
+            </label>
+            <p v-if="running" class="up-field__hint">对比运行中，完成后再调整模型。</p>
+          </div>
+        </details>
+        <div class="up-genbox__chips" aria-label="已选对比模型">
+          <span v-for="m in selectedChips" :key="m.model" class="up-genbox__chip">
+            <span>{{ m.display_name || m.model }}</span>
+            <button type="button" :disabled="running" :aria-label="`移除 ${m.display_name || m.model}`" @click="toggleModel(m.model)">×</button>
+          </span>
+          <span v-if="!selectedChips.length" class="up-field__hint">尚未选择模型，请展开上方下拉框至少勾选 1 个。</span>
+        </div>
       </div>
       <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取可用图像模型…</p>
       <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
@@ -148,12 +172,36 @@ watch(
   { immediate: true },
 )
 const byModel = computed(() => Object.fromEntries(imageModels.value.map((item) => [item.model, item])))
+const modelPicker = ref<HTMLDetailsElement | null>(null)
+const selectedChips = computed(() => imageModels.value.filter((item) => selected.value.includes(item.model)))
+const selectedSummary = computed(() => {
+  if (!selectedChips.value.length) return `选择要对比的模型（最多 ${MAX_COMPARE} 个）`
+  return `已选 ${selectedChips.value.length} 个：${selectedChips.value.map((item) => item.display_name || item.model).join('、')}`
+})
 
 function isSelected(model: string): boolean { return selected.value.includes(model) }
 function toggleModel(model: string): void {
-  if (isSelected(model)) selected.value = selected.value.filter((item) => item !== model)
-  else if (selected.value.length < MAX_COMPARE) selected.value = [...selected.value, model]
-  else error.value = `最多同时对比 ${MAX_COMPARE} 个模型，请先取消一个`
+  if (running.value) return
+  if (isSelected(model)) {
+    selected.value = selected.value.filter((item) => item !== model)
+    error.value = ''
+  } else if (selected.value.length < MAX_COMPARE) {
+    selected.value = [...selected.value, model]
+    error.value = ''
+  } else {
+    error.value = `最多同时对比 ${MAX_COMPARE} 个模型，请先取消一个`
+  }
+}
+function clearSelectedModels(): void {
+  if (running.value) return
+  selected.value = []
+  error.value = ''
+}
+function closeModelPicker(): void {
+  const picker = modelPicker.value
+  if (!picker?.open) return
+  picker.open = false
+  picker.querySelector('summary')?.focus()
 }
 function vendorFor(model: string): { icon: string; name: string } {
   const item = byModel.value[model]
@@ -237,11 +285,32 @@ async function enhancePrompt(): Promise<void> {
 .up-genbox__setup { padding: 18px; display: flex; flex-direction: column; gap: 9px; }
 .up-genbox__prompt { resize: vertical; }
 .up-genbox__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.up-genbox__models { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 6px; }
-.up-genbox__model { display: flex; align-items: center; gap: 7px; text-align: left; border: 1px solid hsl(var(--border)); border-radius: 9px; background: transparent; color: hsl(var(--foreground)); padding: 8px 9px; cursor: pointer; font-size: 12px; }
-.up-genbox__model small { color: hsl(var(--muted-foreground)); margin-left: auto; white-space: nowrap; }
-.up-genbox__model.is-active { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.08); }
-.up-genbox__model:disabled { cursor: not-allowed; opacity: .65; }
+.up-genbox__pickerwrap { display: flex; flex-direction: column; gap: 6px; }
+.up-genbox__pickerhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-genbox__picker { min-width: 0; }
+.up-genbox__pickersummary { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 38px; padding: 0 12px; border: 1px solid hsl(var(--input)); border-radius: 8px; background: hsl(var(--card)); color: hsl(var(--foreground)); font-size: 13px; line-height: 1.4; cursor: pointer; list-style: none; transition: border-color .14s ease, box-shadow .14s ease; }
+.up-genbox__pickersummary::-webkit-details-marker { display: none; }
+.up-genbox__pickersummary:hover { border-color: hsl(var(--foreground) / 0.32); }
+.up-genbox__pickersummary:focus-visible { border-color: hsl(var(--primary)); outline: none; box-shadow: 0 0 0 3px hsl(var(--primary) / 0.16); }
+.up-genbox__picker[open] .up-genbox__pickersummary { border-color: hsl(var(--primary)); }
+.up-genbox__pickersummarytext { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-genbox__pickersummary .up-icon { flex: none; color: hsl(var(--muted-foreground)); transition: transform .14s ease; }
+.up-genbox__picker[open] .up-genbox__pickersummary .up-icon { transform: rotate(180deg); }
+.up-genbox__pickerpanel { display: flex; flex-direction: column; gap: 1px; max-height: 300px; margin-top: 6px; padding: 7px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card)); box-shadow: 0 12px 26px rgb(0 0 0 / .12); overflow: auto; }
+.up-genbox__pickerpanelhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 1px 4px 5px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-genbox__pickerrow { display: flex; align-items: center; gap: 8px; padding: 7px 5px; border-radius: 7px; cursor: pointer; font-size: 12px; }
+.up-genbox__pickerrow:hover { background: hsl(var(--muted) / 0.55); }
+.up-genbox__pickerrow.is-selected { background: hsl(var(--primary) / 0.08); }
+.up-genbox__pickerrow.is-disabled { cursor: not-allowed; opacity: .62; }
+.up-genbox__pickerrow input { flex: none; width: 14px; height: 14px; margin: 0; accent-color: hsl(var(--primary)); }
+.up-genbox__pickername { display: flex; flex: 1 1 auto; flex-direction: column; gap: 1px; min-width: 0; overflow-wrap: anywhere; }
+.up-genbox__pickername small { color: hsl(var(--muted-foreground)); font-size: 10px; font-weight: 400; }
+.up-genbox__pickerprice { flex: none; margin-left: auto; color: hsl(var(--muted-foreground)); font-size: 11px; white-space: nowrap; }
+.up-genbox__chips { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+.up-genbox__chip { display: inline-flex; align-items: center; gap: 3px; padding: 3px 4px 3px 8px; border: 1px solid hsl(var(--primary) / .28); border-radius: 999px; background: hsl(var(--primary) / .07); color: hsl(var(--foreground)); font-size: 11px; }
+.up-genbox__chip button { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border: 0; border-radius: 50%; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; font-size: 14px; line-height: 1; }
+.up-genbox__chip button:hover:not(:disabled) { background: hsl(var(--primary) / .15); color: hsl(var(--foreground)); }
+.up-genbox__chip button:disabled { cursor: not-allowed; opacity: .5; }
 .up-genbox__advanced summary { cursor: pointer; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-genbox__advgrid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
 .up-genbox__advgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }

@@ -19,7 +19,12 @@ class OfficialCreativeAdapter:
     protocol = "official"
     operations = frozenset({"chat.complete", "image.generate", "image.edit"})
 
-    def handler_for(self, operation: str) -> Callable[[dict[str, Any]], Any]:
+    def is_ready(self, channel: dict[str, Any] | None) -> bool:
+        return True
+
+    def handler_for(
+        self, operation: str, *, channel: dict[str, Any] | None = None
+    ) -> Callable[[dict[str, Any]], Any]:
         if operation == "image.generate":
             return image_generation_handle
         if operation == "image.edit":

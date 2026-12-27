@@ -268,8 +268,9 @@ def test_workshop_cookie_endpoints_use_catalog_and_official_mock(tmp_path, monke
             "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
         }
 
-    def fake_dispatch(operation, *, protocol="official"):
+    def fake_dispatch(operation, *, protocol="official", channel_id=None):
         assert protocol == "official"
+        assert channel_id == ctx.official["id"]
         if operation == "chat.complete":
             return fake_chat_handler
         return fake_image_handler
