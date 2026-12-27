@@ -42,7 +42,7 @@
             <p class="up-klongmsg__text">{{ message.content }}</p>
             <pre v-if="message.prompt" class="up-klongmsg__prompt">{{ message.prompt }}</pre>
             <div v-if="message.role === 'assistant' && message.prompt" class="up-klongmsg__actions">
-              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="message.generating || !imageModel || message.status === 'running'" @click="generate(message)">
+              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="message.generating || !imageModelAvailable || message.status === 'running'" @click="generate(message)">
                 <UiIcon :name="message.generating ? 'loader' : 'image'" :size="14" />{{ message.generating ? '生成中…' : (message.images?.length ? '再生成一张' : '生成图片') }}
               </button>
               <button type="button" class="up-btn up-btn--sm" @click="askChange(message)">让 Agent 修改</button>
@@ -62,7 +62,7 @@
           <textarea id="klong-input" v-model="draft" class="up-textarea" rows="3" maxlength="4000" placeholder="描述想法，或说怎么修改上一张画面" @keydown.enter.exact.prevent="send"></textarea>
           <div class="up-klong__sendrow">
             <span class="up-field__hint">Enter 发送 · Shift+Enter 换行 · Agent 改写按文本模型 token 计费，生成图片另按图像模型计费</span>
-            <button type="submit" class="up-btn up-btn--primary" :disabled="busy || !draft.trim() || !chatModel"><UiIcon :name="busy ? 'loader' : 'sparkles'" :size="15" />{{ busy ? 'Agent 正在思考…' : '发送' }}</button>
+            <button type="submit" class="up-btn up-btn--primary" :disabled="busy || !draft.trim() || !chatModelAvailable"><UiIcon :name="busy ? 'loader' : 'sparkles'" :size="15" />{{ busy ? 'Agent 正在思考…' : '发送' }}</button>
           </div>
         </form>
       </section>
@@ -73,6 +73,8 @@
         <label>Agent 文本模型
           <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ modelOptionText(m) }}</option></select>
         </label>
+        <p v-if="chatModelsLoading && !chatModels.length" class="up-field__hint">正在读取可用文本模型…</p>
+        <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
         <p v-if="chatPriceHint" class="up-field__hint">{{ chatPriceHint }}</p>
         <label>Agent 技能
           <select v-model="skillId" class="up-input"><option v-for="skill in skills" :key="skill.id" :value="skill.id">{{ skill.label }}</option></select>
@@ -81,6 +83,9 @@
         <label>绘画模型
           <select v-model="imageModel" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ modelOptionText(m) }}</option></select>
         </label>
+        <p v-if="referenceFile" class="up-field__hint">已切换为参考图编辑模型（仅列出支持「图片编辑」的模型）。</p>
+        <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取可用绘画模型…</p>
+        <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <p v-if="imageEstimateText" class="up-field__hint">{{ imageEstimateText }}</p>
         <div class="up-klong__options">
           <label>尺寸 <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select></label>
@@ -108,7 +113,10 @@
           <p v-else class="up-field__hint">可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。</p>
         </div>
         <p class="up-field__hint">{{ klongBillingHint }}</p>
-        <p v-if="modelsError" class="up-klong__err">{{ modelsError }}</p>
+        <p v-if="modelsError" class="up-klong__err">
+          {{ modelsError }}
+          <button type="button" class="up-linkbtn" @click="reloadModels">重试</button>
+        </p>
       </aside>
     </div>
   </div>
@@ -118,13 +126,14 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
+import { errorMessage, workshopApi } from '../api'
+import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { useUserAuthStore } from '../stores/auth'
 import { toastSuccess } from '../toast'
-import type { PriceItem } from '../types'
+import type { CreativeOperation, PriceItem } from '../types'
 
 type KlongMessage = {
   id: string
@@ -158,10 +167,7 @@ const skillId = ref('none')
 const activeSkill = computed(() => skills.find((skill) => skill.id === skillId.value) || skills[0])
 const draft = ref('')
 const error = ref('')
-const modelsError = ref('')
 const busy = ref(false)
-const imageModels = ref<PriceItem[]>([])
-const chatModels = ref<PriceItem[]>([])
 const imageModel = ref('')
 const chatModel = ref('')
 const size = ref('')
@@ -176,6 +182,37 @@ const maskPreview = ref('')
 const maskName = ref('')
 let maskObjectUrl = ''
 const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
+const imageOperation = computed<CreativeOperation>(() => (referenceFile.value ? 'image.edit' : 'image.generate'))
+const {
+  items: imageModels,
+  loading: imageModelsLoading,
+  error: imageModelsError,
+  loaded: imageModelsLoaded,
+  emptyMessage: imageModelsEmptyMessage,
+  reload: reloadImageModels,
+  ensureLoaded: ensureImageModels,
+} = useCreativeCatalog(imageOperation, imageModel)
+const {
+  items: chatModels,
+  loading: chatModelsLoading,
+  error: chatModelsError,
+  loaded: chatModelsLoaded,
+  emptyMessage: chatModelsEmptyMessage,
+  reload: reloadChatModels,
+  ensureLoaded: ensureChatModels,
+} = useCreativeCatalog('chat.complete', chatModel)
+const modelsError = computed(() => chatModelsError.value || imageModelsError.value || '')
+function reloadModels(): void {
+  void reloadImageModels()
+  void reloadChatModels()
+}
+const chatModelAvailable = computed(
+  () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
+)
+const imageModelAvailable = computed(
+  () => !!imageModel.value && imageModels.value.some((item) => item.model === imageModel.value),
+)
 
 const activeChatModel = computed(() => chatModels.value.find((m) => m.model === chatModel.value) || null)
 const activeImageModel = computed(() => imageModels.value.find((m) => m.model === imageModel.value) || null)
@@ -298,19 +335,13 @@ function restore(): void {
   } catch { messages.value = [] }
 }
 
-async function loadModels(): Promise<void> {
-  try {
-    const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
-    chatModels.value = (result.items || []).filter((m) => m.kind !== 'image' && m.kind !== 'video')
-    imageModel.value = imageModels.value[0]?.model || ''
-    chatModel.value = chatModels.value.find((m) => m.model !== 'auto')?.model || chatModels.value[0]?.model || 'gpt-6'
-  } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
-}
-
 async function send(): Promise<void> {
   const text = draft.value.trim()
-  if (!text || busy.value || !chatModel.value) return
+  if (!text || busy.value) return
+  if (!chatModelAvailable.value) {
+    error.value = chatModelsEmptyMessage.value || '当前没有可用的文本模型，请稍后重试'
+    return
+  }
   const history = messages.value.slice(-8).map((m) => ({ role: m.role, content: m.role === 'assistant' && m.prompt ? `${m.content}\n\n【上一轮提示词】\n${m.prompt}` : m.content }))
   const user: KlongMessage = { id: id(), role: 'user', content: text, prompt: '', images: [], error: '', generating: false }
   messages.value.push(user)
@@ -334,7 +365,11 @@ async function send(): Promise<void> {
 }
 
 async function generate(message: KlongMessage): Promise<void> {
-  if (message.generating || !imageModel.value || !message.prompt) return
+  if (message.generating || !message.prompt) return
+  if (!imageModelAvailable.value) {
+    message.error = imageModelsEmptyMessage.value || '当前没有可用的图像模型，请稍后重试'
+    return
+  }
   message.generating = true
   message.error = ''
   try {
@@ -489,7 +524,7 @@ onMounted(async () => {
     const prefill = sessionStorage.getItem('qm_klong_prefill')
     if (prefill) { draft.value = prefill; sessionStorage.removeItem('qm_klong_prefill') }
   } catch { /* noop */ }
-  await loadModels()
+  await Promise.all([ensureImageModels(), ensureChatModels()])
 })
 onBeforeUnmount(() => { save(); clearReference() })
 </script>

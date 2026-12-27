@@ -14,9 +14,9 @@ from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_admin, resolve_image_base_url
 from services.application_database import DEFAULT_DATA_DIR
 from services.content_filter import check_request
+from services.creative_catalog_service import CHAT_COMPLETE, IMAGE_EDIT, IMAGE_GENERATE
+from services.creative_invocation_service import creative_invocation_service
 from services.log_service import LoggedCall
-from services.protocol import openai_v1_chat_complete, openai_v1_image_edit, openai_v1_image_generations
-from services.protocol.model_routing import ensure_chat_model, ensure_image_model
 from services.user_portal_service import require_portal_user
 from services.user_workshop_service import (
     WorkshopError,
@@ -187,7 +187,7 @@ def create_router() -> APIRouter:
         if not message:
             raise HTTPException(status_code=400, detail={"error": "请输入你想画的内容"})
         model = str(body.model or "gpt-6").strip() or "gpt-6"
-        ensure_chat_model(model)
+        decision = creative_invocation_service.ensure_operation(uid, CHAT_COMPLETE, model)
         history: list[dict[str, str]] = []
         for item in list(body.history or [])[-10:]:
             role = str(item.role or "").strip().lower()
@@ -199,14 +199,9 @@ def create_router() -> APIRouter:
             *history,
             {"role": "user", "content": message},
         ]
-        identity: dict[str, Any] = {
-            "id": "",
-            "name": "创意工坊助手",
-            "role": "user",
-            "owner_user_id": uid,
-            "model_limits": [],
-            "quota_cents": 0,
-        }
+        identity = creative_invocation_service.build_identity(
+            uid, name="创意工坊助手", operation=CHAT_COMPLETE
+        )
         call = LoggedCall(
             identity, "/v1/chat/completions", model, "创意工坊创意助手", request_text=message,
         )
@@ -222,7 +217,10 @@ def create_router() -> APIRouter:
             "temperature": 0.6,
             "base_url": resolve_image_base_url(request),
         }
-        result = await call.run(openai_v1_chat_complete.handle, payload)
+        result = await call.run(
+            creative_invocation_service.handler_for(CHAT_COMPLETE, protocol=decision["protocol"]),
+            payload,
+        )
         reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
         return {"reply": reply[:2000], "prompt": prompt[:50000], "model": model}
 
@@ -245,7 +243,7 @@ def create_router() -> APIRouter:
         model = str(body.model or "gpt-image-2").strip()
         if not model or model == "auto":
             model = "gpt-image-2"
-        ensure_image_model(model)
+        decision = creative_invocation_service.ensure_operation(uid, IMAGE_GENERATE, model)
         prompt = str(body.prompt or "").strip()
         if not prompt:
             raise HTTPException(status_code=400, detail={"error": "请输入提示词"})
@@ -253,14 +251,9 @@ def create_router() -> APIRouter:
         # Synthetic owner-bound identity for the cookie session.  Blank id
         # keeps this out of per-API-key quota accounting; the wallet is owner
         # scoped and preflight/charge rules still apply.
-        identity: dict[str, Any] = {
-            "id": "",
-            "name": "创意工坊",
-            "role": "user",
-            "owner_user_id": uid,
-            "model_limits": [],
-            "quota_cents": 0,
-        }
+        identity = creative_invocation_service.build_identity(
+            uid, name="创意工坊", operation=IMAGE_GENERATE
+        )
         call = LoggedCall(
             identity, "/v1/images/generations", model, "创意工坊文生图", request_text=prompt,
         )
@@ -279,7 +272,10 @@ def create_router() -> APIRouter:
             "stream": False,
             "base_url": resolve_image_base_url(request),
         }
-        result = await call.run(openai_v1_image_generations.handle, payload)
+        result = await call.run(
+            creative_invocation_service.handler_for(IMAGE_GENERATE, protocol=decision["protocol"]),
+            payload,
+        )
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if not str(key).startswith("_")}
         return result
@@ -307,18 +303,13 @@ def create_router() -> APIRouter:
         model = str(payload.get("model") or "gpt-image-2").strip()
         if not model or model == "auto":
             model = "gpt-image-2"
-        ensure_image_model(model)
+        decision = creative_invocation_service.ensure_operation(uid, IMAGE_EDIT, model)
         payload["model"] = model
         payload["response_format"] = "url"
         payload["stream"] = False
-        identity: dict[str, Any] = {
-            "id": "",
-            "name": "创意工坊",
-            "role": "user",
-            "owner_user_id": uid,
-            "model_limits": [],
-            "quota_cents": 0,
-        }
+        identity = creative_invocation_service.build_identity(
+            uid, name="创意工坊", operation=IMAGE_EDIT
+        )
         call = LoggedCall(
             identity, "/v1/images/edits", model, "创意工坊图片编辑", request_text=prompt,
         )
@@ -331,7 +322,10 @@ def create_router() -> APIRouter:
         if mask_sources:
             payload["mask"] = await read_image_sources(mask_sources)
         payload["base_url"] = resolve_image_base_url(request)
-        result = await call.run(openai_v1_image_edit.handle, payload)
+        result = await call.run(
+            creative_invocation_service.handler_for(IMAGE_EDIT, protocol=decision["protocol"]),
+            payload,
+        )
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if not str(key).startswith("_")}
         return result

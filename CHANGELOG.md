@@ -8,6 +8,26 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.20] 2026-12-27 08:46 — 创意统一能力目录(P0)、模型价格同步预览、无配额账号文本可用（正式版）
+
+### Added — 创意四入口统一能力目录（P0）
+- 新 `GET /api/user/creative/catalog?operation=chat.complete|image.generate|image.edit`（cookie portal 用户）与 `services/creative_catalog_service.py`：统一 eligibility = 价格启用 × 分组可见 × 启用渠道/分组命中 × 模型绑定 × 渠道能力 × adapter 已实现 × 计费单位/模型类型；返回 callable items、operations、价格、empty_reason。
+- 新增 `services/creative_adapters/{__init__,official}.py`、`services/creative_invocation_service.py`、`api/user_creative.py`；`api/user_workshop.py` 三个 cookie 端点（generate/edit/assistant）改走 catalog + official adapter，不再调用 `ensure_image_model`/`ensure_chat_model`（`/v1/*` 保持原样）。
+- `ensure_official_channel()` 幂等补 `text,image,image_edit`；`ChannelEditorModal` 支持「图片编辑」能力，保存不会丢 image_edit。
+- 前端 `useCreativeCatalog` composable；Workshop/Create/Studio、GenBox/Edit/Expand、Klong 全部改从 catalog 选模型，按操作（生图/编辑/助手）切换，取消参考图回到 image.generate；不再本地按 kind 过滤 pricing。**P1 OpenAI-compatible 渠道适配器未做**：seedream 等渠道模型暂不进 creative catalog/不会发实际调用（不再走旧 400）。
+
+### Added — 模型价格/介绍同步后端 MVP
+- 新 `services/model_price_sync_service.py` 与 `/api/admin/model-price-sync/*`：LiteLLM 价格 JSON（USD→CNY，fx/markup 显式可配）+ models.dev 模型介绍 preview；默认任何已存在价格行/资料视为人工锁定，preview 不写库，apply 需 confirm+显式模型清单+run_id；支持手工覆盖显式参数、同 run 幂等、live 重查锁；未接前端 UI。
+
+### Fixed — 无绘画配额账号不再占用图片请求（文本仍可用）
+- 根因：成功扣到最后额度后/confirmed zero 经 `_normalize_account` 被设成 `image_quota_unknown=True`，而 index 与 gateway-trust 路径把 unknown 当可用账号，导致图片请求直打无配额账号。
+- 修复：`limits_progress` 的新证据可覆盖旧的 unknown；已确认 `quota=0` 不再被改成 unknown；`image_quota_exhausted` 失败写 quota=0/image_quota_unknown=false（不改 status=正常，不删账号，文本索引仍可用）；`_remote_check_fresh` 与 gateway-trust `_local_candidate_usable` 必须确认正配额或 Pro/Prolite 无限额度，unknown 配额不再直接复用；`list_quota_probe_tokens` 也探测 unknown 以在额度恢复后自动回收。新增配额/选号测试，全量 `pytest` 1305 passed, 1 skipped；`tsc --noEmit`/`npm run build` 通过。
+
+### Verification — 2.8.20
+- 上线后线上：`/api/system/load.account_index` tracked `9396`、image_ready `3961`、text_ready `9382`（confirmed zero/unknown 配额账号退出图片候选，仍留在文本候选）；启动日志见 `probing 10 stale quota-0 accounts`。
+- Edge 登录后实测：`GET /api/user/creative/catalog?operation=...` 返回 chat.complete `2`（gpt-6/auto）、image.generate `7`（gpt-image-2 系列）、image.edit `7`；默认分组 Klong 模型下拉不再出现不可调用的 seedream，仍有 GPT Image 2；`/api/admin/model-price-sync/settings` 返回 200（fx_rate=7.3，sources 字段存在）；页面无 JS 异常/控制台错误。全量 `pytest` 1305 passed, 1 skipped；`tsc --noEmit`/`npm run build` 通过。
+- 部署：2026-12-27 08:48 CST `qingmeng-gpt:2.8.20`（`sha256:f55bfef1b823afcf075bb7fc2838d8c1f43d830f02e76aa744aa0aeb26763070`），`/version=2.8.20`、healthy；DB 快照 `/root/qingmeng_before_300.sql.gz`（51,205,496B）；备份 tag `qingmeng/qingmeng-gpt:2.8.20-pre-210-20261227-004815`。
+
 ## [2.8.19] 2026-12-27 00:36 — 创意四入口：错误原文、Klong 计费提示与用户隔离（正式版）
 
 ### Changed — 创意四入口快赢（G02/G04/G05）

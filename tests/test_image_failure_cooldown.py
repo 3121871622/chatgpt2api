@@ -43,3 +43,6 @@ def test_note_quota_exhaustion_sets_cooldown(monkeypatch):
     assert account_service.note_image_generation_failure("test-token", "image_quota_exhausted")
     assert account["image_fail_until_ts"] > time.time()
     assert account["last_image_failure"] == "image_quota_exhausted"
+    assert account["quota"] == 0
+    assert account["image_quota_unknown"] is False
+    assert not account_service._is_image_account_available(account)

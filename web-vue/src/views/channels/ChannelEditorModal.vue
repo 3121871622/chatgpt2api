@@ -22,10 +22,11 @@
           </select>
         </FormField>
       </div>
-      <FormField label="支持的模型能力" hint="绘画视频文本按需勾选；这里标识渠道能力，具体模型仍在下方绑定。">
+      <FormField label="支持的模型能力" hint="文本 / 绘画 / 图片编辑 / 视频按需勾选；这里标识渠道能力，具体模型仍在下方绑定。">
         <div class="flex flex-wrap gap-5">
           <Checkbox v-model="form.text">文本</Checkbox>
           <Checkbox v-model="form.image">绘画</Checkbox>
+          <Checkbox v-model="form.image_edit">图片编辑</Checkbox>
           <Checkbox v-model="form.video">视频</Checkbox>
         </div>
       </FormField>
@@ -146,7 +147,7 @@ const pickerQuery = ref('')
 const modelVendors = ref<Record<string, string>>({})
 const vendorFilter = ref('')
 const form = reactive({
-  name: '', protocol: 'openai', text: true, image: false, video: false, base_url: '', api_key: '',
+  name: '', protocol: 'openai', text: true, image: false, image_edit: false, video: false, base_url: '', api_key: '',
   modelsText: '', groups: ['default'] as string[], priority: '100', weight: '1', concurrency_limit: '0', timeout_seconds: '120',
   enabled: true, remark: '',
 })
@@ -219,6 +220,7 @@ function fill(channel: AdminModelChannel | null): void {
   const caps = channel?.capabilities || ['text']
   form.text = caps.includes('text')
   form.image = caps.includes('image')
+  form.image_edit = caps.includes('image_edit')
   form.video = caps.includes('video')
   form.base_url = channel?.base_url || ''
   form.api_key = ''
@@ -333,8 +335,8 @@ async function save(): Promise<void> {
   if (saving.value) return
   if (!form.name.trim()) { error.value = '请填写渠道名称'; return }
   if (!form.groups.length) { error.value = '请至少选择一个渠道分组'; return }
-  const capabilities = [...(form.text ? ['text'] : []), ...(form.image ? ['image'] : []), ...(form.video ? ['video'] : [])]
-  if (capabilities.length === 0) { error.value = '至少选择文本 / 绘画 / 视频一种能力'; return }
+  const capabilities = [...(form.text ? ['text'] : []), ...(form.image ? ['image'] : []), ...(form.image_edit ? ['image_edit'] : []), ...(form.video ? ['video'] : [])]
+  if (capabilities.length === 0) { error.value = '至少选择文本 / 绘画 / 图片编辑 / 视频一种能力'; return }
   const numbers = [form.priority, form.weight, form.concurrency_limit, form.timeout_seconds].map(Number)
   if (numbers.some((n) => !Number.isInteger(n))) { error.value = '优先级、权重、并发和超时必须为整数'; return }
   saving.value = true

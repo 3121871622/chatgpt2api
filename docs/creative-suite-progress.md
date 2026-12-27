@@ -1,4 +1,4 @@
-# 三菜单迁移进度（截至 v2.8.19 · 2026-12-27）
+# 三菜单迁移进度（截至 v2.8.20 · 2026-12-27）
 
 > 完整功能矩阵与最初基线见 [creative-suite-migration-blueprint.md](creative-suite-migration-blueprint.md)。
 > 逐版本详情 / 验证 / 部署哈希见仓库根目录 [CHANGELOG.md](../CHANGELOG.md)（每个版本都有 `### Verification`）。
@@ -75,7 +75,7 @@
 - 每个版本都满足：`tsc` + `npm run build` → Docker 镜像 → 容器 healthy + `/version` → 真实浏览器验证 → 临时用户/会话/审计/计费清理 + `email_verification_required=true` 恢复 → GitHub main + tag → main/tag 两次 GHCR Actions success。
 - 版本递增遵守用户补丁位规则；2.5.9→2.6.0、2.6.9→2.7.0、2.7.2→2.7.3 属进位。
 - 2.5.6 修复站内「更新日志」解析器：2.2.0–2.5.5 被标题后缀跳过的 9 个版本全部补回显示。
-- 当前最新：**2.8.19**（创意四入口错误解析/Klong计费口径/localStorage按用户隔离）。按用户 2026-12-26 新要求，2.7.7–2.8.19 都把多笔未发布改动合并在一次正式版里升版本；后续继续按“功能齐→验收→统一升一次版本”批量节奏。
+- 当前最新：**2.8.20**（创意统一能力目录 P0 + 模型价格同步预览 + 无绘画配额账号文本可用）。按用户 2026-12-26 新要求，2.7.7–2.8.20 都把多笔未发布改动合并在一次正式版里升版本；后续继续按“功能齐→验收→统一升一次版本”批量节奏。
 - 2026-12-26 09:15 CST 回归：`pytest -q` → **1272 passed, 1 skipped**（skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过；此前各版本都有真实 Edge 验证记录。
 - 2026-12-26 12:20 CST 2.8.8 回归：`pytest -q` → **1272 passed, 1 skipped**（118.55s，exit0；skip 为测试环境 console assets 未构建）；`tsc --noEmit`、`npm run build` 通过。
 - 2026-12-26 12:42 CST 2.8.9 回归（含渠道获取模型多协议修复）：`pytest -q` → **1274 passed, 1 skipped**（120.52s，exit0）；新增 OpenAI 裸域名 / Gemini /v1 / NewAPI pricing 回退测试。

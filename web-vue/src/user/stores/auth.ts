@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia'
 import { computed, ref } from 'vue'
 import { authApi, errorMessage, isUnauthorizedError, profileApi, setCsrfToken } from '../api'
+import { resetCreativeCatalog } from '../composables/useCreativeCatalog'
 import { purgeCreativeStorageForUser } from '../creativeStorage'
 import type { AuthConfig, AuthSessionPayload, CaptchaPayload, PortalUser } from '../types'
 import { getPasskeyAssertion } from '../webauthn'
@@ -63,6 +64,7 @@ export const useUserAuthStore = defineStore('userAuth', () => {
     // Creative caches are scoped per user; drop the signing-out user's copy so
     // an explicit logout leaves no previous-account data behind.
     if (user.value?.id) purgeCreativeStorageForUser(user.value.id)
+    resetCreativeCatalog()
     user.value = null
     setCsrf('')
     checked.value = true

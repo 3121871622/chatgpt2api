@@ -55,10 +55,12 @@
               <ProviderIcon :icon="m.vendor_icon" :name="m.vendor || m.display_name || m.model" :size="20" />
               <span class="up-createmodel__name">{{ m.display_name || m.model }}</span>
             </span>
-            <span class="up-createmodel__price">{{ m.effective_price_cents === 0 ? '免费' : `${formatMoney(m.effective_price_cents ?? m.price_cents)} / ${m.unit === 'image' ? '张' : m.unit}` }}</span>
+            <span class="up-createmodel__price">{{ priceText(m) }}</span>
           </button>
         </div>
-        <p v-else-if="modelsLoaded" class="up-field__hint">当前分组暂无可用图像模型，请联系管理员在模型价格中启用图像模型。</p>
+        <p v-else-if="modelsLoading" class="up-field__hint">正在读取当前操作可用的图像模型…</p>
+        <p v-else-if="modelsError" class="up-field__hint">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></p>
+        <p v-else-if="modelsLoaded" class="up-field__hint">{{ modelsEmptyMessage }}</p>
 
         <details class="up-createadvanced">
           <summary>更多设置</summary>
@@ -93,7 +95,7 @@
 
         <div class="up-createform__footer">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-          <button type="button" class="up-btn up-btn--primary up-createform__submit" :disabled="generating || !prompt.trim() || !model || (isEdit && !referenceFiles.length)" :title="isEdit && !referenceFiles.length ? '请先上传参考图' : ''" @click="generate">
+          <button type="button" class="up-btn up-btn--primary up-createform__submit" :disabled="generating || !prompt.trim() || !modelAvailable || (isEdit && !referenceFiles.length)" :title="isEdit && !referenceFiles.length ? '请先上传参考图' : ''" @click="generate">
             <UiIcon :name="generating ? 'loader' : 'sparkles'" :size="16" />{{ generating ? '正在生成…' : '生成' }}
           </button>
         </div>
@@ -134,10 +136,11 @@ import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
-import { formatMoney } from '../format'
+import { errorMessage, workshopApi } from '../api'
+import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { priceText } from '../format'
 import { toastError, toastSuccess } from '../toast'
-import type { PriceItem, WorkshopItem } from '../types'
+import type { CreativeOperation, WorkshopItem } from '../types'
 
 const route = useRoute()
 const fromId = computed(() => String(route.query.from || '').trim())
@@ -149,8 +152,6 @@ const model = ref('')
 const size = ref('')
 const count = ref(1)
 const quality = ref('auto')
-const imageModels = ref<PriceItem[]>([])
-const modelsLoaded = ref(false)
 const generating = ref(false)
 const generateError = ref('')
 const resultImages = ref<{ url: string }[]>([])
@@ -158,6 +159,19 @@ const resultMeta = ref('')
 const referenceFiles = ref<File[]>([])
 const referencePreviews = ref<string[]>([])
 const isEdit = computed(() => fromItem.value?.image_mode === 'edit' || fromItem.value?.params?.image_mode === 'edit')
+const modelsOperation = computed<CreativeOperation>(() => (isEdit.value ? 'image.edit' : 'image.generate'))
+const {
+  items: imageModels,
+  loading: modelsLoading,
+  error: modelsError,
+  loaded: modelsLoaded,
+  emptyMessage: modelsEmptyMessage,
+  reload: reloadModels,
+  ensureLoaded: ensureModelsLoaded,
+} = useCreativeCatalog(modelsOperation, model, { autoLoad: false })
+const modelAvailable = computed(
+  () => !!model.value && imageModels.value.some((item) => item.model === model.value),
+)
 
 function revokeReferencePreviews(): void {
   for (const url of referencePreviews.value) URL.revokeObjectURL(url)
@@ -187,18 +201,6 @@ function removeReference(index: number): void {
   syncReferencePreviews()
 }
 
-async function loadModels(): Promise<void> {
-  try {
-    const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((item) => item.kind === 'image')
-    if (!model.value && imageModels.value.length) model.value = imageModels.value[0].model
-  } catch (err) {
-    generateError.value = errorMessage(err, '模型列表加载失败')
-  } finally {
-    modelsLoaded.value = true
-  }
-}
-
 async function loadFrom(): Promise<void> {
   if (!fromId.value) return
   try {
@@ -221,7 +223,7 @@ async function generate(): Promise<void> {
   if (generating.value) return
   const text = prompt.value.trim()
   if (!text) { toastError('请先输入提示词'); return }
-  if (!model.value) { toastError('当前没有可用图像模型'); return }
+  if (!modelAvailable.value) { toastError(modelsEmptyMessage.value || '当前没有可用图像模型'); return }
   if (isEdit.value && !referenceFiles.value.length) { toastError('这是图片编辑作品，请先上传参考图'); return }
   generating.value = true
   generateError.value = ''
@@ -254,8 +256,8 @@ async function generate(): Promise<void> {
 }
 
 onMounted(async () => {
-  await Promise.all([loadModels(), loadFrom()])
-  if (!model.value && imageModels.value.length) model.value = imageModels.value[0].model
+  await loadFrom()
+  await ensureModelsLoaded()
 })
 onBeforeUnmount(revokeReferencePreviews)
 </script>

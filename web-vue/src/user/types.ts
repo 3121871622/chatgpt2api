@@ -258,6 +258,26 @@ export interface PriceItem {
   health?: ModelHealthStats
 }
 
+export type CreativeOperation = 'chat.complete' | 'image.generate' | 'image.edit'
+
+/** One callable item returned by `GET /api/user/creative/catalog`. */
+export interface CreativeCatalogItem extends PriceItem {
+  operations: CreativeOperation[]
+  callable: boolean
+  unavailable_reason: string | null
+  channel_count?: number
+  sort_order?: number
+}
+
+export interface CreativeCatalogResponse {
+  operation: CreativeOperation
+  group_id?: number | null
+  group_code?: string
+  revision?: string
+  items: CreativeCatalogItem[]
+  empty_reason?: string | null
+}
+
 export interface PricingGroup {
   id: number
   code: string

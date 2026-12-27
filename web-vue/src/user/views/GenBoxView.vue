@@ -12,7 +12,7 @@
     </PageHead>
 
     <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert">
-      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div>
+      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div>
     </div>
 
     <section class="up-card up-genbox__setup">
@@ -22,10 +22,12 @@
       </div>
       <div class="up-genbox__prompthead">
         <label for="genbox-prompt" class="up-label">提示词 <span class="up-required">*</span></label>
-        <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim()" @click="enhancePrompt">
+        <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim() || !chatModelAvailable" @click="enhancePrompt">
           <UiIcon :name="assistBusy ? 'loader' : 'sparkles'" :size="14" />{{ assistBusy ? '优化中…' : '让助手优化提示词' }}
         </button>
       </div>
+      <p v-if="chatModelsLoading && !chatModels.length" class="up-field__hint">正在读取可用文本模型…</p>
+      <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
       <textarea id="genbox-prompt" v-model="prompt" class="up-textarea up-genbox__prompt" rows="4" maxlength="50000" placeholder="输入同一段提示词，例如：清晨海边的玻璃小屋，暖色阳光，电影感，超清细节"></textarea>
       <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 最多同时对比 4 个模型</p>
       <div class="up-genbox__models" role="group" aria-label="选择对比模型">
@@ -36,8 +38,8 @@
           <UiIcon v-if="isSelected(m.model)" name="check" :size="15" />
         </button>
       </div>
-      <p v-if="!modelsLoaded" class="up-field__hint">正在读取可用图像模型…</p>
-      <p v-else-if="!imageModels.length" class="up-field__hint">当前分组暂无可用图像模型。</p>
+      <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取可用图像模型…</p>
+      <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
       <details class="up-genbox__advanced">
         <summary>更多设置</summary>
         <div class="up-genbox__advgrid">
@@ -88,15 +90,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
+import { errorMessage, workshopApi } from '../api'
+import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
-import type { PriceItem } from '../types'
 
 type CompareRun = { model: string; prompt: string; status: 'running' | 'done' | 'error'; images: string[]; error: string; ms: number }
 const MAX_COMPARE = 4
@@ -104,15 +106,47 @@ const prompt = ref('')
 const size = ref('')
 const count = ref(1)
 const quality = ref('auto')
-const chatModel = ref('gpt-6')
+const chatModel = ref('')
 const assistBusy = ref(false)
-const imageModels = ref<PriceItem[]>([])
 const selected = ref<string[]>([])
-const modelsLoaded = ref(false)
-const modelsError = ref('')
 const error = ref('')
 const runs = ref<CompareRun[]>([])
 const running = computed(() => runs.value.some((run) => run.status === 'running'))
+const {
+  items: imageModels,
+  loading: imageModelsLoading,
+  error: imageModelsError,
+  loaded: imageModelsLoaded,
+  emptyMessage: imageModelsEmptyMessage,
+  reload: reloadImageModels,
+} = useCreativeCatalog('image.generate')
+const {
+  items: chatModels,
+  loading: chatModelsLoading,
+  error: chatModelsError,
+  loaded: chatModelsLoaded,
+  emptyMessage: chatModelsEmptyMessage,
+  reload: reloadChatModels,
+} = useCreativeCatalog('chat.complete', chatModel)
+const modelsError = computed(() => imageModelsError.value || chatModelsError.value || '')
+const chatModelAvailable = computed(
+  () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
+)
+function reloadModels(): void {
+  void reloadImageModels()
+  void reloadChatModels()
+}
+watch(
+  imageModels,
+  (list) => {
+    const allowed = new Set(list.map((item) => item.model))
+    selected.value = selected.value.filter((model) => allowed.has(model))
+    if (!selected.value.length && list.length) {
+      selected.value = list.slice(0, Math.min(2, list.length)).map((item) => item.model)
+    }
+  },
+  { immediate: true },
+)
 const byModel = computed(() => Object.fromEntries(imageModels.value.map((item) => [item.model, item])))
 
 function isSelected(model: string): boolean { return selected.value.includes(model) }
@@ -150,7 +184,11 @@ async function runCompare(): Promise<void> {
   if (running.value) return
   const text = prompt.value.trim()
   if (!text) { error.value = '请输入提示词'; return }
+  if (!imageModels.value.length) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
   if (!selected.value.length) { error.value = '请至少选择一个模型'; return }
+  if (!selected.value.every((model) => imageModels.value.some((item) => item.model === model))) {
+    error.value = '所选模型当前不可用，请重新选择模型'; return
+  }
   error.value = ''
   runs.value = selected.value.map((model) => ({ model, prompt: text, status: 'running', images: [], error: '', ms: 0 }))
   await Promise.all(runs.value.map((run) => runOne(run, text)))
@@ -158,6 +196,11 @@ async function runCompare(): Promise<void> {
 
 async function rerun(run: CompareRun): Promise<void> {
   if (running.value || !prompt.value.trim()) return
+  if (!imageModels.value.some((item) => item.model === run.model)) {
+    run.status = 'error'
+    run.error = '该模型当前不可用于图像生成，请重新选择模型后再对比'
+    return
+  }
   await runOne(run, prompt.value.trim())
 }
 
@@ -173,6 +216,10 @@ function saveRun(run: CompareRun): void {
 async function enhancePrompt(): Promise<void> {
   const text = prompt.value.trim()
   if (!text || assistBusy.value) return
+  if (!chatModelAvailable.value) {
+    error.value = chatModelsEmptyMessage.value || '当前没有可用文本模型'
+    return
+  }
   if (text.length > 4000) { error.value = '提示词超过 4000 字符，请缩短后再让助手优化'; return }
   assistBusy.value = true
   error.value = ''
@@ -184,18 +231,6 @@ async function enhancePrompt(): Promise<void> {
   finally { assistBusy.value = false }
 }
 
-onMounted(async () => {
-  try {
-    const result = await billingApi.pricing()
-    const all = result.items || []
-    imageModels.value = all.filter((item) => item.kind === 'image')
-    chatModel.value = all.find((item) => item.kind !== 'image' && item.kind !== 'video' && item.model !== 'auto')?.model || 'gpt-6'
-    if (imageModels.value.length) selected.value = imageModels.value.slice(0, Math.min(2, imageModels.value.length)).map((item) => item.model)
-    modelsLoaded.value = true
-  } catch (err) {
-    modelsError.value = errorMessage(err, '模型列表加载失败，请稍后重试')
-  }
-})
 </script>
 
 <style scoped>

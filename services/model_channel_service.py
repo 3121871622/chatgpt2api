@@ -35,7 +35,7 @@ PROTOCOLS: dict[str, dict[str, str]] = {
     "official": {"label": "官方号池（本地模型）", "base": ""},
     "custom": {"label": "自定义协议", "base": ""},
 }
-CAPABILITIES = ("text", "image", "video")
+CAPABILITIES = ("text", "image", "image_edit", "video")
 
 
 class ChannelError(ValueError):
@@ -200,10 +200,28 @@ class ModelChannelService:
         )
 
         with portal.user_portal_service.Session() as db:
-            existing = db.execute(
+            existing_rows = db.execute(
                 select(ModelChannelModel).where(ModelChannelModel.protocol == "official")
-            ).scalars().first()
-            if existing is not None:
+            ).scalars().all()
+            if existing_rows:
+                # Idempotent capability backfill: 2.8.17 created the official
+                # channel with only text,image.  Editing the built-in pool is
+                # not a reason to rebuild the channel (its id is stable and
+                # referenced by admins/tests).
+                required = ("text", "image", "image_edit")
+                changed = False
+                for row in existing_rows:
+                    caps = [item.strip() for item in str(row.capabilities or "").split(",") if item.strip()]
+                    missing = [cap for cap in required if cap not in caps]
+                    if missing:
+                        row.capabilities = ",".join([*caps, *missing])
+                        row.updated_at = beijing_now_str()
+                        changed = True
+                if changed:
+                    db.commit()
+                    for row in existing_rows:
+                        db.refresh(row)
+                existing = existing_rows[0]
                 groups = _groups_by_channel(db, [int(existing.id)]).get(int(existing.id))
                 return self._dict(existing, groups)
 
@@ -239,7 +257,7 @@ class ModelChannelService:
             row = ModelChannelModel(
                 name="官方渠道",
                 protocol="official",
-                capabilities="text,image",
+                capabilities="text,image,image_edit",
                 base_url="",
                 models_json=json.dumps(local_models, ensure_ascii=False),
                 priority=10,

@@ -9,7 +9,7 @@
     </PageHead>
 
     <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
-      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ pageError }}</div>
+      <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ pageError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div>
     </div>
 
     <div v-if="projects.length" class="up-canvasprojects" aria-label="画布项目">
@@ -50,7 +50,8 @@
               <small>{{ priceText(m) }}</small>
             </button>
           </div>
-          <p v-else-if="modelsLoaded" class="up-field__hint">当前分组暂无可用图像模型。</p>
+          <p v-else-if="imageModelsLoading" class="up-field__hint">正在读取当前操作可用的图像模型…</p>
+          <p v-else-if="imageModelsLoaded && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
 
           <details class="up-studio__advanced">
             <summary>更多设置</summary>
@@ -77,7 +78,7 @@
           </details>
           <div class="up-studio__composerfoot">
             <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-            <button type="button" class="up-btn up-btn--primary" :disabled="!newPrompt.trim() || !newModel || creating" @click="createRound">
+            <button type="button" class="up-btn up-btn--primary" :disabled="!newPrompt.trim() || !newModelAvailable || creating" @click="createRound">
               <UiIcon :name="creating ? 'loader' : 'sparkles'" :size="16" />{{ creating ? '正在生成…' : '生成新节点' }}
             </button>
           </div>
@@ -196,6 +197,8 @@
             <option v-for="m in chatModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option>
           </select>
         </label>
+        <p v-if="chatModelsLoading && !chatModels.length" class="up-field__hint">正在读取可用文本模型…</p>
+        <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
         <p v-if="assistantPriceHint" class="up-field__hint">{{ assistantPriceHint }}</p>
         <div v-if="chat.length" class="up-assistant__log">
           <div v-for="m in chat" :key="m.id" class="up-assistant__msg" :class="`is-${m.role}`">
@@ -204,7 +207,7 @@
             <pre v-if="m.prompt" class="up-assistant__prompt">{{ m.prompt }}</pre>
             <div v-if="m.prompt" class="up-assistant__actions">
               <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="applyAssistantPrompt(m.prompt)">带入画布</button>
-              <button type="button" class="up-btn up-btn--sm" :disabled="!newModel" @click="generateFromAssistant(m.prompt)">直接生成</button>
+              <button type="button" class="up-btn up-btn--sm" :disabled="!newModelAvailable" @click="generateFromAssistant(m.prompt)">直接生成</button>
             </div>
           </div>
         </div>
@@ -213,7 +216,7 @@
         <form class="up-assistant__form" @submit.prevent="askAssistant">
           <label for="studio-assistant">告诉助手你想画什么</label>
           <textarea id="studio-assistant" v-model="assistantText" class="up-textarea" rows="3" maxlength="4000" placeholder="描述想法，或说要怎么修改已有画面"></textarea>
-          <button type="submit" class="up-btn up-btn--primary" :disabled="assistantBusy || !assistantText.trim() || !chatModel"><UiIcon :name="assistantBusy ? 'loader' : 'sparkles'" :size="15" />{{ assistantBusy ? '思考中…' : '问助手' }}</button>
+          <button type="submit" class="up-btn up-btn--primary" :disabled="assistantBusy || !assistantText.trim() || !chatModelAvailable"><UiIcon :name="assistantBusy ? 'loader' : 'sparkles'" :size="15" />{{ assistantBusy ? '思考中…' : '问助手' }}</button>
         </form>
       </aside>
     </div>
@@ -226,13 +229,14 @@ import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
+import { errorMessage, workshopApi } from '../api'
+import { creativeCatalogEmptyMessage, ensureCreativeCatalog, useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { priceIsFree, priceText } from '../format'
 import { addGenBoxLibrary, listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
 import { useUserAuthStore } from '../stores/auth'
 import { toastError, toastSuccess } from '../toast'
-import type { PriceItem } from '../types'
+import type { CreativeOperation } from '../types'
 
 type RoundStatus = 'running' | 'done' | 'error'
 type CanvasRound = {
@@ -262,13 +266,9 @@ const PROJECTS_KEY = 'qm_workshop_canvas_projects_v1'
 const ACTIVE_PROJECT_KEY = 'qm_workshop_canvas_active_project_v1'
 const auth = useUserAuthStore()
 const route = useRoute()
-const pageError = ref('')
 const rounds = ref<CanvasRound[]>([])
 const chat = ref<ChatItem[]>([])
 const notes = ref<CanvasNote[]>([])
-const imageModels = ref<PriceItem[]>([])
-const chatModels = ref<PriceItem[]>([])
-const modelsLoaded = ref(false)
 const newPrompt = ref('')
 const newModel = ref('')
 const newSize = ref('')
@@ -281,6 +281,36 @@ const assistantText = ref('')
 const assistantError = ref('')
 const assistantBusy = ref(false)
 const chatModel = ref('')
+const imageOperation = computed<CreativeOperation>(() => (referenceUrl.value ? 'image.edit' : 'image.generate'))
+const {
+  items: imageModels,
+  loading: imageModelsLoading,
+  error: imageModelsError,
+  loaded: imageModelsLoaded,
+  emptyMessage: imageModelsEmptyMessage,
+  reload: reloadImageModels,
+  ensureLoaded: ensureImageModels,
+} = useCreativeCatalog(imageOperation, newModel)
+const {
+  items: chatModels,
+  loading: chatModelsLoading,
+  error: chatModelsError,
+  loaded: chatModelsLoaded,
+  emptyMessage: chatModelsEmptyMessage,
+  reload: reloadChatModels,
+  ensureLoaded: ensureChatModels,
+} = useCreativeCatalog('chat.complete', chatModel)
+const pageError = computed(() => imageModelsError.value || chatModelsError.value || '')
+const newModelAvailable = computed(
+  () => !!newModel.value && imageModels.value.some((model) => model.model === newModel.value),
+)
+const chatModelAvailable = computed(
+  () => !!chatModel.value && chatModels.value.some((model) => model.model === chatModel.value),
+)
+function reloadModels(): void {
+  void reloadImageModels()
+  void reloadChatModels()
+}
 const activeChatModel = computed(() => chatModels.value.find((m) => m.model === chatModel.value) || null)
 const assistantPriceHint = computed(() => {
   const model = activeChatModel.value
@@ -564,19 +594,6 @@ function deleteProject(): void {
   void nextTick(syncViewport)
 }
 
-async function loadModels(): Promise<void> {
-  try {
-    const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((m) => m.kind === 'image')
-    chatModels.value = (result.items || []).filter((m) => m.kind !== 'image' && m.kind !== 'video')
-    if (!newModel.value && imageModels.value.length) newModel.value = imageModels.value[0].model
-    if (!chatModel.value) chatModel.value = chatModels.value.find((m) => m.model !== 'auto')?.model || chatModels.value[0]?.model || 'gpt-6'
-    modelsLoaded.value = true
-  } catch (err) {
-    pageError.value = errorMessage(err, '模型列表加载失败，请稍后重试')
-  }
-}
-
 async function loadFromQuery(): Promise<void> {
   const from = String(route.query.from || '').trim()
   if (!from) return
@@ -599,6 +616,16 @@ function makeRound(prompt: string, refUrl = ''): CanvasRound {
 }
 
 async function runRound(round: CanvasRound): Promise<void> {
+  const operation: CreativeOperation = round.refUrl ? 'image.edit' : 'image.generate'
+  const callable = await ensureCreativeCatalog(operation)
+  if (!callable.some((item) => item.model === round.model)) {
+    round.status = 'error'
+    round.error = callable.length
+      ? '该节点使用的模型当前不支持此操作，请更换模型后重新生成。'
+      : creativeCatalogEmptyMessage(operation)
+    toastError(round.error)
+    return
+  }
   round.status = 'running'
   round.error = ''
   await nextTick()
@@ -625,7 +652,7 @@ async function createRound(): Promise<void> {
   if (creating.value) return
   const prompt = newPrompt.value.trim()
   if (!prompt) { toastError('请先输入提示词'); return }
-  if (!newModel.value) { toastError('当前没有可用图像模型'); return }
+  if (!newModelAvailable.value) { toastError(imageModelsEmptyMessage.value || '当前没有可用图像模型'); return }
   creating.value = true
   const round = makeRound(prompt, referenceUrl.value)
   rounds.value.push(round)
@@ -1082,7 +1109,11 @@ async function generateFromAssistant(prompt: string): Promise<void> {
 
 async function askAssistant(): Promise<void> {
   const message = assistantText.value.trim()
-  if (!message || assistantBusy.value || !chatModel.value) return
+  if (!message || assistantBusy.value) return
+  if (!chatModelAvailable.value) {
+    assistantError.value = chatModelsEmptyMessage.value || '当前没有可用文本模型，请稍后重试'
+    return
+  }
   const history = chat.value.slice(-8).map((m) => ({
     role: m.role,
     content: m.role === 'assistant' && m.prompt
@@ -1129,7 +1160,7 @@ onMounted(async () => {
   restoreProjects()
   initHistory()
   window.addEventListener('keydown', onHistoryKey)
-  await loadModels()
+  await Promise.all([ensureImageModels(), ensureChatModels()])
   await loadFromQuery()
   try {
     const prefill = sessionStorage.getItem('qm_canvas_prefill')

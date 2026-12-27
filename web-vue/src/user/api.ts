@@ -6,6 +6,8 @@ import type {
   AuthSessionPayload,
   CaptchaPayload,
   CheckinStatus,
+  CreativeCatalogResponse,
+  CreativeOperation,
   LedgerItem,
   ListResult,
   LoginSession,
@@ -168,6 +170,15 @@ export const profileApi = {
 
 export const referralApi = {
   center: () => request<ReferralCenter>({ url: '/api/user/referral', method: 'GET' }),
+}
+
+export const creativeApi = {
+  catalog: (operation: CreativeOperation) =>
+    request<CreativeCatalogResponse>({
+      url: '/api/user/creative/catalog',
+      method: 'GET',
+      params: { operation },
+    }),
 }
 
 export const workshopApi = {

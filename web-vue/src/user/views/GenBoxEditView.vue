@@ -11,7 +11,7 @@
       上传一张底图，描述要怎么改；生成后保留「原图 / 结果」并排版本。可打开「编号批注」在图上点选修改位置。箭头/矩形等绘图批注、扩图、抠图继续迁入本菜单。
     </PageHead>
 
-    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div></div>
+    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div></div>
 
     <div class="up-genboxedit__grid">
       <section class="up-card up-genboxedit__form">
@@ -59,10 +59,12 @@
         </div>
         <div class="up-genboxedit__prompthead">
           <label for="genbox-edit-prompt" class="up-label">修改要求 <span class="up-required">*</span></label>
-          <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim()" @click="enhancePrompt">
+          <button type="button" class="up-btn up-btn--sm" :disabled="assistBusy || !prompt.trim() || !chatModelAvailable" @click="enhancePrompt">
             <UiIcon :name="assistBusy ? 'loader' : 'sparkles'" :size="14" />{{ assistBusy ? '优化中…' : '让助手优化修改要求' }}
           </button>
         </div>
+        <p v-if="chatModelsLoading && !chatModels.length" class="up-field__hint">正在读取可用文本模型…</p>
+        <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
         <textarea id="genbox-edit-prompt" v-model="prompt" class="up-textarea" rows="4" maxlength="50000" placeholder="例如：把背景换成黄昏的海边，保留人物和构图不变"></textarea>
         <div class="up-genboxedit__controls">
           <label>模型
@@ -72,9 +74,11 @@
             <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
           </label>
         </div>
+        <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取支持图片编辑的模型…</p>
+        <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <div class="up-genboxedit__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费；助手优化按文本模型 token 计费。</span>
-          <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !model || (!sourceFile && !sourceUrl)" @click="generate">
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !modelAvailable || (!sourceFile && !sourceUrl)" @click="generate">
             <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在改图…' : '生成改图' }}
           </button>
         </div>
@@ -114,11 +118,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
+import { errorMessage, workshopApi } from '../api'
+import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
-import type { PriceItem } from '../types'
 
 const route = useRoute()
 
@@ -131,13 +135,38 @@ const drawTools: { id: DrawTool; label: string }[] = [
   { id: 'pin', label: '编号' }, { id: 'rect', label: '矩形' }, { id: 'ellipse', label: '椭圆' },
   { id: 'arrow', label: '箭头' }, { id: 'brush', label: '画笔' },
 ]
-const imageModels = ref<PriceItem[]>([])
-const modelsError = ref('')
 const model = ref('')
 const prompt = ref('')
 const quality = ref('auto')
-const chatModel = ref('gpt-6')
+const chatModel = ref('')
 const assistBusy = ref(false)
+const {
+  items: imageModels,
+  loading: imageModelsLoading,
+  error: imageModelsError,
+  loaded: imageModelsLoaded,
+  emptyMessage: imageModelsEmptyMessage,
+  reload: reloadImageModels,
+} = useCreativeCatalog('image.edit', model)
+const {
+  items: chatModels,
+  loading: chatModelsLoading,
+  error: chatModelsError,
+  loaded: chatModelsLoaded,
+  emptyMessage: chatModelsEmptyMessage,
+  reload: reloadChatModels,
+} = useCreativeCatalog('chat.complete', chatModel)
+const modelsError = computed(() => imageModelsError.value || chatModelsError.value || '')
+const modelAvailable = computed(
+  () => !!model.value && imageModels.value.some((item) => item.model === model.value),
+)
+const chatModelAvailable = computed(
+  () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
+)
+function reloadModels(): void {
+  void reloadImageModels()
+  void reloadChatModels()
+}
 const sourceFile = ref<File | null>(null)
 const sourceUrl = ref('')
 const sourcePreview = ref('')
@@ -404,7 +433,7 @@ async function generate(): Promise<void> {
   if (running.value) return
   const text = prompt.value.trim()
   if (!text) { error.value = '请输入修改要求'; return }
-  if (!model.value) { error.value = '当前没有可用图像模型'; return }
+  if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
   if (!sourceFile.value && !sourceUrl.value) { error.value = '请先选择底图'; return }
   const before = sourceFile.value ? (sourceObjectUrl.value || normalizedSource()) : normalizedSource()
   running.value = true
@@ -459,6 +488,10 @@ function saveLatest(): void {
 async function enhancePrompt(): Promise<void> {
   const text = prompt.value.trim()
   if (!text || assistBusy.value) return
+  if (!chatModelAvailable.value) {
+    error.value = chatModelsEmptyMessage.value || '当前没有可用文本模型'
+    return
+  }
   if (text.length > 4000) { error.value = '修改要求超过 4000 字符，请缩短后再让助手优化'; return }
   assistBusy.value = true
   error.value = ''
@@ -471,15 +504,8 @@ async function enhancePrompt(): Promise<void> {
 }
 
 watch([annotations, shapes], scheduleMarkHistory, { deep: true })
-onMounted(async () => {
+onMounted(() => {
   initMarkHistory()
-  try {
-    const result = await billingApi.pricing()
-    const all = result.items || []
-    imageModels.value = all.filter((m) => m.kind === 'image')
-    chatModel.value = all.find((m) => m.kind !== 'image' && m.kind !== 'video' && m.model !== 'auto')?.model || 'gpt-6'
-    model.value = imageModels.value[0]?.model || ''
-  } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
   const from = String(route.query.from || '').trim()
   if (from) {
     useAsSource(from)

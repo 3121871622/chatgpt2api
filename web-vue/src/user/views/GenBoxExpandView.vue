@@ -9,7 +9,7 @@
       选择底图与扩展方向，先在本地生成「带扩展区域」的画布，再交给图片编辑模型把新区域自然补全；中心原图保持不变。
     </PageHead>
 
-    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }}</div></div>
+    <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadImageModels">重试</button></div></div>
 
     <div class="up-genboxexpand__grid">
       <section class="up-card up-genboxexpand__form">
@@ -38,9 +38,11 @@
           <label>模型 <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option></select></label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
         </div>
+        <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取支持图片编辑的模型…</p>
+        <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <div class="up-genboxexpand__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-          <button type="button" class="up-btn up-btn--primary" :disabled="running || !expandedFile || !model" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || !expandedFile || !modelAvailable" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
         </div>
         <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
       </section>
@@ -66,17 +68,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { billingApi, errorMessage, workshopApi } from '../api'
+import { errorMessage, workshopApi } from '../api'
+import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
-import type { PriceItem } from '../types'
 
-const imageModels = ref<PriceItem[]>([])
-const modelsError = ref('')
 const model = ref('')
 const quality = ref('auto')
 const direction = ref<'all' | 'horizontal' | 'vertical'>('all')
@@ -96,6 +96,18 @@ const running = ref(false)
 const error = ref('')
 let sourceObjectUrl = ''
 let previewObjectUrl = ''
+const {
+  items: imageModels,
+  loading: imageModelsLoading,
+  error: imageModelsError,
+  loaded: imageModelsLoaded,
+  emptyMessage: imageModelsEmptyMessage,
+  reload: reloadImageModels,
+} = useCreativeCatalog('image.edit', model)
+const modelsError = computed(() => imageModelsError.value || '')
+const modelAvailable = computed(
+  () => !!model.value && imageModels.value.some((item) => item.model === model.value),
+)
 
 const targetSize = computed(() => {
   if (!sourceWidth.value || !sourceHeight.value) return { width: 0, height: 0 }
@@ -177,7 +189,8 @@ async function pickFile(event: Event): Promise<void> {
 watch([direction, percent], () => { void refreshExpanded() })
 
 async function generate(): Promise<void> {
-  if (running.value || !expandedFile.value || !model.value) return
+  if (running.value || !expandedFile.value) return
+  if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
   running.value = true
   error.value = ''
   resultUrl.value = ''
@@ -204,13 +217,6 @@ function saveResult(): void {
   toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
 }
 
-onMounted(async () => {
-  try {
-    const result = await billingApi.pricing()
-    imageModels.value = (result.items || []).filter((item) => item.kind === 'image')
-    model.value = imageModels.value[0]?.model || ''
-  } catch (err) { modelsError.value = errorMessage(err, '模型列表加载失败') }
-})
 onBeforeUnmount(() => {
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)

@@ -1732,6 +1732,13 @@ class AccountService:
         return account.get("status") == "正常" and int(account.get("quota") or 0) > 0
 
     @classmethod
+    def _image_quota_confirmed_for_dispatch(cls, account: dict) -> bool:
+        """Whether this account has confirmed image capacity, not merely unknown quota."""
+        if cls._is_unlimited_image_quota_account(account):
+            return True
+        return not bool(account.get("image_quota_unknown")) and int(account.get("quota") or 0) > 0
+
+    @classmethod
     def _is_unlimited_image_quota_account(cls, account: dict) -> bool:
         if not isinstance(account, dict) or not bool(account.get("image_quota_unknown")):
             return False
@@ -1753,6 +1760,11 @@ class AccountService:
         if str(account.get("last_remote_check_result") or "").strip().lower() != "ok":
             return False
         if not cls._is_image_account_available(account):
+            return False
+        if not cls._image_quota_confirmed_for_dispatch(account):
+            # A recent /me success that did not confirm positive image quota is
+            # not proof of image capacity. Require a full remote check instead
+            # of handing an unknown-quota account straight to image dispatch.
             return False
         stamp = str(account.get("last_remote_checked_at") or "").strip()
         if not stamp:
@@ -1941,7 +1953,7 @@ class AccountService:
             normalized["quota"] = derived_quota
         normalized["quota"] = self._quota_value(normalized.get("quota"), 0)
         has_explicit_quota_state = self._has_value(normalized.get("image_quota_unknown"))
-        if derived_unknown is not None and not has_explicit_quota_state:
+        if derived_unknown is not None:
             normalized["image_quota_unknown"] = derived_unknown
         elif not has_explicit_quota_state:
             normalized["image_quota_unknown"] = True
@@ -1953,7 +1965,11 @@ class AccountService:
                 and not normalized["image_quota_unknown"]
             )
         )
-        if normalized["status"] == "正常" and (not has_confirmed_quota or normalized["quota"] == 0):
+        # A confirmed zero (limits_progress included image_gen with remaining=0)
+        # stays "known zero": it is image-ineligible but remains text-eligible.
+        # Only truly unknown quota is marked unknown; unknown is handled as
+        # text-only by _is_image_account_available unless Pro/Prolite unlimited.
+        if normalized["status"] == "正常" and not has_confirmed_quota:
             normalized["image_quota_unknown"] = True
         elif normalized["status"] == "限流":
             normalized["quota"] = 0
@@ -3107,6 +3123,10 @@ class AccountService:
             # account only burns an attempt: measured 1.9.30 traffic had ~11%
             # auth_invalid (401 token_revoked) and those were all
             # refresh-token-invalid accounts waiting to be culled.
+            return False
+        if not self._is_image_account_available(account):
+            return False
+        if not self._image_quota_confirmed_for_dispatch(account):
             return False
         return (
             self._account_matches_plan_type(account, plan_type)
@@ -4304,6 +4324,7 @@ class AccountService:
                 attempted_tokens.add(resolved)
             if (
                     self._is_image_account_available(account or {})
+                    and self._image_quota_confirmed_for_dispatch(account or {})
                     and self._account_matches_plan_type(account or {}, plan_type)
                     and self._account_matches_any_plan_type(account or {}, plan_types)
                     and self._account_matches_source_type(account or {}, source_type)
@@ -5207,12 +5228,17 @@ class AccountService:
             token = str(item.get("access_token") or "").strip()
             if not token or item.get("status") != "正常":
                 continue
-            if bool(item.get("image_quota_unknown")):
+            if self._is_unlimited_image_quota_account(item):
                 continue
-            try:
-                quota = int(item.get("quota") or 0)
-            except (TypeError, ValueError):
+            if bool(item.get("image_quota_unknown")):
+                # Unknown quota is text-only for image selection now. Probe it
+                # periodically so an account whose quota reset becomes usable again.
                 quota = 0
+            else:
+                try:
+                    quota = int(item.get("quota") or 0)
+                except (TypeError, ValueError):
+                    quota = 0
             if quota > 0:
                 continue
             stamp = str(item.get("last_remote_checked_at") or "").strip()
@@ -5306,6 +5332,11 @@ class AccountService:
             if account is None:
                 return False
             account["last_image_failure"] = normalized
+            if normalized == "image_quota_exhausted":
+                # This failure is explicit quota evidence: keep the account for
+                # text, but remove it from image selection until quota recovers.
+                account["quota"] = 0
+                account["image_quota_unknown"] = False
             account["image_fail_until_ts"] = time.time() + max(60, int(cooldown_seconds))
             self._store_version = int(getattr(self, "_store_version", 0)) + 1
             try:
