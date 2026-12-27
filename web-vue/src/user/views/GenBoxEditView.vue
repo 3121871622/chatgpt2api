@@ -66,6 +66,7 @@
         <p v-if="chatModelsLoading && !chatModels.length" class="up-field__hint">正在读取可用文本模型…</p>
         <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
         <textarea id="genbox-edit-prompt" v-model="prompt" class="up-textarea" rows="4" maxlength="50000" placeholder="例如：把背景换成黄昏的海边，保留人物和构图不变"></textarea>
+        <CreativeGroupSelect />
         <div class="up-genboxedit__controls">
           <label>模型
             <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option></select>
@@ -116,6 +117,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'

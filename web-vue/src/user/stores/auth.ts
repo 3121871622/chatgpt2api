@@ -64,7 +64,9 @@ export const useUserAuthStore = defineStore('userAuth', () => {
     // Creative caches are scoped per user; drop the signing-out user's copy so
     // an explicit logout leaves no previous-account data behind.
     if (user.value?.id) purgeCreativeStorageForUser(user.value.id)
-    resetCreativeCatalog()
+    // Logout / 401: drop cached rows but do not kick off another catalog
+    // request while the session is being cleared (it would 401-loop).
+    resetCreativeCatalog({ reload: false })
     user.value = null
     setCsrf('')
     checked.value = true

@@ -49,6 +49,7 @@
           <p v-else class="up-createupload__empty">还没有参考图，点右上角「选择图片」上传要编辑的图片。</p>
         </div>
 
+        <CreativeGroupSelect />
         <div v-if="imageModels.length" class="up-field up-createform__modelfield">
           <label for="workshop-model" class="up-label">生成模型 <span class="up-required">*</span></label>
           <select id="workshop-model" v-model="model" class="up-input">
@@ -129,6 +130,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'

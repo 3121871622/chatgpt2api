@@ -70,6 +70,7 @@
       <aside class="up-card up-klong__settings" aria-label="Klong 模型设置">
         <p class="up-kicker">MODEL SETTINGS</p>
         <h2>生成设置</h2>
+        <CreativeGroupSelect />
         <label>Agent 文本模型
           <select v-model="chatModel" class="up-input"><option v-for="m in chatModels" :key="m.model" :value="m.model">{{ modelOptionText(m) }}</option></select>
         </label>
@@ -124,6 +125,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'

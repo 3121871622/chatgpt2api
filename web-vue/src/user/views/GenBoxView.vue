@@ -30,6 +30,7 @@
       <p v-else-if="chatModelsLoaded && !chatModels.length && !chatModelsError" class="up-field__hint">{{ chatModelsEmptyMessage }}</p>
       <textarea id="genbox-prompt" v-model="prompt" class="up-textarea up-genbox__prompt" rows="4" maxlength="50000" placeholder="输入同一段提示词，例如：清晨海边的玻璃小屋，暖色阳光，电影感，超清细节"></textarea>
       <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 最多同时对比 4 个模型</p>
+      <CreativeGroupSelect />
       <div v-if="imageModels.length" class="up-genbox__pickerwrap">
         <div class="up-genbox__pickerhead">
           <span id="genbox-models-label" class="up-label">对比模型 <span class="up-required">*</span></span>
@@ -115,6 +116,7 @@
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'

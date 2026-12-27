@@ -8,6 +8,7 @@
       把想法写成提示词节点，生成后点结果图「作为参考图」继续编辑；右侧助手会按所选文本模型的 token 用量计费，不会自动生成图片。
     </PageHead>
 
+    <CreativeGroupSelect class="up-studio__groupselect" />
     <div v-if="pageError" class="up-alert up-alert--warning up-mb16" role="status">
       <UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ pageError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div>
     </div>
@@ -225,6 +226,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -1188,6 +1190,7 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.up-studio__groupselect { max-width: 420px; margin-bottom: 12px; }
 .up-canvasprojects { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
 .up-canvasprojects__select { max-width: 280px; }
 .up-studio__grid { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 16px; align-items: start; }

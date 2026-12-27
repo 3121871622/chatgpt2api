@@ -34,6 +34,7 @@
         <p class="up-field__hint">扩图后画布：{{ expandedWidth }} × {{ expandedHeight }} px（最多 2K 长边）</p>
         <label for="genbox-expand-prompt" class="up-label">补全要求</label>
         <textarea id="genbox-expand-prompt" v-model="prompt" class="up-textarea" rows="3" maxlength="50000" placeholder="可补充希望新增区域出现的场景、风格"></textarea>
+        <CreativeGroupSelect />
         <div class="up-genboxexpand__options">
           <label>模型 <select v-model="model" class="up-input"><option v-for="m in imageModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option></select></label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
@@ -69,6 +70,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'

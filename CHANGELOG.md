@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.22] 2026-12-27 10:05 — 四个创意入口加“使用分组”下拉（切组自动重载模型）（正式版）
+
+### Added — 分红可选（6 个创意视图）
+- 新 `components/CreativeGroupSelect.vue` + `composables/useCreativeGroups.ts`：加载 `/api/user/pricing/groups`，`<select>` 显示「分组名 · 倍率」；切换调 `selectPricingGroup` → `portal.refresh()` → 重载 catalog；期间禁用 + aria-busy + 状态文案，失败 inline role=alert 并回滚选中值。
+- `WorkshopCreateView`、`WorkshopStudioView`、`GenBoxView`、`GenBoxEditView`、`GenBoxExpandView`、`KlongView` 六个入口都放置「使用分组」下拉；默认组看不到的 huihua 模型，在创意入口内切换后即可选择，不需要先跳模型广场。
+- `useCreativeCatalog` 增加全局 revision / epoch / pendingLoads：分组切换时活动的 composable 自动重新请求；旧组在途响应按 epoch 丢弃；catalog autoLoad:false 的 WorkshopCreate 也会随后重载；已选模型自动 fallback 到新组首个可调用模型/空态；logout/401 的 reset 不触发重载，避免 401 loop。
+- 验证：`tsc --noEmit`、`npm run build` 通过；子代理 headless 92/92（切组/fallback/GenBox多选/chat/Klong/失败回滚/空组/六页可见）、static 34/34、旧回归 40/40/56/56/25/25/28/28 全过；0 JS/console error。
+
+### Verification — 2.8.22
+- 真实线上 Edge：临时用户进入 Klong，看到「使用分组」下拉 `默认分组 · x1 / 绘画 · x1`；切到 `绘画` 后 `current_group_id=2`，同一页下模型选项出现 `seedream-5.5 · ¥0.10 / 张`、`seedream-5.5-b · ¥0.10 / 张`（catalog hasSeed=true），无需去模型广场；切回默认分组后 `current_group_id=1`、seedream 消失；无 JS 异常/控制台错误。
+- 部署：2026-12-27 10:07 CST `qingmeng-gpt:2.8.22`（`sha256:78ca99d874897ccf17aa6f0a6a27b0eb4c02732d5e3758f4cc2dd1b61ce1d863`），`/version=2.8.22`、healthy；DB 快照 `/root/qingmeng_before_302.sql.gz`（48,042,722B）；备份 tag `qingmeng/qingmeng-gpt:2.8.22-pre-210-20261227-020721`。
+
 ## [2.8.21] 2026-12-27 09:17 — 创意四入口接通 OpenAI 兼容渠道（huihua seedream）+ 模型选择下拉框（正式版）
 
 ### Added — P1 OpenAI-compatible creative adapter

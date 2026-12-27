@@ -1,5 +1,6 @@
 import {
   computed,
+  nextTick,
   ref,
   toValue,
   watch,
@@ -23,6 +24,9 @@ interface CatalogEntry {
 }
 
 const cache = new Map<CreativeOperation, CatalogEntry>()
+const catalogRevision = ref(0)
+let catalogEpoch = 0
+const pendingLoads = new Set<Promise<void>>()
 
 const EMPTY_MESSAGES: Record<CreativeOperation, string> = {
   'image.generate':
@@ -52,23 +56,35 @@ async function loadOperation(operation: CreativeOperation, force = false): Promi
   const entry = entryFor(operation)
   if (!force && entry.response.value) return
   if (entry.inflight) return entry.inflight
+  const epoch = catalogEpoch
   entry.loading.value = true
   entry.error.value = ''
-  entry.inflight = creativeApi
+  const task = creativeApi
     .catalog(operation)
     .then((result) => {
+      // A group switch can invalidate this request while it is in flight;
+      // never let an old group's response overwrite the new group's catalog.
+      if (epoch !== catalogEpoch) return
       entry.response.value = result
       entry.loaded.value = true
     })
     .catch((err: unknown) => {
+      if (epoch !== catalogEpoch) return
       entry.error.value = errorMessage(err, '模型目录加载失败，请稍后重试')
       entry.loaded.value = true
     })
     .finally(() => {
+      if (epoch !== catalogEpoch) return
       entry.loading.value = false
       entry.inflight = null
     })
-  return entry.inflight
+  entry.inflight = task
+  pendingLoads.add(task)
+  void task.then(
+    () => pendingLoads.delete(task),
+    () => pendingLoads.delete(task),
+  )
+  return task
 }
 
 /** Ensure an operation's catalog is loaded and return its callable items. */
@@ -77,8 +93,16 @@ export async function ensureCreativeCatalog(operation: CreativeOperation): Promi
   return cache.get(operation)?.response.value?.items ?? []
 }
 
-/** Drop every cached catalog (on logout / session reset). */
-export function resetCreativeCatalog(): void {
+/**
+ * Invalidate every cached catalog in place.
+ *
+ * The entries are mutated rather than replaced so active composables (which
+ * hold refs to these entries) see the empty/loading state and reload after
+ * the revision bump. `resetCreativeCatalog({ reload: false })` is for logout
+ * / 401 cleanup, where an automatic reload could race the redirect and trip
+ * the unauthorized handler again.
+ */
+export function resetCreativeCatalog(options: { reload?: boolean } = {}): void {
   for (const entry of cache.values()) {
     entry.response.value = null
     entry.error.value = ''
@@ -86,7 +110,18 @@ export function resetCreativeCatalog(): void {
     entry.loading.value = false
     entry.inflight = null
   }
-  cache.clear()
+  pendingLoads.clear()
+  catalogEpoch += 1
+  if (options.reload !== false) catalogRevision.value += 1
+}
+
+/** Wait until the watcher-triggered catalog reloads after an invalidation settle. */
+export async function waitForCreativeCatalogReloads(): Promise<void> {
+  await nextTick()
+  while (pendingLoads.size) {
+    await Promise.allSettled([...pendingLoads])
+    await nextTick()
+  }
 }
 
 export function creativeCatalogEmptyMessage(
@@ -155,6 +190,13 @@ export function useCreativeCatalog(
       { immediate: true },
     )
   }
+
+  // Unconditional (also for autoLoad:false after its initial ensure): a
+  // global group switch invalidates in place and must reload every active
+  // operation, not just the currently mounted model list.
+  watch(catalogRevision, () => {
+    void ensureLoaded()
+  })
 
   if (selectedModel) {
     watch(
