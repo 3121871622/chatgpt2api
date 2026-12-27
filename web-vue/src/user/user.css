@@ -3040,6 +3040,32 @@ html[data-palette="default"] .up-table thead th {
   margin-left: 0;
 }
 
+/* Canvas library/workbench own their scrolling and run edge-to-edge. */
+.up-shell--fullbleed {
+  height: 100dvh;
+  overflow: hidden;
+}
+
+.up-shell--fullbleed .up-shell__main {
+  height: calc(100dvh - 64px);
+  min-height: 0;
+  overflow: hidden;
+}
+
+.up-shell--fullbleed .up-main {
+  flex: 1;
+  max-width: none;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+body:has(.up-cwork),
+body:has(.up-canvaslib) {
+  overflow: hidden;
+}
+
 .up-topnav {
   position: sticky;
   top: 0;

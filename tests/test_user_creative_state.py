@@ -522,9 +522,10 @@ def test_all_namespaces_whitelisted_and_listed(env):
         "canvas_active_project", "canvas_rounds", "canvas_chat", "canvas_notes",
         "canvas_bg", "genbox_compare_runs", "genbox_edit_versions",
         "genbox_edit_versions_active", "genbox_edit_active",
+        "canvas_documents",
     }
     assert set(ALLOWED_NAMESPACES) == expected_from_frontend
-    assert len(ALLOWED_NAMESPACES) == len(set(ALLOWED_NAMESPACES)) == 13
+    assert len(ALLOWED_NAMESPACES) == len(set(ALLOWED_NAMESPACES)) == 14
 
     user, client, headers = _session(env, "state-all@example.test")
     for index, namespace in enumerate(ALLOWED_NAMESPACES):

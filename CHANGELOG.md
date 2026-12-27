@@ -8,6 +8,15 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.35] 2026-12-28 00:20 — 无限画布对齐原项目 B0：画布库 + 全屏工作台
+
+- 按原项目 basketikun/infinite-canvas (MIT, d9394509) 语义新建独立文档模型 `web-vue/src/user/canvas/{types,document,viewport,store}.ts`：`CanvasDocument{schemaVersion, nodes(type/title/position/width/height/metadata), connections, viewport{x,y,k}, backgroundMode}`；规范化丢弃坏节点/悬空边，`k`夹5–500；旧 `canvas_projects/rounds/notes` 一次迁移为 `canvas_documents`（旧数据保留不删）。
+- 新增 `/canvas` **画布库**（卡片网格/新建/重命名/复制/删除/批量导出删除/导入 JSON/旧版画布入口），点卡片进 `/canvas/:id` **全屏工作台**；原 `/workshop/studio` 保留旧画布页（生图等旧功能仍可回退）。
+- 全屏工作台：左栏节点列表+搜索；顶部项目名/保存状态/重置视图；底部 dock（新文本/图片、撤销重做、外观、删除）；缩放条5–500%、小地图、点阵/网格/空白；世界坐标滚轮绕指针缩放、空白拖拽平移、节点头部拖动、Shift/Ctrl 多选、双击空白新建、贝塞尔连线渲染（含16px hit、点选/Delete删边）、脏变更600ms自动保存+离开flush。
+- 新增 creative state namespace `canvas_documents`（后端允许白名单+1 / 前端 union +1），沿用现有 owner cookie/CSRF/2MiB/revision。
+- 重开顶部导航 `/canvas` 为画布库；工坊/对话画师带入画布的 `qm_canvas_prefill` 会新建画布文本节点（不再丢）；移动端侧栏抽屉+44px级按钮/无页面纵向滚动。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_user_creative_state.py tests/test_user_workshop.py tests/test_vane_workshop.py` 25 passed。线上真实浏览器1440×1000：旧 `canvas_projects`（2 rounds含parentId + 1 note）只迁移一次为1 doc/3节点/1连线，`canvas_documents` rev1、旧state保留；库显示「旧版迁移测试」「3节点·1连线」；工作台无页面纵向滚动（scrollH1000=innerH1000）、侧栏264px、滚轮100%→120%、添加文本后4节点、Ctrl+Z→3、Ctrl+Y→4、600ms自动保存rev2、刷新后4节点仍在；390×844无横向溢出、顶部栏不重叠、侧栏收起可菜单打开；0 JS异常/0 console error。原 `/workshop/studio` 仍保留旧版画布可回退。上线 `qingmeng-gpt:2.8.35`（digest `sha256:32a43e1830ddb31bfc4968c7f9101846cd822c69951620ab4107105bf40da7f2`，DB快照 `/root/qingmeng_before_315.sql.gz` 79,503,331B，备份 tag `qingmeng/qingmeng-gpt:2.8.35-pre-210-20261227-162426`）。
+
 ## [2.8.34] 2026-12-27 21:40 — 创意工坊首屏分页 + 后台加载（内容更快出现）
 
 - `GET /api/user/workshop/items` 新增 `limit`/`offset`（0..200，默认0兼容旧响应）以及 `total` 返回；`compact=1` 时同样可分页。

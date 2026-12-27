@@ -598,6 +598,7 @@ export type CreativeStateNamespace =
   | 'canvas_chat'
   | 'canvas_notes'
   | 'canvas_bg'
+  | 'canvas_documents'
 
 export interface CreativeStatePayload {
   namespace: CreativeStateNamespace

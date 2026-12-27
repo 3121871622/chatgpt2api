@@ -1,0 +1,740 @@
+<template>
+  <div class="up-cwork" :class="{ 'is-mobile-sidebar': sidebarOpen }">
+    <aside class="up-cwork__side" :class="{ 'is-open': sidebarOpen }" aria-label="画布节点">
+      <div class="up-cwork__sidehead">
+        <div>
+          <strong>画布</strong>
+          <small v-if="doc">{{ doc.nodes.length }} 个节点 · {{ doc.connections.length }} 条连线</small>
+        </div>
+        <button type="button" class="up-iconbtn up-cwork__sideclose" aria-label="收起侧栏" @click="sidebarOpen = false">×</button>
+      </div>
+      <label class="up-cwork__search">
+        <span aria-hidden="true">⌕</span>
+        <input v-model="nodeQuery" type="search" placeholder="搜索节点…" aria-label="搜索节点" />
+      </label>
+      <div v-if="doc && filteredNodes.length" class="up-cwork__nodes">
+        <button
+          v-for="node in filteredNodes"
+          :key="node.id"
+          type="button"
+          class="up-cwork__nodeitem"
+          :class="{ 'is-active': selectedIds.includes(node.id) }"
+          @click="focusNode(node)"
+        >
+          <span class="up-cwork__nodeicon">{{ nodeIcon(node.type) }}</span>
+          <span class="up-cwork__nodetext">
+            <strong>{{ node.title }}</strong>
+            <small>{{ nodeLabel(node.type) }} · {{ Math.round(node.width) }}×{{ Math.round(node.height) }}</small>
+          </span>
+        </button>
+      </div>
+      <div v-else-if="doc" class="up-cwork__sidenote">
+        {{ nodeQuery.trim() ? '没有匹配的节点' : '当前画布还没有节点。用底部工具栏添加文本或图片。' }}
+      </div>
+      <div class="up-cwork__sidefoot">
+        <span>{{ doc ? doc.nodes.length : 0 }} 节点</span>
+        <span>{{ doc ? doc.connections.length : 0 }} 连线</span>
+      </div>
+    </aside>
+    <div v-if="sidebarOpen" class="up-cwork__scrim" aria-hidden="true" @click="sidebarOpen = false" />
+
+    <section v-if="doc" class="up-cwork__stage">
+      <div class="up-cwork__topbar">
+        <div class="up-cwork__top-left">
+          <button type="button" class="up-iconbtn up-cwork__menubtn" aria-label="打开侧栏" @click="sidebarOpen = !sidebarOpen">☰</button>
+          <RouterLink :to="{ name: 'canvas-library' }" class="up-btn up-btn--sm">← 画布库</RouterLink>
+          <input class="up-cwork__doctitle" :value="doc.title" aria-label="画布名称" @change="onTitleChange" />
+        </div>
+        <div class="up-cwork__top-right">
+          <button type="button" class="up-cwork__save" :class="`is-${canvasDocumentsStatus}`" @click="retrySave">{{ saveLabel }}</button>
+          <button type="button" class="up-btn up-btn--sm" @click="resetView">重置视图</button>
+        </div>
+      </div>
+
+      <div
+        ref="surfaceRef"
+        class="up-cwork__surface"
+        :class="`is-bg-${doc.backgroundMode}`"
+        :style="surfaceStyle"
+        @pointerdown="onSurfacePointerDown"
+        @wheel="onWheel"
+        @dblclick="onSurfaceDblClick"
+      >
+        <div class="up-cwork__world" :style="worldStyle">
+          <svg class="up-cwork__edges" aria-hidden="true">
+            <template v-for="edge in renderedEdges" :key="edge.id">
+              <path
+                :data-connection-id="edge.id"
+                class="up-cwork__edge-hit"
+                :d="edge.path"
+                @pointerdown.stop="selectEdge(edge)"
+              />
+              <path
+                class="up-cwork__edge"
+                :class="{ 'is-active': selectedEdgeId === edge.id }"
+                :d="edge.path"
+              />
+            </template>
+          </svg>
+          <article
+            v-for="node in doc.nodes"
+            :key="node.id"
+            class="up-cwork__node"
+            :class="[`is-${node.type}`, { 'is-selected': selectedIds.includes(node.id), 'is-image': node.type === 'image' }]"
+            :style="nodeStyle(node)"
+            :data-canvas-node="node.id"
+            :data-node-id="node.id"
+            :data-node-type="node.type"
+            tabindex="0"
+            @pointerdown="onNodePointerDown($event, node)"
+            @keydown.enter="selectNode(node, $event)"
+          >
+            <header class="up-cwork__nodehead" title="拖动移动节点" @pointerdown.stop="onNodeHeadPointerDown($event, node)" @dblclick.stop="renameNode(node)">
+              <span class="up-cwork__nodetype">{{ nodeIcon(node.type) }}</span>
+              <strong>{{ node.title }}</strong>
+              <span class="up-cwork__nodebadge">{{ nodeLabel(node.type) }}</span>
+            </header>
+            <div v-if="node.type === 'text'" class="up-cwork__nodebody">
+              <textarea
+                class="up-cwork__text"
+                :value="String(node.metadata.content || '')"
+                placeholder="输入文字、想法，或作为后续生图的描述…"
+                aria-label="节点文字"
+                @focus="remember()"
+                @input="onNodeTextInput(node, $event)"
+                @pointerdown.stop
+              />
+            </div>
+            <div v-else-if="node.type === 'image'" class="up-cwork__nodebody up-cwork__imagebody">
+              <img v-if="primaryImage(node)" :src="primaryImage(node)" alt="节点图片" draggable="false" @pointerdown.stop />
+              <div v-else class="up-cwork__imageplaceholder">
+                <span>▧</span>
+                <p>图片节点</p>
+                <small>上传 / 生成将在下一批接入</small>
+              </div>
+              <p v-if="node.metadata.prompt" class="up-cwork__prompt">{{ node.metadata.prompt }}</p>
+            </div>
+            <div v-else class="up-cwork__nodebody up-cwork__nodeplaceholder">
+              <span>{{ nodeIcon(node.type) }}</span>
+              <small>{{ nodeLabel(node.type) }}节点 · 后续批次开放</small>
+            </div>
+          </article>
+        </div>
+
+        <div v-if="!doc.nodes.length" class="up-cwork__empty">
+          <div class="up-cwork__empty-mark">◇</div>
+          <h2>还没有节点</h2>
+          <p>从底部工具栏添加文本或图片节点；拖动空白处平移，滚轮缩放。</p>
+          <div class="up-cwork__empty-actions">
+            <button type="button" class="up-btn up-btn--primary" @click="addNode('text')">添加文本</button>
+            <button type="button" class="up-btn" @click="addNode('image')">添加图片</button>
+          </div>
+          <small>双击空白处也可以新建节点</small>
+        </div>
+
+        <div class="up-cwork__zoom">
+          <button type="button" class="up-btn up-btn--sm" aria-label="缩小" @click="zoomBy(0.85)">−</button>
+          <input
+            type="range"
+            min="5"
+            max="500"
+            step="1"
+            :value="Math.round((doc.viewport.k || 1) * 100)"
+            aria-label="画布缩放"
+            @input="onZoomInput"
+          />
+          <span class="up-cwork__zoomnum">{{ Math.round((doc.viewport.k || 1) * 100) }}%</span>
+          <button type="button" class="up-btn up-btn--sm" aria-label="放大" @click="zoomBy(1.18)">＋</button>
+          <button type="button" class="up-btn up-btn--sm" :aria-pressed="showMinimap" @click="showMinimap = !showMinimap">小地图</button>
+        </div>
+
+        <div v-if="showMinimap && doc.nodes.length" class="up-cwork__minimap" aria-label="画布缩略图">
+          <i
+            v-for="box in minimapBoxes"
+            :key="box.id"
+            :style="{ left: box.left, top: box.top, width: box.width, height: box.height }"
+          />
+        </div>
+
+        <div class="up-cwork__dock" role="toolbar" aria-label="画布工具">
+          <button type="button" class="up-btn up-btn--sm" @click="addNode('text')">＋ 文本</button>
+          <button type="button" class="up-btn up-btn--sm" @click="addNode('image')">＋ 图片</button>
+          <span class="up-cwork__docksep" aria-hidden="true"></span>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!undoStack.length" @click="undo">↶ 撤销</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!redoStack.length" @click="redo">↷ 重做</button>
+          <button type="button" class="up-btn up-btn--sm" @click="cycleBackground">外观：{{ backgroundLabel }}</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length && !selectedEdgeId" @click="deleteSelection">删除</button>
+        </div>
+      </div>
+    </section>
+
+    <div v-else-if="loading" class="up-cwork__state">正在打开画布…</div>
+    <div v-else class="up-cwork__state">
+      <p>没有找到这张画布。</p>
+      <RouterLink :to="{ name: 'canvas-library' }" class="up-btn">返回画布库</RouterLink>
+    </div>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { toastError, toastSuccess } from '../toast'
+import {
+  cloneCanvasDocument,
+  createCanvasNode,
+  nodeSpec,
+} from '../canvas/document'
+import { fitNodesViewport, screenToWorld, wheelZoomScale, zoomViewportAt } from '../canvas/viewport'
+import {
+  canvasDocuments,
+  canvasDocumentsStatus,
+  ensureCanvasDocumentsLoaded,
+  saveCanvasDocuments,
+} from '../canvas/store'
+import type { CanvasDocument, CanvasNodeData } from '../canvas/types'
+
+interface DragState {
+  id: string
+  pointerId: number
+  startX: number
+  startY: number
+  originX: number
+  originY: number
+  moved: boolean
+}
+interface PanState {
+  pointerId: number
+  startX: number
+  startY: number
+  originX: number
+  originY: number
+}
+
+const route = useRoute()
+const surfaceRef = ref<HTMLDivElement | null>(null)
+const doc = ref<CanvasDocument | null>(null)
+const loading = ref(true)
+const nodeQuery = ref('')
+const sidebarOpen = ref(false)
+const showMinimap = ref(true)
+const selectedIds = ref<string[]>([])
+const selectedEdgeId = ref('')
+const undoStack = ref<string[]>([])
+const redoStack = ref<string[]>([])
+let dragState: DragState | null = null
+let panState: PanState | null = null
+let saveTimer: number | null = null
+let ready = false
+let lastSaved = ''
+let saving = false
+let saveQueued = false
+
+const workspaceId = computed(() => String(route.params.id || ''))
+const filteredNodes = computed(() => {
+  const q = nodeQuery.value.trim().toLowerCase()
+  return (doc.value?.nodes || []).filter((node) => !q || `${node.title}\n${node.type}`.toLowerCase().includes(q))
+})
+const backgroundLabel = computed(() => doc.value?.backgroundMode === 'lines' ? '网格' : doc.value?.backgroundMode === 'blank' ? '空白' : '点阵')
+const saveLabel = computed(() => {
+  if (canvasDocumentsStatus.value === 'saving') return '正在保存…'
+  if (canvasDocumentsStatus.value === 'error' || canvasDocumentsStatus.value === 'conflict') return '保存失败，点击重试'
+  return '已保存'
+})
+const surfaceStyle = computed(() => ({
+  background: doc.value?.backgroundMode === 'blank' ? 'transparent' : undefined,
+}))
+const worldStyle = computed(() => {
+  const viewport = doc.value?.viewport || { x: 0, y: 0, k: 1 }
+  return {
+    transform: `translate3d(${viewport.x}px, ${viewport.y}px, 0) scale(${viewport.k})`,
+    transformOrigin: '0 0',
+  }
+})
+const renderedEdges = computed(() => {
+  const current = doc.value
+  if (!current) return [] as Array<{ id: string; path: string }>
+  const byId = new Map(current.nodes.map((node) => [node.id, node]))
+  return current.connections.flatMap((edge) => {
+    const from = byId.get(edge.fromNodeId)
+    const to = byId.get(edge.toNodeId)
+    if (!from || !to) return []
+    const x1 = from.position.x + from.width
+    const y1 = from.position.y + from.height / 2
+    const x2 = to.position.x
+    const y2 = to.position.y + to.height / 2
+    const c = Math.max(Math.abs(x2 - x1) * 0.5, 50)
+    return [{ id: edge.id, path: `M ${x1} ${y1} C ${x1 + c} ${y1}, ${x2 - c} ${y2}, ${x2} ${y2}` }]
+  })
+})
+const minimapBoxes = computed(() => {
+  const current = doc.value
+  if (!current || !current.nodes.length) return []
+  const minX = Math.min(...current.nodes.map((node) => node.position.x))
+  const minY = Math.min(...current.nodes.map((node) => node.position.y))
+  const maxX = Math.max(...current.nodes.map((node) => node.position.x + node.width))
+  const maxY = Math.max(...current.nodes.map((node) => node.position.y + node.height))
+  const w = Math.max(1, maxX - minX)
+  const h = Math.max(1, maxY - minY)
+  return current.nodes.map((node) => ({
+    id: node.id,
+    left: `${((node.position.x - minX) / w) * 100}%`,
+    top: `${((node.position.y - minY) / h) * 100}%`,
+    width: `${Math.max(4, (node.width / w) * 100)}%`,
+    height: `${Math.max(4, (node.height / h) * 100)}%`,
+  }))
+})
+
+function nodeIcon(type: string): string {
+  if (type === 'image') return '▧'
+  if (type === 'video') return '▶'
+  if (type === 'audio') return '♪'
+  if (type === 'group') return '□'
+  return 'T'
+}
+function nodeLabel(type: string): string {
+  if (type === 'image') return '图片'
+  if (type === 'video') return '视频'
+  if (type === 'audio') return '音频'
+  if (type === 'group') return '分组'
+  return '文本'
+}
+function nodeStyle(node: CanvasNodeData): Record<string, string> {
+  return {
+    left: `${node.position.x}px`,
+    top: `${node.position.y}px`,
+    width: `${node.width}px`,
+    height: `${node.height}px`,
+  }
+}
+function primaryImage(node: CanvasNodeData): string {
+  const images = node.metadata.images || []
+  const primary = images.find((image) => image.id === node.metadata.primaryImageId) || images[0]
+  return primary?.url || ''
+}
+
+function takeSnapshot(): string {
+  return doc.value ? JSON.stringify(doc.value) : ''
+}
+function remember(): void {
+  const snapshot = takeSnapshot()
+  if (!snapshot) return
+  undoStack.value.push(snapshot)
+  if (undoStack.value.length > 50) undoStack.value.shift()
+  redoStack.value = []
+}
+function applySnapshot(snapshot: string): void {
+  doc.value = JSON.parse(snapshot) as CanvasDocument
+  selectedIds.value = selectedIds.value.filter((id) => doc.value?.nodes.some((node) => node.id === id))
+  selectedEdgeId.value = ''
+  scheduleSave()
+}
+
+function selectNode(node: CanvasNodeData, event?: Event): void {
+  const keyboard = event instanceof KeyboardEvent
+  const multi = keyboard ? false : !!(event?.shiftKey || event?.ctrlKey || event?.metaKey)
+  selectedEdgeId.value = ''
+  if (multi) selectedIds.value = selectedIds.value.includes(node.id) ? selectedIds.value.filter((id) => id !== node.id) : [...selectedIds.value, node.id]
+  else selectedIds.value = [node.id]
+}
+function onNodePointerDown(event: PointerEvent, node: CanvasNodeData): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  selectNode(node, event)
+}
+function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  selectNode(node, event)
+  dragState = {
+    id: node.id,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: node.position.x,
+    originY: node.position.y,
+    moved: false,
+  }
+  try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+}
+function onSurfacePointerDown(event: PointerEvent): void {
+  const current = doc.value
+  if (!current) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  if ((event.target as HTMLElement).closest('[data-canvas-node], button, input, textarea, .up-cwork__dock, .up-cwork__zoom, .up-cwork__minimap')) return
+  selectedIds.value = []
+  selectedEdgeId.value = ''
+  panState = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: current.viewport.x,
+    originY: current.viewport.y,
+  }
+  try { surfaceRef.value?.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+}
+function onPointerMove(event: PointerEvent): void {
+  const current = doc.value
+  if (!current) return
+  if (dragState && dragState.pointerId === event.pointerId) {
+    if (!dragState.moved && Math.hypot(event.clientX - dragState.startX, event.clientY - dragState.startY) < 2) return
+    if (!dragState.moved) {
+      dragState.moved = true
+      remember()
+    }
+    const node = current.nodes.find((item) => item.id === dragState?.id)
+    if (!node) return
+    const k = current.viewport.k || 1
+    node.position.x = dragState.originX + (event.clientX - dragState.startX) / k
+    node.position.y = dragState.originY + (event.clientY - dragState.startY) / k
+    return
+  }
+  if (panState && panState.pointerId === event.pointerId) {
+    current.viewport.x = panState.originX + (event.clientX - panState.startX)
+    current.viewport.y = panState.originY + (event.clientY - panState.startY)
+  }
+}
+function onPointerEnd(event: PointerEvent): void {
+  if (dragState && dragState.pointerId === event.pointerId) dragState = null
+  if (panState && panState.pointerId === event.pointerId) {
+    panState = null
+    try { surfaceRef.value?.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+  }
+}
+function onWheel(event: WheelEvent): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  event.preventDefault()
+  const rect = surface.getBoundingClientRect()
+  const cx = event.clientX - rect.left
+  const cy = event.clientY - rect.top
+  current.viewport = zoomViewportAt(current.viewport, cx, cy, wheelZoomScale(current.viewport.k, event.deltaY))
+}
+function zoomBy(factor: number): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  const rect = surface.getBoundingClientRect()
+  current.viewport = zoomViewportAt(current.viewport, rect.width / 2, rect.height / 2, current.viewport.k * factor)
+}
+function onZoomInput(event: Event): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  const value = Number((event.target as HTMLInputElement).value) / 100
+  const rect = surface.getBoundingClientRect()
+  current.viewport = zoomViewportAt(current.viewport, rect.width / 2, rect.height / 2, value)
+}
+function resetView(): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  const rect = surface.getBoundingClientRect()
+  current.viewport = fitNodesViewport(current.nodes, rect.width, rect.height, 80)
+  selectedIds.value = []
+  selectedEdgeId.value = ''
+}
+function addNode(type: 'text' | 'image', world?: { x: number; y: number }): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current) return
+  remember()
+  let point = world
+  if (!point) {
+    const rect = surface?.getBoundingClientRect()
+    point = screenToWorld((rect?.left || 0) + (rect?.width || 800) / 2, (rect?.top || 0) + (rect?.height || 600) / 2, rect || { left: 0, top: 0 }, current.viewport)
+  }
+  const node = createCanvasNode(type, point.x - nodeSpec(type).width / 2, point.y - nodeSpec(type).height / 2)
+  current.nodes.push(node)
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  sidebarOpen.value = false
+}
+function onSurfaceDblClick(event: MouseEvent): void {
+  if ((event.target as HTMLElement).closest('[data-canvas-node], button, input, textarea')) return
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  const rect = surface.getBoundingClientRect()
+  addNode('text', screenToWorld(event.clientX, event.clientY, rect, current.viewport))
+}
+function onNodeTextInput(node: CanvasNodeData, event: Event): void {
+  if (!doc.value) return
+  node.metadata.content = (event.target as HTMLTextAreaElement).value
+}
+function onTitleChange(event: Event): void {
+  if (!doc.value) return
+  const next = (event.target as HTMLInputElement).value.trim()
+  if (!next) {
+    (event.target as HTMLInputElement).value = doc.value.title
+    return
+  }
+  if (next === doc.value.title) return
+  remember()
+  doc.value.title = next
+}
+function renameNode(node: CanvasNodeData): void {
+  toFocusTitle(node)
+}
+function toFocusTitle(node: CanvasNodeData): void {
+  const title = window.prompt('节点标题', node.title)?.trim()
+  if (!title || title === node.title) return
+  remember()
+  node.title = title
+}
+function selectEdge(edge: { id: string }): void {
+  selectedIds.value = []
+  selectedEdgeId.value = selectedEdgeId.value === edge.id ? '' : edge.id
+}
+function deleteSelection(): void {
+  const current = doc.value
+  if (!current) return
+  if (selectedEdgeId.value) {
+    remember()
+    current.connections = current.connections.filter((edge) => edge.id !== selectedEdgeId.value)
+    selectedEdgeId.value = ''
+    return
+  }
+  const ids = new Set(selectedIds.value)
+  if (!ids.size) return
+  remember()
+  current.nodes = current.nodes.filter((node) => !ids.has(node.id))
+  current.connections = current.connections.filter((edge) => !ids.has(edge.fromNodeId) && !ids.has(edge.toNodeId))
+  selectedIds.value = []
+}
+function cycleBackground(): void {
+  const current = doc.value
+  if (!current) return
+  remember()
+  current.backgroundMode = current.backgroundMode === 'dots' ? 'lines' : current.backgroundMode === 'lines' ? 'blank' : 'dots'
+}
+function undo(): void {
+  const snapshot = undoStack.value.pop()
+  if (!snapshot) return
+  redoStack.value.push(takeSnapshot())
+  applySnapshot(snapshot)
+}
+function redo(): void {
+  const snapshot = redoStack.value.pop()
+  if (!snapshot) return
+  undoStack.value.push(takeSnapshot())
+  applySnapshot(snapshot)
+}
+function focusNode(node: CanvasNodeData): void {
+  const current = doc.value
+  const surface = surfaceRef.value
+  if (!current || !surface) return
+  const rect = surface.getBoundingClientRect()
+  current.viewport.x = rect.width / 2 - (node.position.x + node.width / 2) * current.viewport.k
+  current.viewport.y = rect.height / 2 - (node.position.y + node.height / 2) * current.viewport.k
+  selectedIds.value = [node.id]
+  sidebarOpen.value = false
+}
+
+function scheduleSave(): void {
+  if (!ready) return
+  if (saveTimer !== null) window.clearTimeout(saveTimer)
+  saveTimer = window.setTimeout(() => { void persist() }, 600)
+}
+function retrySave(): void {
+  if (canvasDocumentsStatus.value === 'error' || canvasDocumentsStatus.value === 'conflict') void persist()
+}
+async function persist(): Promise<void> {
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  const current = doc.value
+  if (!current) return
+  if (saving) {
+    saveQueued = true
+    return
+  }
+  const snapshot = JSON.stringify(current)
+  if (snapshot === lastSaved) return
+  saving = true
+  try {
+    const now = new Date().toISOString()
+    const copy = cloneCanvasDocument(current)
+    copy.updatedAt = now
+    const index = canvasDocuments.value.findIndex((item) => item.id === current.id)
+    const next = [...canvasDocuments.value]
+    if (index >= 0) next[index] = copy
+    else next.unshift(copy)
+    canvasDocuments.value = next
+    const ok = await saveCanvasDocuments(next)
+    if (ok) {
+      current.updatedAt = now
+      lastSaved = JSON.stringify(current)
+    } else {
+      toastError('画布保存失败，修改仍保留在本机')
+    }
+  } finally {
+    saving = false
+    if (saveQueued) {
+      saveQueued = false
+      scheduleSave()
+    }
+  }
+}
+
+function onKeyDown(event: KeyboardEvent): void {
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+  const mod = event.ctrlKey || event.metaKey
+  if (mod && event.key.toLowerCase() === 'z') {
+    event.preventDefault()
+    if (event.shiftKey) redo(); else undo()
+    return
+  }
+  if (mod && event.key.toLowerCase() === 'y') {
+    event.preventDefault()
+    redo()
+    return
+  }
+  if (event.key === 'Delete' || event.key === 'Backspace') {
+    event.preventDefault()
+    deleteSelection()
+  }
+  if (event.key === 'Escape') {
+    selectedIds.value = []
+    selectedEdgeId.value = ''
+    sidebarOpen.value = false
+  }
+}
+
+async function loadDoc(): Promise<void> {
+  loading.value = true
+  ready = false
+  selectedIds.value = []
+  selectedEdgeId.value = ''
+  undoStack.value = []
+  redoStack.value = []
+  await ensureCanvasDocumentsLoaded()
+  const found = canvasDocuments.value.find((item) => item.id === workspaceId.value)
+  if (!found) {
+    doc.value = null
+    loading.value = false
+    return
+  }
+  doc.value = cloneCanvasDocument(found)
+  lastSaved = JSON.stringify(doc.value)
+  loading.value = false
+  await nextTick()
+  ready = true
+}
+function onVisibility(): void {
+  if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
+}
+function onBeforeUnmount(): void {
+  window.removeEventListener('pointermove', onPointerMove)
+  window.removeEventListener('pointerup', onPointerEnd)
+  window.removeEventListener('pointercancel', onPointerEnd)
+  window.removeEventListener('keydown', onKeyDown)
+  document.removeEventListener('visibilitychange', onVisibility)
+  if (saveTimer !== null) void persist()
+}
+onBeforeRouteLeave(async () => {
+  if (saveTimer !== null) await persist()
+})
+
+watch(doc, () => { if (ready) scheduleSave() }, { deep: true })
+watch(workspaceId, () => { if (ready) { void persist().then(() => loadDoc()) } else { void loadDoc() } })
+
+onMounted(() => {
+  window.addEventListener('pointermove', onPointerMove)
+  window.addEventListener('pointerup', onPointerEnd)
+  window.addEventListener('pointercancel', onPointerEnd)
+  window.addEventListener('keydown', onKeyDown)
+  document.addEventListener('visibilitychange', onVisibility)
+  void loadDoc()
+})
+</script>
+
+<style scoped>
+.up-cwork { position: relative; display: flex; width: 100%; height: calc(100dvh - 64px); min-height: 420px; overflow: hidden; background: hsl(var(--background)); color: hsl(var(--foreground)); }
+.up-cwork__side { display: flex; flex: none; flex-direction: column; width: 264px; min-height: 0; border-right: 1px solid hsl(var(--border)); background: hsl(var(--card)); z-index: 4; }
+.up-cwork__sidehead { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 15px 14px 10px; }
+.up-cwork__sidehead strong { display: block; font-size: 14px; }
+.up-cwork__sidehead small { color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-cwork__sideclose { display: none; width: 32px; height: 32px; }
+.up-cwork__search { display: flex; align-items: center; gap: 6px; margin: 0 12px 10px; padding: 0 9px; border: 1px solid hsl(var(--border)); border-radius: 8px; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-cwork__search input { width: 100%; min-height: 34px; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font-size: 12px; }
+.up-cwork__nodes { flex: 1; overflow: auto; padding: 0 8px; }
+.up-cwork__nodeitem { display: flex; align-items: center; width: 100%; gap: 9px; padding: 8px 7px; border: 1px solid transparent; border-radius: 8px; background: transparent; color: hsl(var(--foreground)); text-align: left; cursor: pointer; }
+.up-cwork__nodeitem:hover { background: hsl(var(--muted) / .6); }
+.up-cwork__nodeitem.is-active { border-color: hsl(var(--primary) / .28); background: hsl(var(--primary) / .08); }
+.up-cwork__nodeicon { display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; flex: none; border-radius: 7px; background: hsl(var(--muted)); font-size: 12px; font-weight: 700; }
+.up-cwork__nodetext { min-width: 0; }
+.up-cwork__nodetext strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.up-cwork__nodetext small { display: block; margin-top: 2px; color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-cwork__sidenote { padding: 20px 14px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.6; }
+.up-cwork__sidefoot { display: flex; justify-content: space-between; padding: 10px 13px; border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-cwork__stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+.up-cwork__topbar { position: absolute; top: 12px; left: 12px; right: 12px; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
+.up-cwork__top-left, .up-cwork__top-right { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .06); pointer-events: auto; backdrop-filter: blur(10px); }
+.up-cwork__top-left { min-width: 0; }
+.up-cwork__menubtn { display: none; width: 34px; height: 34px; }
+.up-cwork__doctitle { min-width: 80px; flex: 1; max-width: 320px; height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: hsl(var(--foreground)); font-size: 13px; font-weight: 600; }
+.up-cwork__doctitle:hover, .up-cwork__doctitle:focus { border-color: hsl(var(--border)); outline: none; }
+.up-cwork__save { padding: 0 5px; border: 0; background: transparent; color: hsl(var(--muted-foreground)); font: inherit; font-size: 11px; white-space: nowrap; }
+.up-cwork__save.is-saving { color: hsl(var(--primary)); }
+.up-cwork__save.is-error, .up-cwork__save.is-conflict { color: hsl(var(--destructive)); cursor: pointer; }
+.up-cwork__surface { position: absolute; inset: 0; overflow: hidden; touch-action: none; overscroll-behavior: contain; user-select: none; }
+.up-cwork__surface.is-bg-dots { background-color: hsl(var(--muted) / .22); background-image: radial-gradient(hsl(var(--muted-foreground) / .3) 1px, transparent 1px); background-size: 20px 20px; }
+.up-cwork__surface.is-bg-lines { background-color: hsl(var(--muted) / .18); background-image: linear-gradient(hsl(var(--muted-foreground) / .14) 1px, transparent 1px), linear-gradient(90deg, hsl(var(--muted-foreground) / .14) 1px, transparent 1px); background-size: 28px 28px; }
+.up-cwork__world { position: absolute; inset: 0; pointer-events: none; }
+.up-cwork__world > * { pointer-events: auto; }
+.up-cwork__edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.up-cwork__edge { fill: none; stroke: hsl(var(--muted-foreground) / .4); stroke-width: 2; vector-effect: non-scaling-stroke; pointer-events: none; }
+.up-cwork__edge.is-active { stroke: hsl(var(--primary)); stroke-width: 3; }
+.up-cwork__edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
+.up-cwork__node { position: absolute; display: flex; flex-direction: column; min-width: 120px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card)); box-shadow: 0 7px 22px hsl(var(--foreground) / .08); pointer-events: auto; }
+.up-cwork__node.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .17), 0 10px 30px hsl(var(--primary) / .13); }
+.up-cwork__nodehead { display: flex; align-items: center; gap: 7px; flex: none; min-height: 42px; padding: 6px 9px; border-bottom: 1px solid hsl(var(--border)); cursor: grab; }
+.up-cwork__nodehead:active { cursor: grabbing; }
+.up-cwork__nodetype { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; border-radius: 5px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); font-size: 10px; font-weight: 700; }
+.up-cwork__nodehead strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.up-cwork__nodebadge { flex: none; padding: 2px 5px; border-radius: 4px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: 9px; }
+.up-cwork__nodebody { flex: 1; min-height: 0; overflow: hidden; }
+.up-cwork__text { display: block; width: 100%; height: 100%; min-height: 100px; box-sizing: border-box; resize: none; padding: 12px; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 14px; line-height: 1.65; user-select: text; }
+.up-cwork__imagebody { position: relative; display: flex; align-items: center; justify-content: center; background: hsl(var(--muted) / .35); }
+.up-cwork__imagebody > img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.up-cwork__imageplaceholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: hsl(var(--muted-foreground)); text-align: center; }
+.up-cwork__imageplaceholder > span { font-size: 28px; opacity: .55; }
+.up-cwork__imageplaceholder p { margin: 0; font-size: 12px; font-weight: 600; }
+.up-cwork__imageplaceholder small { font-size: 10px; }
+.up-cwork__prompt { position: absolute; left: 0; right: 0; bottom: 0; max-height: 40%; margin: 0; overflow: hidden; padding: 6px 9px; background: hsl(var(--background) / .84); color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-cwork__nodeplaceholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: hsl(var(--muted-foreground)); font-size: 26px; }
+.up-cwork__nodeplaceholder small { font-size: 10px; }
+.up-cwork__empty { position: absolute; left: 50%; top: 50%; z-index: 1; width: min(92%, 420px); transform: translate(-50%, -50%); padding: 28px 24px; border: 1px dashed hsl(var(--border)); border-radius: 16px; background: hsl(var(--background) / .88); text-align: center; backdrop-filter: blur(6px); }
+.up-cwork__empty-mark { color: hsl(var(--primary)); font-size: 32px; }
+.up-cwork__empty h2 { margin: 4px 0 8px; font-size: 20px; }
+.up-cwork__empty p { margin: 0 0 15px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.6; }
+.up-cwork__empty-actions { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+.up-cwork__empty small { display: block; margin-top: 12px; color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-cwork__zoom { position: absolute; top: 72px; right: 16px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .07); backdrop-filter: blur(10px); }
+.up-cwork__zoom input[type="range"] { width: 110px; accent-color: hsl(var(--primary)); }
+.up-cwork__zoomnum { width: 38px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
+.up-cwork__minimap { position: absolute; right: 16px; bottom: 76px; z-index: 3; width: 170px; height: 112px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .88); box-shadow: 0 4px 18px hsl(var(--foreground) / .08); }
+.up-cwork__minimap i { position: absolute; display: block; min-width: 4px; min-height: 4px; border: 1px solid hsl(var(--primary) / .35); border-radius: 2px; background: hsl(var(--primary) / .18); }
+.up-cwork__dock { position: absolute; left: 50%; bottom: 18px; z-index: 4; display: flex; align-items: center; justify-content: center; gap: 5px; max-width: calc(100% - 24px); padding: 6px; overflow-x: auto; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card) / .93); box-shadow: 0 8px 28px hsl(var(--foreground) / .11); transform: translateX(-50%); backdrop-filter: blur(12px); }
+.up-cwork__docksep { width: 1px; height: 22px; flex: none; background: hsl(var(--border)); }
+.up-cwork__state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: hsl(var(--muted-foreground)); }
+.up-cwork__scrim { display: none; }
+@media (max-width: 900px) {
+  .up-cwork { height: calc(100dvh - 64px); min-height: 0; }
+  .up-cwork__side { position: absolute; inset: 0 auto 0 0; width: min(84vw, 300px); transform: translateX(-102%); transition: transform .18s ease; }
+  .up-cwork__side.is-open { transform: translateX(0); }
+  .up-cwork__sideclose, .up-cwork__menubtn { display: inline-flex; align-items: center; justify-content: center; }
+  .up-cwork__scrim { display: block; position: absolute; inset: 0; z-index: 3; background: hsl(0 0% 0% / .34); }
+  .up-cwork__topbar { top: 8px; left: 8px; right: 8px; }
+  .up-cwork__top-right { display: none; }
+  .up-cwork__zoom { top: 64px; right: 8px; max-width: calc(100% - 16px); }
+  .up-cwork__zoom input[type="range"] { width: 72px; }
+  .up-cwork__minimap { display: none; }
+  .up-cwork__dock { bottom: 10px; justify-content: flex-start; max-width: calc(100% - 16px); }
+  .up-cwork__dock .up-btn, .up-cwork__zoom .up-btn { min-height: 40px; }
+  .up-cwork__doctitle { max-width: 130px; }
+  .up-cwork__top-left { flex: 1; min-width: 0; }
+}
+</style>

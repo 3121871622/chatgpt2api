@@ -61,6 +61,7 @@ ALLOWED_NAMESPACES: tuple[str, ...] = (
     "canvas_chat",
     "canvas_notes",
     "canvas_bg",
+    "canvas_documents",
 )
 _ALLOWED_NAMESPACE_SET = frozenset(ALLOWED_NAMESPACES)
 

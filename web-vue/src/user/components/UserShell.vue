@@ -47,6 +47,7 @@ const menuRoot = ref<HTMLElement | null>(null)
 
 const balanceText = computed(() => formatMoney(portal.balanceCents))
 const avatarText = computed(() => initials(auth.user))
+const fullBleed = computed(() => route.meta.fullBleed === true)
 
 function isActive(to: string): boolean {
   return route.path === to || route.path.startsWith(to + '/')
@@ -111,7 +112,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="up-shell up-shell--top">
+  <div class="up-shell up-shell--top" :class="{ 'up-shell--fullbleed': fullBleed }">
     <a class="up-skiplink" href="#up-main">跳到主要内容</a>
 
     <header class="up-topnav">
@@ -244,7 +245,7 @@ onBeforeUnmount(() => {
       <main id="up-main" class="up-main" tabindex="-1">
         <RouterView />
       </main>
-      <footer class="up-footer">
+      <footer v-if="!fullBleed" class="up-footer">
         <span>© {{ new Date().getFullYear() }} {{ auth.siteTitle }}</span>
         <span>用户中心</span>
       </footer>

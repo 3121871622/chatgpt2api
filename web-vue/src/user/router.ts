@@ -70,10 +70,21 @@ const routes: RouteRecordRaw[] = [
       },
       {
         path: 'canvas',
-        alias: ['/workshop/studio'],
-        name: 'canvas',
+        name: 'canvas-library',
+        component: () => import('./views/CanvasLibraryView.vue'),
+        meta: { title: '无限画布 · 画布库', fullBleed: true },
+      },
+      {
+        path: 'canvas/:id',
+        name: 'canvas-project',
+        component: () => import('./views/CanvasWorkbenchView.vue'),
+        meta: { title: '无限画布', fullBleed: true },
+      },
+      {
+        path: 'workshop/studio',
+        name: 'canvas-legacy',
         component: () => import('./views/WorkshopStudioView.vue'),
-        meta: { title: '无限画布' },
+        meta: { title: '无限画布 · 旧版画布' },
       },
       {
         path: 'assets',
@@ -170,7 +181,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'genbox-cutout', 'klong', 'klong-prompts', 'canvas', 'assets', 'tasks', 'keys', 'usage', 'invite', 'audit', 'profile'])
+const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'genbox-cutout', 'klong', 'klong-prompts', 'canvas-library', 'canvas-project', 'canvas-legacy', 'assets', 'tasks', 'keys', 'usage', 'invite', 'audit', 'profile'])
 
 /**
  * Only same-app protected routes may be used as a post-login target.
