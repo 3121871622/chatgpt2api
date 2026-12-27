@@ -8,6 +8,10 @@
  * signed-in portal user id; when no user is known the helpers behave as
  * storage-disabled instead of falling back to a shared bucket.
  */
+export const GENBOX_COMPARE_RUNS_KEY = 'qm_genbox_compare_runs_v1'
+export const GENBOX_EDIT_VERSIONS_KEY = 'qm_genbox_edit_versions_v1'
+export const GENBOX_EDIT_ACTIVE_KEY = 'qm_genbox_edit_versions_active_v1'
+
 export const LEGACY_CREATIVE_STORAGE_KEYS = [
   'qm_genbox_library_v1',
   'qm_klong_agent_chat_v1',
@@ -18,6 +22,9 @@ export const LEGACY_CREATIVE_STORAGE_KEYS = [
   'qm_workshop_canvas_notes_v1',
   'qm_workshop_canvas_projects_v1',
   'qm_workshop_canvas_active_project_v1',
+  GENBOX_COMPARE_RUNS_KEY,
+  GENBOX_EDIT_VERSIONS_KEY,
+  GENBOX_EDIT_ACTIVE_KEY,
 ] as const
 
 function normalizeUserId(userId: string | null | undefined): string {

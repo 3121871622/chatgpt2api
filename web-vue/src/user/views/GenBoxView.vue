@@ -89,7 +89,10 @@
     </section>
 
     <section v-if="runs.length" class="up-genbox__results" aria-label="多模型对比结果">
-      <div class="up-genbox__resulthead"><p class="up-kicker">COMPARE RESULTS</p><h2>并排对比</h2></div>
+      <div class="up-genbox__resulthead">
+        <div><p class="up-kicker">COMPARE RESULTS</p><h2>并排对比</h2></div>
+        <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="clearRuns">清空历史</button>
+      </div>
       <div class="up-genboxgrid">
         <article v-for="run in runs" :key="run.model" class="up-card up-genboxcard" :class="`is-${run.status}`">
           <header class="up-genboxcard__head">
@@ -122,12 +125,16 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { GENBOX_COMPARE_RUNS_KEY } from '../creativeStorage'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
+import { MAX_STORED_COMPARE_RUNS, persistableImageUrl, readStoredHistoryArray, writeStoredHistoryArray } from '../genboxHistory'
+import { useUserAuthStore } from '../stores/auth'
 import { toastSuccess } from '../toast'
 
 type CompareRun = { model: string; prompt: string; status: 'running' | 'done' | 'error'; images: string[]; error: string; ms: number }
 const MAX_COMPARE = 4
+const INTERRUPTED_RUN_ERROR = '页面刷新导致中断，可点重试'
 const prompt = ref('')
 const size = ref('')
 const count = ref(1)
@@ -137,6 +144,7 @@ const assistBusy = ref(false)
 const selected = ref<string[]>([])
 const error = ref('')
 const runs = ref<CompareRun[]>([])
+const auth = useUserAuthStore()
 const running = computed(() => runs.value.some((run) => run.status === 'running'))
 const {
   items: imageModels,
@@ -245,13 +253,15 @@ async function runCompare(): Promise<void> {
 }
 
 async function rerun(run: CompareRun): Promise<void> {
-  if (running.value || !prompt.value.trim()) return
+  if (running.value) return
+  const text = prompt.value.trim() || run.prompt.trim()
+  if (!text) return
   if (!imageModels.value.some((item) => item.model === run.model)) {
     run.status = 'error'
     run.error = '该模型当前不可用于图像生成，请重新选择模型后再对比'
     return
   }
-  await runOne(run, prompt.value.trim())
+  await runOne(run, text)
 }
 
 function saveRun(run: CompareRun): void {
@@ -261,6 +271,66 @@ function saveRun(run: CompareRun): void {
   }
   if (added) toastSuccess(`已存入媒体库 ${added} 张`)
   else if (run.images.length) toastSuccess('这些图片已在媒体库中')
+}
+
+function restoreRuns(): void {
+  const stored = readStoredHistoryArray(GENBOX_COMPARE_RUNS_KEY, auth.user?.id)
+  const restored: CompareRun[] = []
+  for (const entry of stored) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const row = entry as Record<string, unknown>
+    if (typeof row.model !== 'string' || !row.model.trim()) continue
+    const wasRunning = row.status === 'running'
+    let status: CompareRun['status'] = row.status === 'done' ? 'done' : 'error'
+    const images = Array.isArray(row.images)
+      ? row.images.map((url) => persistableImageUrl(url)).filter(Boolean).slice(0, 8)
+      : []
+    const rawError = typeof row.error === 'string' ? row.error.slice(0, 1000) : ''
+    let runError = wasRunning ? INTERRUPTED_RUN_ERROR : rawError
+    if (status === 'done' && !images.length) {
+      status = 'error'
+      runError = '图片链接未保留，可重新生成'
+    }
+    const ms = Number(row.ms)
+    restored.push({
+      model: row.model,
+      prompt: typeof row.prompt === 'string' ? row.prompt : '',
+      status,
+      images,
+      error: status === 'done' ? '' : runError,
+      ms: Number.isFinite(ms) ? Math.max(0, Math.round(ms)) : 0,
+    })
+    if (restored.length >= MAX_STORED_COMPARE_RUNS) break
+  }
+  runs.value = restored
+  // Restoring the prompt lets an interrupted/previous comparison be retried
+  // immediately after a reload without retyping it.
+  if (!prompt.value.trim() && restored.length && restored[0].prompt) prompt.value = restored[0].prompt
+}
+
+function persistRuns(): void {
+  const payload = runs.value.slice(0, MAX_STORED_COMPARE_RUNS).map((run) => {
+    const images = run.images.map((url) => persistableImageUrl(url)).filter(Boolean).slice(0, 8)
+    const missingImages = run.status === 'done' && !images.length
+    return {
+      model: run.model,
+      prompt: run.prompt,
+      status: missingImages ? 'error' : run.status,
+      images,
+      error: missingImages ? '图片链接未保留，可重新生成' : run.error,
+      ms: Number.isFinite(run.ms) ? run.ms : 0,
+    }
+  })
+  writeStoredHistoryArray(GENBOX_COMPARE_RUNS_KEY, payload, auth.user?.id)
+}
+
+function clearRuns(): void {
+  if (running.value || !runs.value.length) return
+  if (!window.confirm('清空全部对比历史吗？仅清除本机当前账号的对比结果，不影响媒体库。')) return
+  runs.value = []
+  error.value = ''
+  persistRuns()
+  toastSuccess('已清空对比历史')
 }
 
 async function enhancePrompt(): Promise<void> {
@@ -280,6 +350,9 @@ async function enhancePrompt(): Promise<void> {
   } catch (err) { error.value = errorMessage(err, '提示词优化失败，请稍后重试') }
   finally { assistBusy.value = false }
 }
+
+restoreRuns()
+watch(runs, persistRuns, { deep: true, immediate: true })
 
 </script>
 
@@ -318,7 +391,7 @@ async function enhancePrompt(): Promise<void> {
 .up-genbox__advgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }
 .up-genbox__foot { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .up-genbox__results { margin-top: 16px; }
-.up-genbox__resulthead { margin-bottom: 8px; }
+.up-genbox__resulthead { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
 .up-genbox__resulthead h2 { margin: 2px 0 0; }
 .up-genboxgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 10px; align-items: start; }
 .up-genboxcard { padding: 12px; display: flex; flex-direction: column; gap: 8px; }

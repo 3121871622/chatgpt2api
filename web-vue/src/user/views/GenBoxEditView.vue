@@ -87,24 +87,32 @@
       </section>
 
       <section class="up-card up-genboxedit__versions" aria-label="改图版本对比">
-        <div class="up-sectionhead"><div><p class="up-kicker">VERSION COMPARE</p><h2>版本对比</h2></div><span v-if="versions.length" class="up-field__hint">共 {{ versions.length }} 个版本</span></div>
+        <div class="up-sectionhead"><div><p class="up-kicker">VERSION COMPARE</p><h2>版本对比</h2></div><span v-if="versions.length" class="up-field__hint">共 {{ versions.length }} 个版本</span><button v-if="versions.length" type="button" class="up-btn up-btn--sm" :disabled="running" @click="clearVersions">清空历史</button></div>
         <div v-if="!versions.length" class="up-genboxedit__empty"><UiIcon name="sparkles" :size="28" /><strong>还没有改图结果</strong><span>选择底图、写清修改要求，点「生成改图」后这里会出现原图 / 结果并排版本。</span></div>
         <template v-else>
           <div class="up-genboxedit__compare">
-            <figure><img :src="latest.before" alt="改图前原图" /><figcaption>改图前</figcaption></figure>
-            <figure><img :src="latest.after" alt="改图后结果" /><figcaption>改图后 · {{ latest.model }}</figcaption></figure>
+            <figure>
+              <img v-if="latest.before" :src="latest.before" alt="改图前原图" />
+              <div v-else class="up-genboxedit__imgmissing"><UiIcon name="image" :size="24" /><span>原图未保留</span></div>
+              <figcaption>改图前</figcaption>
+            </figure>
+            <figure>
+              <img v-if="latest.after" :src="latest.after" alt="改图后结果" />
+              <div v-else class="up-genboxedit__imgmissing"><UiIcon name="image" :size="24" /><span>结果图未保留</span></div>
+              <figcaption>改图后 · {{ latest.model }}</figcaption>
+            </figure>
           </div>
           <p class="up-genboxedit__lastprompt">{{ latest.prompt }}</p>
           <div class="up-genboxedit__versionactions">
-            <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="useAsSource(latest.after)">以此结果继续改图</button>
-            <button type="button" class="up-btn up-btn--sm" @click="saveLatest">存入媒体库</button>
-            <a :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
+            <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="!latest.after" @click="useAsSource(latest.after)">以此结果继续改图</button>
+            <button type="button" class="up-btn up-btn--sm" :disabled="!latest.after" @click="saveLatest">存入媒体库</button>
+            <a v-if="latest.after" :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
           </div>
           <details v-if="versions.length > 1" class="up-genboxedit__history">
             <summary>历史版本（{{ versions.length }}）</summary>
             <div class="up-genboxedit__historylist">
               <button v-for="(version, index) in versions" :key="version.id" type="button" class="up-genboxedit__historyitem" :class="{ 'is-active': version.id === latest.id }" @click="activeId = version.id">
-                <img :src="version.after" :alt="`版本 ${versions.length - index}`" /><span>V{{ versions.length - index }}</span>
+                <img v-if="version.after" :src="version.after" :alt="`版本 ${versions.length - index}`" /><span v-else class="up-genboxedit__historymissing">无图</span><span>V{{ versions.length - index }}</span>
               </button>
             </div>
           </details>
@@ -122,8 +130,11 @@ import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { GENBOX_EDIT_ACTIVE_KEY, GENBOX_EDIT_VERSIONS_KEY, readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
+import { MAX_STORED_EDIT_VERSIONS, persistableImageUrl, readStoredHistoryArray, writeStoredHistoryArray } from '../genboxHistory'
+import { useUserAuthStore } from '../stores/auth'
 import { toastSuccess } from '../toast'
 
 const route = useRoute()
@@ -177,6 +188,7 @@ const sourceObjectUrl = ref('')
 const createdObjectUrls = new Set<string>()
 const versions = ref<EditVersion[]>([])
 const activeId = ref('')
+const auth = useUserAuthStore()
 const running = ref(false)
 const error = ref('')
 const annotations = ref<Annotation[]>([])
@@ -465,7 +477,7 @@ async function generate(): Promise<void> {
     const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
     const version: EditVersion = { id: uid(), before, after: images[0], prompt: text, model: model.value, at: Date.now() }
-    versions.value.unshift(version)
+    versions.value = [version, ...versions.value].slice(0, MAX_STORED_EDIT_VERSIONS)
     activeId.value = version.id
     annotations.value = []
     shapes.value = []
@@ -482,9 +494,59 @@ async function generate(): Promise<void> {
 
 function saveLatest(): void {
   const version = latest.value
-  if (!version) return
+  if (!version || !version.after) return
   const result = addGenBoxLibrary({ url: version.after, prompt: version.prompt, model: version.model, source: 'edit' })
   toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
+}
+
+function restoreVersions(): void {
+  const stored = readStoredHistoryArray(GENBOX_EDIT_VERSIONS_KEY, auth.user?.id)
+  const restored: EditVersion[] = []
+  const seen = new Set<string>()
+  for (const entry of stored) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const row = entry as Record<string, unknown>
+    if (typeof row.id !== 'string' || !row.id || seen.has(row.id)) continue
+    const before = persistableImageUrl(row.before)
+    const after = persistableImageUrl(row.after)
+    if (!before && !after) continue
+    seen.add(row.id)
+    const at = Number(row.at)
+    restored.push({
+      id: row.id,
+      before,
+      after,
+      prompt: typeof row.prompt === 'string' ? row.prompt : '',
+      model: typeof row.model === 'string' ? row.model : '',
+      at: Number.isFinite(at) ? at : 0,
+    })
+    if (restored.length >= MAX_STORED_EDIT_VERSIONS) break
+  }
+  versions.value = restored
+  const storedActive = readCreativeItem(GENBOX_EDIT_ACTIVE_KEY, auth.user?.id) || ''
+  activeId.value = restored.some((version) => version.id === storedActive) ? storedActive : (restored[0]?.id || '')
+}
+
+function persistVersions(): void {
+  const payload = versions.value.slice(0, MAX_STORED_EDIT_VERSIONS).map((version) => ({
+    id: version.id,
+    before: persistableImageUrl(version.before),
+    after: persistableImageUrl(version.after),
+    prompt: version.prompt,
+    model: version.model,
+    at: version.at,
+  }))
+  writeStoredHistoryArray(GENBOX_EDIT_VERSIONS_KEY, payload, auth.user?.id)
+  writeCreativeItem(GENBOX_EDIT_ACTIVE_KEY, activeId.value || '', auth.user?.id)
+}
+
+function clearVersions(): void {
+  if (running.value || !versions.value.length) return
+  if (!window.confirm('清空全部改图历史吗？仅清除本机当前账号的改图记录，不影响媒体库。')) return
+  versions.value = []
+  activeId.value = ''
+  persistVersions()
+  toastSuccess('已清空改图历史')
 }
 
 async function enhancePrompt(): Promise<void> {
@@ -505,6 +567,8 @@ async function enhancePrompt(): Promise<void> {
   finally { assistBusy.value = false }
 }
 
+restoreVersions()
+watch([versions, activeId], persistVersions, { deep: true, immediate: true })
 watch([annotations, shapes], scheduleMarkHistory, { deep: true })
 onMounted(() => {
   initMarkHistory()
@@ -551,6 +615,7 @@ onBeforeUnmount(() => {
 .up-genboxedit__compare { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .up-genboxedit__compare figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
 .up-genboxedit__compare img { width: 100%; max-height: 390px; object-fit: contain; border-radius: 8px; background: hsl(var(--muted)); }
+.up-genboxedit__imgmissing { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 220px; padding: 14px; border-radius: 8px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: 12px; text-align: center; }
 .up-genboxedit__compare figcaption { text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__lastprompt { margin: 0; font-size: 12px; line-height: 1.55; color: hsl(var(--muted-foreground)); white-space: pre-wrap; overflow-wrap: anywhere; }
 .up-genboxedit__versionactions { display: flex; gap: 6px; flex-wrap: wrap; }
@@ -559,6 +624,7 @@ onBeforeUnmount(() => {
 .up-genboxedit__historyitem { flex: none; border: 2px solid transparent; border-radius: 7px; background: transparent; padding: 0; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }
 .up-genboxedit__historyitem.is-active { border-color: hsl(var(--primary)); }
 .up-genboxedit__historyitem img { width: 55px; height: 55px; object-fit: cover; border-radius: 5px; }
+.up-genboxedit__historymissing { display: inline-flex; align-items: center; justify-content: center; width: 55px; height: 55px; border-radius: 5px; background: hsl(var(--muted)); font-size: 10px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__historyitem span { font-size: 10px; color: hsl(var(--muted-foreground)); }
 @media (max-width: 1000px) { .up-genboxedit__grid { grid-template-columns: 1fr; } }
 </style>

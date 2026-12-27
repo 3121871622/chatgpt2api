@@ -57,9 +57,39 @@
           <div v-if="resultUrl" class="up-genboxexpand__result">
             <p class="up-kicker">RESULT</p>
             <img :src="resultUrl" alt="扩图结果" />
+            <div class="up-genboxexpand__check" :class="`is-${resultCheck.status}`">
+              <div class="up-genboxexpand__checkhead">
+                <span class="up-kicker">RESULT CHECK · 结果校验</span>
+                <ToneBadge v-if="resultCheckBadge" :label="resultCheckBadge" :tone="resultCheckTone" />
+              </div>
+              <dl class="up-genboxexpand__sizes">
+                <div><dt>目标</dt><dd>{{ targetSizeLabel }}</dd></div>
+                <div><dt>实际</dt><dd>{{ actualSizeLabel }}</dd></div>
+              </dl>
+              <p id="genbox-expand-check-detail" class="up-genboxexpand__verdict" aria-live="polite">{{ resultCheckDetail }}</p>
+              <p class="up-genboxexpand__threshold">抽检阈值：取原图中心 50% 区域，缩至 {{ CENTER_SAMPLE_EDGE }}×{{ CENTER_SAMPLE_EDGE }} 后比较 RGB 平均通道差；≤ {{ CENTER_MEAN_DIFF_THRESHOLD }}/255 视为保留，超过提示「中心画面可能被重绘」。尺寸不符一律阻止入库；跨域受限时只做尺寸校验并提示无法抽检。</p>
+              <div v-if="resultCheck.status === 'failed'" class="up-genboxexpand__checks">
+                <button type="button" class="up-btn up-btn--sm" @click="startResultCheck">重新校验</button>
+                <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="generate">{{ running ? '正在重新生成…' : '重新生成' }}</button>
+                <button type="button" class="up-btn up-btn--sm up-btn--danger" :disabled="running" @click="overrideOpen = true">仍要保存…</button>
+              </div>
+              <div v-if="overrideOpen" class="up-alert up-alert--danger up-genboxexpand__confirm" role="alertdialog" aria-labelledby="genbox-expand-override-title">
+                <UiIcon name="alert" :size="15" />
+                <div class="up-alert__body">
+                  <strong id="genbox-expand-override-title">确认仍要保存？</strong>
+                  <span>结果未通过校验，可能存在尺寸不符或中心画面被重绘。继续存入媒体库的风险由你确认。</span>
+                  <div class="up-genboxexpand__checks">
+                    <button type="button" class="up-btn up-btn--sm up-btn--danger" @click="saveResult(true)">确认仍要保存</button>
+                    <button type="button" class="up-btn up-btn--sm" @click="overrideOpen = false">取消</button>
+                  </div>
+                </div>
+              </div>
+            </div>
             <div class="up-genboxexpand__results">
-              <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="saveResult">存入媒体库</button>
+              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="saveBlocked" :aria-describedby="saveBlocked ? 'genbox-expand-check-detail' : undefined" @click="saveResult()">存入媒体库</button>
               <a :href="resultUrl" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
+              <span v-if="resultCheck.status === 'failed'" class="up-genboxexpand__blockedhint">校验未通过，已阻止存入媒体库</span>
+              <span v-else-if="resultCheck.status === 'checking'" class="up-field__hint">校验完成前暂不能存入</span>
             </div>
           </div>
         </template>
@@ -72,11 +102,22 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
+import ToneBadge from '../components/ToneBadge.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
+import {
+  CENTER_MEAN_DIFF_THRESHOLD,
+  CENTER_SAMPLE_EDGE,
+  centerSampleRects,
+  computeExpandedTarget,
+  meanChannelDifference,
+  sourcePlacement,
+} from '../genboxExpandCheck'
+import type { PixelRect, PixelSize } from '../genboxExpandCheck'
+import type { Tone } from '../types'
 import { toastSuccess } from '../toast'
 
 const model = ref('')
@@ -111,15 +152,296 @@ const modelAvailable = computed(
   () => !!model.value && imageModels.value.some((item) => item.model === model.value),
 )
 
-const targetSize = computed(() => {
-  if (!sourceWidth.value || !sourceHeight.value) return { width: 0, height: 0 }
-  const factor = 1 + (percent.value / 100) * 2
-  let width = direction.value === 'vertical' ? sourceWidth.value : Math.round(sourceWidth.value * factor)
-  let height = direction.value === 'horizontal' ? sourceHeight.value : Math.round(sourceHeight.value * factor)
-  const scale = Math.min(1, 2048 / Math.max(width, height))
-  width = Math.max(1, Math.round(width * scale))
-  height = Math.max(1, Math.round(height * scale))
-  return { width, height }
+type ExpandCheckStatus = 'idle' | 'checking' | 'passed' | 'warning' | 'failed' | 'skipped'
+type CenterCheckStatus = 'pass' | 'fail' | 'unavailable' | 'skipped'
+
+interface ExpandExpectation extends PixelSize {
+  sourceWidth: number
+  sourceHeight: number
+  sourceUrl: string
+}
+
+interface ExpandResultCheck {
+  status: ExpandCheckStatus
+  targetWidth: number
+  targetHeight: number
+  actualWidth: number
+  actualHeight: number
+  sizePass: boolean | null
+  center: CenterCheckStatus
+  meanDiff: number | null
+  detail: string
+}
+
+function emptyResultCheck(): ExpandResultCheck {
+  return {
+    status: 'idle',
+    targetWidth: 0,
+    targetHeight: 0,
+    actualWidth: 0,
+    actualHeight: 0,
+    sizePass: null,
+    center: 'skipped',
+    meanDiff: null,
+    detail: '',
+  }
+}
+
+const resultCheck = ref<ExpandResultCheck>(emptyResultCheck())
+const resultExpectation = ref<ExpandExpectation | null>(null)
+const overrideOpen = ref(false)
+let validationRun = 0
+
+const targetSize = computed(() =>
+  computeExpandedTarget({ width: sourceWidth.value, height: sourceHeight.value }, direction.value, percent.value),
+)
+
+const CHECK_LOAD_TIMEOUT_MS = 10000
+
+function loadCheckImage(url: string, useCors: boolean): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new Image()
+    if (useCors) image.crossOrigin = 'anonymous'
+    let settled = false
+    const timer = window.setTimeout(() => {
+      if (settled) return
+      settled = true
+      image.onload = null
+      image.onerror = null
+      reject(new Error('图片加载超时'))
+    }, CHECK_LOAD_TIMEOUT_MS)
+    image.onload = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      image.onload = null
+      image.onerror = null
+      if (image.naturalWidth > 0 && image.naturalHeight > 0) resolve(image)
+      else reject(new Error('图片尺寸为空'))
+    }
+    image.onerror = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      image.onload = null
+      image.onerror = null
+      reject(new Error('图片加载失败'))
+    }
+    image.src = url
+  })
+}
+
+/**
+ * Prefer a CORS-enabled load so the canvas stays readable. If the server does
+ * not allow CORS, fall back to a plain <img> load which still exposes
+ * naturalWidth/naturalHeight — the centre sample is then simply skipped.
+ */
+async function loadCheckImageForPixels(
+  url: string,
+): Promise<{ image: HTMLImageElement; readable: boolean } | null> {
+  try {
+    return { image: await loadCheckImage(url, true), readable: true }
+  } catch {
+    /* cross-origin images may not opt into CORS; try dimensions-only next */
+  }
+  try {
+    return { image: await loadCheckImage(url, false), readable: false }
+  } catch {
+    return null
+  }
+}
+
+function sampleCheckImage(image: HTMLImageElement, rect: PixelRect, edge: number): ImageData | null {
+  if (!(rect.width > 0) || !(rect.height > 0)) return null
+  const canvas = document.createElement('canvas')
+  canvas.width = edge
+  canvas.height = edge
+  const ctx = canvas.getContext('2d', { willReadFrequently: true })
+  if (!ctx) return null
+  // Compare opaque samples so transparent PNG source pixels are not counted as
+  // a redraw just because the background behind them differs.
+  ctx.fillStyle = '#fff'
+  ctx.fillRect(0, 0, edge, edge)
+  ctx.imageSmoothingEnabled = true
+  ctx.imageSmoothingQuality = 'high'
+  ctx.drawImage(image, rect.x, rect.y, rect.width, rect.height, 0, 0, edge, edge)
+  return ctx.getImageData(0, 0, edge, edge)
+}
+
+function invalidateResultCheck(): void {
+  validationRun += 1
+  overrideOpen.value = false
+  resultCheck.value = emptyResultCheck()
+}
+
+function startResultCheck(): void {
+  if (!resultUrl.value) return
+  const token = ++validationRun
+  overrideOpen.value = false
+  const expectation = resultExpectation.value
+  if (!expectation || !expectation.width || !expectation.height) {
+    resultCheck.value = {
+      ...emptyResultCheck(),
+      status: 'skipped',
+      detail: '原图或画布数据缺失，无法确定预期目标尺寸，已跳过校验。',
+    }
+    return
+  }
+  resultCheck.value = {
+    ...emptyResultCheck(),
+    status: 'checking',
+    targetWidth: expectation.width,
+    targetHeight: expectation.height,
+    detail: '正在加载结果图并校验尺寸与中心区…',
+  }
+  void runResultCheck(resultUrl.value, expectation, token)
+}
+
+async function runResultCheck(url: string, expectation: ExpandExpectation, token: number): Promise<void> {
+  const loaded = await loadCheckImageForPixels(url)
+  if (token !== validationRun) return
+  if (!loaded) {
+    resultCheck.value = {
+      ...resultCheck.value,
+      status: 'failed',
+      detail: '无法加载结果图片，未能完成尺寸与中心区校验。',
+    }
+    return
+  }
+  const actual = { width: loaded.image.naturalWidth, height: loaded.image.naturalHeight }
+  const sizePass = actual.width === expectation.width && actual.height === expectation.height
+  let center: CenterCheckStatus = 'skipped'
+  let meanDiff: number | null = null
+  let centerNote = ''
+  if (!loaded.readable) {
+    center = 'unavailable'
+    centerNote = '图片跨域受限，无法读取像素，无法抽检中心区'
+  } else if (!expectation.sourceUrl || !expectation.sourceWidth || !expectation.sourceHeight) {
+    center = 'unavailable'
+    centerNote = '原图数据缺失，无法抽检中心区'
+  } else {
+    let sourceImage: HTMLImageElement | null = null
+    try {
+      sourceImage = await loadCheckImage(expectation.sourceUrl, false)
+    } catch {
+      sourceImage = null
+    }
+    if (token !== validationRun) return
+    if (!sourceImage) {
+      center = 'unavailable'
+      centerNote = '原图未能加载，无法抽检中心区'
+    } else {
+      try {
+        const rects = centerSampleRects(
+          { width: expectation.width, height: expectation.height },
+          actual,
+          { width: expectation.sourceWidth, height: expectation.sourceHeight },
+        )
+        const sourceSample = rects ? sampleCheckImage(sourceImage, rects.source, CENTER_SAMPLE_EDGE) : null
+        const resultSample = rects ? sampleCheckImage(loaded.image, rects.output, CENTER_SAMPLE_EDGE) : null
+        if (!sourceSample || !resultSample) {
+          center = 'unavailable'
+          centerNote = '中心区几何数据不足，无法抽检'
+        } else {
+          meanDiff = meanChannelDifference(sourceSample.data, resultSample.data)
+          center = meanDiff > CENTER_MEAN_DIFF_THRESHOLD ? 'fail' : 'pass'
+        }
+      } catch {
+        center = 'unavailable'
+        centerNote = '结果图无法读取像素，无法抽检中心区'
+      }
+    }
+  }
+  if (token !== validationRun) return
+  const failed = !sizePass || center === 'fail'
+  resultCheck.value = {
+    ...resultCheck.value,
+    status: failed ? 'failed' : center === 'pass' ? 'passed' : 'warning',
+    actualWidth: actual.width,
+    actualHeight: actual.height,
+    sizePass,
+    center,
+    meanDiff,
+    detail: centerNote,
+  }
+}
+
+const resultCheckBadge = computed(() => {
+  switch (resultCheck.value.status) {
+    case 'checking':
+      return '校验中…'
+    case 'passed':
+      return '校验通过'
+    case 'warning':
+      return '警告 · 仅尺寸通过'
+    case 'failed':
+      return '未通过 · 已阻止入库'
+    case 'skipped':
+      return '已跳过校验'
+    default:
+      return ''
+  }
+})
+
+const resultCheckTone = computed<Tone>(() => {
+  switch (resultCheck.value.status) {
+    case 'passed':
+      return 'success'
+    case 'warning':
+      return 'warning'
+    case 'failed':
+      return 'danger'
+    case 'checking':
+      return 'info'
+    default:
+      return 'muted'
+  }
+})
+
+const targetSizeLabel = computed(() => {
+  const { targetWidth, targetHeight } = resultCheck.value
+  return targetWidth && targetHeight ? `${targetWidth} × ${targetHeight} px` : '—'
+})
+
+const actualSizeLabel = computed(() => {
+  const { actualWidth, actualHeight, status } = resultCheck.value
+  if (actualWidth && actualHeight) return `${actualWidth} × ${actualHeight} px`
+  return status === 'checking' ? '测量中…' : '—'
+})
+
+const resultCheckDetail = computed(() => {
+  const check = resultCheck.value
+  if (check.status === 'idle') return ''
+  if (check.status === 'checking') return check.detail || '正在加载结果图并校验尺寸与中心区…'
+  if (check.status === 'skipped') return check.detail || '原图或画布数据缺失，已跳过校验。'
+  if (check.status === 'failed' && !check.actualWidth) {
+    return `${check.detail || '无法加载结果图片，未能完成校验。'} 已阻止存入媒体库；可重新校验、重新生成，或选择「仍要保存」并确认风险。`
+  }
+  const parts: string[] = []
+  if (check.sizePass === false) {
+    parts.push(`尺寸不符：目标 ${check.targetWidth} × ${check.targetHeight} px，实际 ${check.actualWidth} × ${check.actualHeight} px。`)
+  } else if (check.sizePass === true) {
+    parts.push('尺寸与目标一致。')
+  }
+  if (check.center === 'pass' && check.meanDiff !== null) {
+    parts.push(`中心区抽检通过：RGB 平均通道差 ${check.meanDiff.toFixed(1)} / 255（阈值 ≤ ${CENTER_MEAN_DIFF_THRESHOLD}）。`)
+  } else if (check.center === 'fail' && check.meanDiff !== null) {
+    parts.push(`中心画面可能被重绘：中心区 RGB 平均通道差 ${check.meanDiff.toFixed(1)} / 255，超过阈值 ${CENTER_MEAN_DIFF_THRESHOLD}。`)
+  } else if (check.center === 'unavailable') {
+    parts.push(`${check.detail || '无法读取像素，无法抽检中心区'}。`)
+  } else if (check.center === 'skipped') {
+    parts.push('中心区未抽检。')
+  }
+  if (check.status === 'warning') parts.push('仅完成尺寸校验，可继续存入媒体库。')
+  if (check.status === 'failed') {
+    parts.push('已阻止存入媒体库；可重新校验、重新生成，或选择「仍要保存」并确认风险。')
+  }
+  return parts.join(' ')
+})
+
+const saveBlocked = computed(() => {
+  const status = resultCheck.value.status
+  return status === 'checking' || status === 'failed'
 })
 
 function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: string } | null> {
@@ -139,10 +461,11 @@ function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: stri
   ctx.restore()
   ctx.fillStyle = 'rgba(250, 245, 235, 0.16)'
   ctx.fillRect(0, 0, width, height)
-  const scale = Math.min(1, width / source.naturalWidth, height / source.naturalHeight)
-  const dw = Math.round(source.naturalWidth * scale)
-  const dh = Math.round(source.naturalHeight * scale)
-  ctx.drawImage(source, Math.round((width - dw) / 2), Math.round((height - dh) / 2), dw, dh)
+  const placement = sourcePlacement(
+    { width, height },
+    { width: source.naturalWidth, height: source.naturalHeight },
+  )
+  ctx.drawImage(source, placement.x, placement.y, placement.width, placement.height)
   return new Promise((resolve) => {
     canvas.toBlob((blob) => {
       if (!blob) { resolve(null); return }
@@ -165,6 +488,8 @@ async function refreshExpanded(): Promise<void> {
   expandedWidth.value = targetSize.value.width
   expandedHeight.value = targetSize.value.height
   resultUrl.value = ''
+  resultExpectation.value = null
+  invalidateResultCheck()
 }
 
 async function pickFile(event: Event): Promise<void> {
@@ -193,9 +518,19 @@ watch([direction, percent], () => { void refreshExpanded() })
 async function generate(): Promise<void> {
   if (running.value || !expandedFile.value) return
   if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
+  // The request can outlive a direction/percent change, so remember the exact
+  // geometry the result must satisfy (and the source that was sent) up front.
+  const expectation: ExpandExpectation = {
+    width: targetSize.value.width,
+    height: targetSize.value.height,
+    sourceWidth: sourceWidth.value,
+    sourceHeight: sourceHeight.value,
+    sourceUrl: sourcePreview.value,
+  }
   running.value = true
   error.value = ''
   resultUrl.value = ''
+  invalidateResultCheck()
   try {
     const form = new FormData()
     form.append('prompt', `${prompt.value.trim() || '自然补全扩展区域'}\n\n请只把新增的扩展区域自然补全，保持原始图像区域的主体、构图和细节不变；不得出现边框、白边或重复画面。`)
@@ -207,19 +542,25 @@ async function generate(): Promise<void> {
     const result = await workshopApi.edit(form)
     const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    resultExpectation.value = expectation
     resultUrl.value = images[0]
+    startResultCheck()
     toastSuccess('扩图完成')
   } catch (err) { error.value = errorMessage(err, '扩图失败，请稍后重试') }
   finally { running.value = false }
 }
 
-function saveResult(): void {
+function saveResult(force = false): void {
   if (!resultUrl.value) return
+  if (saveBlocked.value && !(force && resultCheck.value.status === 'failed')) return
   const result = addGenBoxLibrary({ url: resultUrl.value, prompt: prompt.value.trim() || '扩图', model: model.value, source: 'edit' })
-  toastSuccess(result === 'added' ? '已存入 GenBox 媒体库' : '这张图已在媒体库中')
+  overrideOpen.value = false
+  if (result === 'duplicate') toastSuccess('这张图已在媒体库中')
+  else toastSuccess(force ? '已按风险确认存入 GenBox 媒体库' : '已存入 GenBox 媒体库')
 }
 
 onBeforeUnmount(() => {
+  validationRun += 1
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
 })
@@ -242,6 +583,24 @@ onBeforeUnmount(() => {
 .up-genboxexpand__result { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
 .up-genboxexpand__result img { width: 100%; max-height: 600px; object-fit: contain; border-radius: 8px; display: block; }
 .up-genboxexpand__results { display: flex; gap: 6px; flex-wrap: wrap; }
+.up-genboxexpand__check { display: flex; flex-direction: column; gap: 7px; padding: 10px 12px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); }
+.up-genboxexpand__check.is-failed { border-color: hsl(var(--tone-error-border) / .55); background: hsl(var(--tone-error-bg)); }
+.up-genboxexpand__check.is-warning { border-color: hsl(var(--tone-warning-border) / .55); background: hsl(var(--tone-warning-bg)); }
+.up-genboxexpand__check.is-passed { border-color: hsl(var(--tone-success-border) / .55); background: hsl(var(--tone-success-bg)); }
+.up-genboxexpand__checkhead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-genboxexpand__sizes { display: flex; flex-wrap: wrap; gap: 4px 18px; margin: 0; }
+.up-genboxexpand__sizes > div { display: flex; align-items: baseline; gap: 6px; }
+.up-genboxexpand__sizes dt { color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-genboxexpand__sizes dd { margin: 0; font-family: var(--font-mono); font-size: 13px; font-weight: 600; }
+.up-genboxexpand__verdict { margin: 0; font-size: 13px; line-height: 1.55; }
+.up-genboxexpand__check.is-failed .up-genboxexpand__verdict { color: hsl(var(--tone-error-foreground)); }
+.up-genboxexpand__check.is-warning .up-genboxexpand__verdict { color: hsl(var(--tone-warning-foreground)); }
+.up-genboxexpand__threshold { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.55; }
+.up-genboxexpand__check.is-failed .up-genboxexpand__threshold,
+.up-genboxexpand__check.is-warning .up-genboxexpand__threshold { color: inherit; }
+.up-genboxexpand__checks { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.up-genboxexpand__confirm { padding: 8px 10px; }
+.up-genboxexpand__blockedhint { color: hsl(var(--tone-error-strong)); font-size: 12px; font-weight: 600; }
 .up-genboxexpand__empty { display: flex; flex-direction: column; align-items: center; gap: 7px; text-align: center; color: hsl(var(--muted-foreground)); font-size: 12px; padding: 50px 14px; }
 @media (max-width: 1000px) { .up-genboxexpand__grid { grid-template-columns: 1fr; } }
 </style>

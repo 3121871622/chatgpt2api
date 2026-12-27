@@ -8,6 +8,19 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.25] 2026-12-27 11:20 — 创意深水区：刷新可恢复、在线蒙版、扩图校验、画布对齐（正式版）
+
+### Added / Changed — 四个并行前端任务合并
+- **G03 持久化**：新 `genboxHistory.ts`；GenBox 对比 runs（max12）和改图 versions+activeId（max20）按用户 scoped localStorage 持久化。刷新恢复顺序/图片/提示词；`running` 恢复为“页面刷新导致中断，可点重试”，不自动重跑，rerun 可用；blob/超大 data URL 安全降级；新增清空历史 confirm（清版本+activeId，不影响媒体库/其他用户/后端）。
+- **G09 Klong 在线蒙版**：新 `KlongMaskEditor.vue`（AppDialog 900px，参考图底图）；画笔/橡皮、笔刷大小、24 步撤销/重做、清空、反选；按自然尺寸导出同尺寸 RGBA PNG（蓝色覆盖=透明=重绘，未覆盖=白=保留），写回现有 maskFile/maskPreview（`在线蒙版.png`），清除蒙版联动；尺寸不一致 alert+禁用应用、重开可从 alpha 反演已有蒙版、DPR2/CSS 缩放坐标正确；无参考图或生成中禁用。`workshopApi.edit` 格式未动。
+- **G11 扩图结果校验**：新 `genboxExpandCheck.ts`；生成后比较目标/实际 naturalWidth/Height 必须 exact，中心 50% 区域缩放 64×64 比 RGB 平均通道差（阈值 24/255）；尺寸/中心不通过显示 badge 并阻止存媒体库，提供重新校验/重新生成/“仍要保存…”二次确认；跨域只做尺寸校验并 warning 不阻断；缺画布数据 skipped 不误报。
+- **G13 画布增强**：WorkshopStudio 多选≥2 显示 6 种对齐 + 水平/垂直等距分布（等距需≥3；按节点包围盒/DOM尺寸，保持选择，进入现有 undo，notes/未选不动）；悬停/选中直接上下游节点与连线高亮（is-upstream/is-downstream/is-lineage/is-dimmed），其余边淡化，不改 parentId/schema。
+- 验证：各任务 mock browser 136/136（G03）、49/49（G09）、78/78（G11）、182/182+静态27（G13），旧回归全部通过；合并后 `tsc --noEmit`、`npm run build` 通过（user bundle 含全部新 class/文案）。0 JS/console error。
+
+### Verification — 2.8.25
+- 真实线上临时用户登录后五页冒烟：`/user/#/genbox`、`genbox/edit`、`genbox/expand`、`klong`、`canvas` 均加载 `.up-view`，Klong 页面已出现「在线画蒙版」；0 未捕获 JS 异常/0 console error。详细交互断言由合并前的 headless mock 验收完成（G03 136/136、G09 49/49、G11 78/78、G13 182/182 + 静态 27），状态已清理。
+- 部署：2026-12-27 11:22 CST `qingmeng-gpt:2.8.25`（`sha256:7a6638f860408fd08ed2182f7d13ba888072285c1ce0daaef41afea10516577c`），`/version=2.8.25`、healthy；DB 快照 `/root/qingmeng_before_305.sql.gz`（48,407,832B）；备份 tag `qingmeng/qingmeng-gpt:2.8.25-pre-210-20261227-032201`。
+
 ## [2.8.24] 2026-12-27 10:44 — 修复创意入口绘制中的转圈加载动画（正式版）
 
 ### Fixed — loader 图标从不旋转

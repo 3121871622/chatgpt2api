@@ -103,15 +103,38 @@
           </div>
           <p v-else class="up-field__hint">上传一张图后，Agent 的提示词会用于「基于参考图」的图片编辑；不传则按文生图。</p>
         </div>
-        <div v-if="referencePreview" class="up-klong__refbox">
-          <label for="klong-mask" class="up-btn up-btn--sm up-klong__pick">选择蒙版（可选）</label>
-          <input id="klong-mask" type="file" accept="image/png,image/jpeg,image/webp" class="up-klong__file" @change="pickMask" />
+        <div class="up-klong__refbox">
+          <div class="up-klong__maskrow">
+            <label
+              for="klong-mask"
+              class="up-btn up-btn--sm up-klong__pick"
+              :class="{ 'is-disabled': !referenceFile }"
+              :aria-disabled="!referenceFile || undefined"
+            >选择蒙版（可选）</label>
+            <input
+              id="klong-mask"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              class="up-klong__file"
+              :disabled="!referenceFile"
+              @change="pickMask"
+            />
+            <button
+              type="button"
+              class="up-btn up-btn--sm"
+              :disabled="!referenceFile || generatingAny"
+              :title="!referenceFile ? '请先选择参考图' : (generatingAny ? '图片生成中，请稍后再编辑蒙版' : '在参考图上在线画笔/橡皮绘制蒙版')"
+              @click="openMaskEditor"
+            >在线画蒙版</button>
+          </div>
           <div v-if="maskPreview" class="up-klong__refpreview">
             <img :src="maskPreview" alt="Klong 蒙版" />
             <div><strong>{{ maskName }}</strong><span>透明区域 = 让模型重绘</span></div>
-            <button type="button" class="up-linkbtn" @click="clearMask">移除</button>
+            <button type="button" class="up-linkbtn" @click="clearMask">清除蒙版</button>
           </div>
-          <p v-else class="up-field__hint">可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。</p>
+          <p v-else class="up-field__hint">
+            {{ referenceFile ? '可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。' : '先选择参考图后，才可选择或在线绘制蒙版。' }}
+          </p>
         </div>
         <p class="up-field__hint">{{ klongBillingHint }}</p>
         <p v-if="modelsError" class="up-klong__err">
@@ -120,12 +143,21 @@
         </p>
       </aside>
     </div>
+
+    <KlongMaskEditor
+      :open="maskEditorOpen"
+      :reference-file="referenceFile"
+      :existing-mask="maskFile"
+      @close="maskEditorOpen = false"
+      @apply="applyOnlineMask"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -162,6 +194,7 @@ const skills = [
   { id: 'product', label: '产品摄影', description: '棚拍质感、材质细节、干净高级。', instruction: '产品摄影：棚拍布光、干净背景、材质与细节清晰、画面高级有质感；保持产品形态真实，不添加水印或无关文字。' },
 ]
 const messages = ref<KlongMessage[]>([])
+const generatingAny = computed(() => messages.value.some((message) => message.generating))
 const sessions = ref<KlongSession[]>([])
 const showSessions = ref(false)
 const chatImportInput = ref<HTMLInputElement | null>(null)
@@ -183,6 +216,7 @@ const maskFile = ref<File | null>(null)
 const maskPreview = ref('')
 const maskName = ref('')
 let maskObjectUrl = ''
+const maskEditorOpen = ref(false)
 const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 
 const imageOperation = computed<CreativeOperation>(() => (referenceFile.value ? 'image.edit' : 'image.generate'))
@@ -285,6 +319,7 @@ function pickMask(event: Event): void {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  if (!referenceFile.value) { error.value = '请先选择参考图，再选择蒙版'; return }
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为蒙版'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '蒙版不能超过 50MB'; return }
   if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
@@ -295,11 +330,30 @@ function pickMask(event: Event): void {
   error.value = ''
 }
 function clearMask(): void {
+  maskEditorOpen.value = false
   if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
   maskObjectUrl = ''
   maskFile.value = null
   maskPreview.value = ''
   maskName.value = ''
+}
+
+function openMaskEditor(): void {
+  if (!referenceFile.value) { error.value = '请先选择参考图，再在线画蒙版'; return }
+  if (generatingAny.value) { error.value = '图片正在生成中，请稍后再编辑蒙版'; return }
+  error.value = ''
+  maskEditorOpen.value = true
+}
+
+function applyOnlineMask(file: File): void {
+  if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
+  maskObjectUrl = URL.createObjectURL(file)
+  maskFile.value = file
+  maskPreview.value = maskObjectUrl
+  maskName.value = '在线蒙版.png'
+  maskEditorOpen.value = false
+  error.value = ''
+  toastSuccess('已生成在线蒙版，可与参考图一起用于生成')
 }
 async function useResultAsReference(url: string): Promise<void> {
   try {
@@ -571,6 +625,8 @@ onBeforeUnmount(() => { save(); clearReference() })
 .up-klong__options { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .up-klong__file { display: none; }
 .up-klong__pick { cursor: pointer; flex-direction: row !important; align-items: center; justify-content: center; }
+.up-klong__pick.is-disabled { opacity: .55; cursor: not-allowed; pointer-events: none; }
+.up-klong__maskrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .up-klong__refbox { display: flex; flex-direction: column; gap: 5px; }
 .up-klong__refpreview { display: flex; align-items: center; gap: 7px; border: 1px solid hsl(var(--border)); border-radius: 8px; padding: 5px; }
 .up-klong__refpreview img { width: 48px; height: 48px; object-fit: cover; border-radius: 5px; }

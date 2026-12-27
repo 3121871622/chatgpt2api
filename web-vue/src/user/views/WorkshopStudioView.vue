@@ -114,6 +114,18 @@
           <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入画布</button>
           <input ref="importInput" class="up-studio__file" type="file" accept="application/json,.json" @change="importCanvas" />
         </div>
+        <div v-if="selectedNodeCount >= 2" class="up-studio__aligntools" role="toolbar" aria-label="对齐与等距分布">
+          <span class="up-field__hint">对齐与分布（{{ selectedNodeCount }} 个节点）</span>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的左边缘对齐到最左侧边界（可撤销）" aria-label="左对齐" @click="alignSelected('left')">左对齐</button>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的水平中线对齐到选中区域中心（可撤销）" aria-label="水平居中" @click="alignSelected('hcenter')">水平居中</button>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的右边缘对齐到最右侧边界（可撤销）" aria-label="右对齐" @click="alignSelected('right')">右对齐</button>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的上边缘对齐到最上方边界（可撤销）" aria-label="顶对齐" @click="alignSelected('top')">顶对齐</button>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的垂直中线对齐到选中区域中心（可撤销）" aria-label="垂直居中" @click="alignSelected('vcenter')">垂直居中</button>
+          <button type="button" class="up-btn up-btn--sm" title="将选中节点的下边缘对齐到最下方边界（可撤销）" aria-label="底对齐" @click="alignSelected('bottom')">底对齐</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="selectedNodeCount < 3" :title="selectedNodeCount < 3 ? '等距分布至少需要选择 3 个节点' : '在水平方向（X 轴）等距分布，首尾边界保持不动，可撤销'" aria-label="水平等距分布" @click="distributeSelected('x')">水平等距分布</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="selectedNodeCount < 3" :title="selectedNodeCount < 3 ? '等距分布至少需要选择 3 个节点' : '在垂直方向（Y 轴）等距分布，首尾边界保持不动，可撤销'" aria-label="垂直等距分布" @click="distributeSelected('y')">垂直等距分布</button>
+          <span class="up-field__hint">只作用于选中的提示词节点，便签不移动</span>
+        </div>
         <div v-if="showLibrary" class="up-canvaslibrary">
           <div class="up-canvaslibrary__head">
             <div><p class="up-kicker">ASSET LIBRARY</p><strong>画布素材库</strong><span class="up-field__hint">来自 GenBox 媒体库（本地）</span></div>
@@ -139,7 +151,7 @@
           <div class="up-studiocanvas__inner" :style="{ width: `${canvasWidth}px`, height: `${canvasHeight}px`, transform: `scale(${zoom})` }">
           <svg v-if="edges.length" class="up-studioedges" :width="canvasWidth" :height="canvasHeight" :viewBox="`0 0 ${canvasWidth} ${canvasHeight}`" aria-hidden="true">
             <defs><marker id="studio-edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="currentColor" /></marker></defs>
-            <line v-for="edge in edges" :key="edge.id" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
+            <line v-for="edge in edges" :key="edge.id" :data-edge-id="edge.id" :class="{ 'is-lineage': lineage.edges.has(edge.id), 'is-dimmed': lineage.active && !lineage.edges.has(edge.id) }" :x1="edge.x1" :y1="edge.y1" :x2="edge.x2" :y2="edge.y2" marker-end="url(#studio-edge-arrow)" />
           </svg>
           <div v-if="selectionBox" class="up-studioselection" :style="selectionBoxStyle"></div>
           <div v-for="note in notes" :key="note.id" class="up-canvasnote" :style="{ left: `${note.x}px`, top: `${note.y}px` }" @pointerdown="startNoteDrag($event, note)">
@@ -147,11 +159,12 @@
             <span class="up-canvasnote__handle">便签 · 拖动</span>
             <textarea v-model="note.text" class="up-canvasnote__text" rows="3" maxlength="2000" placeholder="写点提示或想法…" @pointerdown.stop @click.stop></textarea>
           </div>
-          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)">
+          <article v-for="(round, index) in rounds" :key="round.id" class="up-canvasnode" :class="[`is-${round.status}`, { 'is-selected': selectedIds.includes(round.id), 'is-hovered': hoveredNodeId === round.id, 'is-lineage': lineage.parents.has(round.id) || lineage.children.has(round.id), 'is-upstream': lineage.parents.has(round.id), 'is-downstream': lineage.children.has(round.id) }]" :style="{ left: `${round.x}px`, top: `${round.y}px` }" @click="onNodeClick($event, round)" @pointerenter="setHoveredNode(round.id)" @pointerleave="clearHoveredNode(round.id)">
             <header class="up-canvasnode__head" @pointerdown="startDrag($event, round)">
               <div class="up-canvasnode__headleft">
                 <button type="button" class="up-canvasnode__select" :aria-label="selectedIds.includes(round.id) ? '取消选择节点' : '选择节点'" :aria-pressed="selectedIds.includes(round.id)" @click.stop="toggleSelected(round.id)"><span v-if="selectedIds.includes(round.id)">✓</span></button>
                 <span class="up-kicker">PROMPT {{ index + 1 }}</span>
+                <span v-if="lineage.parents.has(round.id) || lineage.children.has(round.id)" class="up-canvasnode__lineage">{{ lineage.parents.has(round.id) ? (lineage.children.has(round.id) ? '上游·下游' : '上游') : '下游' }}</span>
               </div>
               <button type="button" class="up-canvasnode__del" aria-label="删除这个节点" title="删除节点" @click.stop="removeRound(round.id)"><UiIcon name="x" :size="14" /></button>
             </header>
@@ -257,6 +270,9 @@ type CanvasRound = {
 type ChatItem = { id: string; role: 'user' | 'assistant'; content: string; prompt: string }
 type CanvasNote = { id: string; text: string; x: number; y: number }
 type CanvasProject = { id: string; name: string; rounds: CanvasRound[]; chat: ChatItem[]; notes: CanvasNote[]; background: 'dots' | 'grid' | 'plain'; updatedAt: number }
+type CanvasBox = { round: CanvasRound; x: number; y: number; w: number; h: number }
+type AlignMode = 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom'
+type LineageState = { active: boolean; focus: Set<string>; parents: Set<string>; children: Set<string>; edges: Set<string> }
 
 const ROUNDS_KEY = 'qm_workshop_canvas_rounds_v1'
 const CHAT_KEY = 'qm_workshop_canvas_chat_v1'
@@ -325,6 +341,12 @@ const activeProjectId = ref('')
 const zoom = ref(1)
 const canvasEl = ref<HTMLElement | null>(null)
 const selectedIds = ref<string[]>([])
+const hoveredNodeId = ref('')
+// `.up-canvasnode` is a fixed-width card; its height follows the content.
+// Measure the rendered node and fall back to these layout constants when no
+// layout box exists (unmounted/hidden), so alignment never works with NaN.
+const NODE_FALLBACK_WIDTH = 354
+const NODE_FALLBACK_HEIGHT = 160
 const selectionBox = ref<{ x1: number; y1: number; x2: number; y2: number } | null>(null)
 const selectionBoxStyle = computed(() => {
   const box = selectionBox.value
@@ -334,6 +356,8 @@ const selectionBoxStyle = computed(() => {
     width: `${Math.abs(box.x2 - box.x1)}px`, height: `${Math.abs(box.y2 - box.y1)}px`,
   }
 })
+const selectedNodes = computed(() => rounds.value.filter((round) => selectedIds.value.includes(round.id)))
+const selectedNodeCount = computed(() => selectedNodes.value.length)
 const allSelected = computed(() => rounds.value.length > 0 && rounds.value.every((r) => selectedIds.value.includes(r.id)))
 const clipboardText = ref('')
 const clipboardCount = computed(() => {
@@ -366,7 +390,30 @@ const edges = computed(() => {
     .map((round) => {
       const parent = byId.get(round.parentId as string) as CanvasRound
       return { id: `${parent.id}->${round.id}`, x1: parent.x + 177, y1: parent.y + 145, x2: round.x + 177, y2: round.y + 25 }
-  })
+    })
+})
+const lineage = computed<LineageState>(() => {
+  const ids = new Set(rounds.value.map((round) => round.id))
+  const focus = new Set<string>()
+  if (hoveredNodeId.value && ids.has(hoveredNodeId.value)) focus.add(hoveredNodeId.value)
+  else for (const idValue of selectedIds.value) if (ids.has(idValue)) focus.add(idValue)
+  const parents = new Set<string>()
+  const children = new Set<string>()
+  const activeEdges = new Set<string>()
+  for (const round of rounds.value) {
+    const parentId = round.parentId || ''
+    if (!parentId || !ids.has(parentId)) continue
+    const edgeId = `${parentId}->${round.id}`
+    if (focus.has(round.id)) {
+      activeEdges.add(edgeId)
+      if (!focus.has(parentId)) parents.add(parentId)
+    }
+    if (focus.has(parentId)) {
+      activeEdges.add(edgeId)
+      if (!focus.has(round.id)) children.add(round.id)
+    }
+  }
+  return { active: focus.size > 0, focus, parents, children, edges: activeEdges }
 })
 const viewport = ref({ left: 0, top: 0, width: 0, height: 0 })
 const miniScale = computed(() => Math.min(200 / canvasWidth.value, 110 / canvasHeight.value))
@@ -447,6 +494,7 @@ function applyProject(project: CanvasProject): void {
   notes.value = cloneProjectData(project.notes || [])
   background.value = project.background || 'dots'
   selectedIds.value = []
+  hoveredNodeId.value = ''
   showLibrary.value = false
   referenceUrl.value = ''
   referenceSourceId.value = ''
@@ -901,6 +949,93 @@ function arrangeLayout(): void {
   toastSuccess(`已整理 ${ordered.length} 个节点布局（可撤销）`)
 }
 
+function roundCoordinate(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
+function commitHistoryNow(): void {
+  if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
+  const snapshot = historySnapshot()
+  if (snapshot === undoStack.value[undoStack.value.length - 1]) return
+  undoStack.value = [...undoStack.value, snapshot].slice(-50)
+  redoStack.value = []
+}
+
+function measureSelectedBoxes(): CanvasBox[] {
+  const nodes = Array.from(document.querySelectorAll<HTMLElement>('.up-canvasnode'))
+  const boxes: CanvasBox[] = []
+  rounds.value.forEach((round, index) => {
+    if (!selectedIds.value.includes(round.id)) return
+    const x = Number(round.x)
+    const y = Number(round.y)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return
+    const el = nodes[index]
+    const w = Number(el?.offsetWidth) || NODE_FALLBACK_WIDTH
+    const h = Number(el?.offsetHeight) || NODE_FALLBACK_HEIGHT
+    boxes.push({ round, x, y, w, h })
+  })
+  return boxes
+}
+
+function finishGeometryEdit(label: string, count: number, changed: boolean): void {
+  saveState()
+  if (changed) commitHistoryNow()
+  toastSuccess(changed ? `已${label} ${count} 个节点（可撤销）` : `${count} 个节点已${label}`)
+}
+
+const ALIGN_LABELS: Record<AlignMode, string> = {
+  left: '左对齐', hcenter: '水平居中', right: '右对齐',
+  top: '顶对齐', vcenter: '垂直居中', bottom: '底对齐',
+}
+
+function alignSelected(mode: AlignMode): void {
+  const boxes = measureSelectedBoxes()
+  if (boxes.length < 2) return
+  const left = Math.min(...boxes.map((box) => box.x))
+  const right = Math.max(...boxes.map((box) => box.x + box.w))
+  const top = Math.min(...boxes.map((box) => box.y))
+  const bottom = Math.max(...boxes.map((box) => box.y + box.h))
+  let changed = false
+  for (const box of boxes) {
+    if (mode === 'left' || mode === 'hcenter' || mode === 'right') {
+      const target = mode === 'left' ? left : mode === 'hcenter' ? (left + right - box.w) / 2 : right - box.w
+      const next = Math.max(2, roundCoordinate(target))
+      if (next !== box.round.x) { box.round.x = next; changed = true }
+    } else {
+      const target = mode === 'top' ? top : mode === 'vcenter' ? (top + bottom - box.h) / 2 : bottom - box.h
+      const next = Math.max(2, roundCoordinate(target))
+      if (next !== box.round.y) { box.round.y = next; changed = true }
+    }
+  }
+  finishGeometryEdit(ALIGN_LABELS[mode], boxes.length, changed)
+}
+
+function distributeSelected(axis: 'x' | 'y'): void {
+  const boxes = measureSelectedBoxes()
+  if (boxes.length < 3) return
+  const sizeOf = (box: CanvasBox): number => (axis === 'x' ? box.w : box.h)
+  const startOf = (box: CanvasBox): number => (axis === 'x' ? box.x : box.y)
+  const ordered = [...boxes].sort((a, b) => (startOf(a) + sizeOf(a) / 2) - (startOf(b) + sizeOf(b) / 2))
+  const start = Math.min(...ordered.map(startOf))
+  const end = Math.max(...ordered.map((box) => startOf(box) + sizeOf(box)))
+  const total = ordered.reduce((sum, box) => sum + sizeOf(box), 0)
+  const gap = (end - start - total) / (ordered.length - 1)
+  const shift = Math.max(0, 2 - start)
+  let cursor = start + shift
+  let changed = false
+  for (const box of ordered) {
+    const next = roundCoordinate(cursor)
+    if (axis === 'x') {
+      if (next !== box.round.x) { box.round.x = next; changed = true }
+    } else if (next !== box.round.y) {
+      box.round.y = next
+      changed = true
+    }
+    cursor += sizeOf(box) + gap
+  }
+  finishGeometryEdit(`${axis === 'x' ? '水平' : '垂直'}等距分布`, ordered.length, changed)
+}
+
 function toggleLibrary(): void {
   showLibrary.value = !showLibrary.value
   if (showLibrary.value) libraryItems.value = listGenBoxLibrary()
@@ -933,6 +1068,12 @@ function toggleSelected(idValue: string): void {
   selectedIds.value = selectedIds.value.includes(idValue)
     ? selectedIds.value.filter((id) => id !== idValue)
     : [...selectedIds.value, idValue]
+}
+function setHoveredNode(idValue: string): void {
+  hoveredNodeId.value = idValue
+}
+function clearHoveredNode(idValue: string): void {
+  if (hoveredNodeId.value === idValue) hoveredNodeId.value = ''
 }
 function onNodeClick(event: MouseEvent, round: CanvasRound): void {
   if (!(event.ctrlKey || event.metaKey || event.shiftKey)) return
@@ -1153,6 +1294,7 @@ watch(notes, scheduleHistory, { deep: true })
 watch(rounds, () => {
   const ids = new Set(rounds.value.map((round) => round.id))
   if (selectedIds.value.some((id) => !ids.has(id))) selectedIds.value = selectedIds.value.filter((id) => ids.has(id))
+  if (hoveredNodeId.value && !ids.has(hoveredNodeId.value)) hoveredNodeId.value = ''
 }, { deep: true })
 watch([zoom, rounds], () => { void nextTick(syncViewport) }, { deep: true })
 onMounted(async () => {
@@ -1231,6 +1373,10 @@ onBeforeUnmount(() => {
 .up-studiocanvas__inner { position: relative; transform-origin: top left; }
 .up-studioedges { position: absolute; inset: 0; pointer-events: none; z-index: 0; color: hsl(var(--primary)); overflow: visible; }
 .up-studioedges line { stroke: currentColor; stroke-width: 2; vector-effect: non-scaling-stroke; opacity: .55; }
+.up-studioedges line { transition: opacity .15s ease, stroke-width .15s ease; }
+.up-studioedges line.is-lineage { opacity: 1; stroke-width: 2.6; }
+.up-studioedges line.is-dimmed { opacity: .14; }
+.up-studio__aligntools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; padding: 8px 10px; border: 1px dashed hsl(var(--border)); border-radius: 9px; background: hsl(var(--muted) / .35); }
 .up-studioselection { position: absolute; z-index: 2; pointer-events: none; border: 1px dashed hsl(var(--primary)); background: hsl(var(--primary) / .12); border-radius: 3px; }
 .up-canvasnote { position: absolute; z-index: 1; width: 220px; border: 1px solid #fcd34d; border-radius: 8px; background: #fef3c7; color: #422006; padding: 8px; box-shadow: 0 4px 15px rgb(120 80 0 / .12); cursor: grab; touch-action: none; }
 .up-canvasnote:active { cursor: grabbing; }
@@ -1245,9 +1391,12 @@ onBeforeUnmount(() => {
 .up-canvasnode__head { display: flex; justify-content: space-between; align-items: center; cursor: grab; user-select: none; touch-action: none; }
 .up-canvasnode__head:active { cursor: grabbing; }
 .up-canvasnode__headleft { display: flex; align-items: center; gap: 6px; }
+.up-canvasnode__lineage { border-radius: 999px; background: hsl(var(--primary) / .12); color: hsl(var(--primary)); font-size: 10px; line-height: 1; padding: 2px 5px; white-space: nowrap; }
 .up-canvasnode__select { width: 17px; height: 17px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: transparent; color: hsl(var(--primary-foreground)); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; padding: 0; }
 .up-canvasnode.is-selected { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
 .up-canvasnode.is-selected .up-canvasnode__select { background: hsl(var(--primary)); border-color: hsl(var(--primary)); }
+.up-canvasnode.is-hovered { border-color: hsl(var(--primary) / .65); }
+.up-canvasnode.is-lineage { box-shadow: 0 0 0 2px hsl(var(--primary) / .55), 0 5px 18px hsl(var(--foreground) / .06); }
 .up-canvasnode__del { border: 0; background: transparent; color: hsl(var(--muted-foreground)); cursor: pointer; padding: 2px; }
 .up-canvasnode__prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.6; max-height: 158px; overflow: auto; }
 .up-canvasnode__meta { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; }
