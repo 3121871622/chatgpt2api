@@ -5,6 +5,7 @@ import itertools
 import re
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
@@ -24,7 +25,11 @@ from services.image_failure import (
     is_text_review_failure_code,
     public_image_error_message,
 )
-from services.protocol.error_response import anthropic_error_response, openai_error_response
+from services.protocol.error_response import (
+    anthropic_error_response,
+    openai_error_response,
+    protocol_public_error_detail,
+)
 from services.realtime_monitor_service import realtime_monitor_service
 from utils.diagnostics import (
     diagnostic_excerpt,
@@ -52,6 +57,24 @@ LOG_IMAGE_URL_RE = re.compile(r"(?:!\[[^\]]*\]\()(?P<url>(?:https?://|/images/|/
 PERF_WAIT_WARN_MS = 1000
 REQUEST_TEXT_EXCERPT_LIMIT = 1000
 REQUEST_TEXT_FULL_LIMIT = 50000
+
+
+def call_owner_scope_fields(identity: Mapping[str, Any] | None) -> dict[str, str]:
+    """Owner / caller-scope fields persisted with every call record.
+
+    Only an authenticated portal identity can be a user-scope owner.  Admin
+    identities and legacy unowned API keys stay system-scope; the owner is
+    never guessed from ``key_name`` or any request-controlled field.
+    """
+    if not isinstance(identity, Mapping):
+        return {"owner_user_id": "", "caller_scope": "system"}
+    role = str(identity.get("role") or "").strip().lower()
+    owner = "" if role == "admin" else str(identity.get("owner_user_id") or "").strip()
+    return {
+        "owner_user_id": owner,
+        "caller_scope": "user" if owner else "system",
+    }
+
 
 LogService = CallRecordService
 LogCursorMismatch = CallRecordCursorMismatch
@@ -460,11 +483,25 @@ def _protocol_error_response(
     sse: str,
     headers: dict[str, str] | None = None,
 ) -> JSONResponse:
-    message = str(exc)
-    if sse == "anthropic":
-        response = anthropic_error_response(message, status_code)
+    if isinstance(exc, HTTPException):
+        # Our own structured API errors (server_busy, request_too_large) pass
+        # through unchanged.
+        detail: object = exc.detail
     else:
-        response = openai_error_response(message, status_code)
+        # S-10: never mirror an upstream body back to /v1 callers.  The full
+        # diagnostic text still goes to the admin-visible call record / log.
+        detail = protocol_public_error_detail(exc)
+        logger.warning({
+            "event": "protocol_error_sanitized",
+            "error_type": type(exc).__name__,
+            "code": detail["error"]["code"],
+            "status_code": status_code,
+            "error": diagnostic_excerpt(str(exc), 800),
+        })
+    if sse == "anthropic":
+        response = anthropic_error_response(detail, status_code)
+    else:
+        response = openai_error_response(detail, status_code)
     if headers:
         response.headers.update(headers)
     return response
@@ -976,6 +1013,7 @@ class LoggedCall:
             "status": status,
             "image_request": self._is_image_request(),
         }
+        detail.update(call_owner_scope_fields(self.identity))
         if self.perf_timings:
             detail["perf"] = dict(self.perf_timings)
         request_excerpt = _request_excerpt(self.request_text)

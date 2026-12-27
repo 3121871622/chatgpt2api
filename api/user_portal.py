@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 from datetime import datetime, timezone
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.support import request_client_ip
 from services import user_portal_service as portal
 from services.auth_service import auth_service
-from services.storage.user_center_models import UserSecurityTokenModel
+from services.auth_rate_limit import auth_rate_limiters
 from services.user_security_service import SecurityError, user_security_service
 from services.user_portal_service import (
     CSRF_HEADER_NAME,
@@ -66,12 +68,14 @@ class EmailCodeRequest(_StrictModel):
 
 class PasswordResetRequest(_StrictModel):
     email: str
+    captcha: dict[str, Any] | None = None
 
 
 class PasswordResetConfirmRequest(_StrictModel):
     email: str
     code: str
     password: str
+    captcha: dict[str, Any] | None = None
 
 
 class ProfilePatch(_StrictModel):
@@ -147,10 +151,71 @@ def _key_prefix(item: dict[str, object]) -> str:
 
 
 def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
-    return str(request.client.host if request.client else "")
+    return request_client_ip(request)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _rate_limit_error(retry_after: int) -> HTTPException:
+    seconds = max(1, int(retry_after or 1))
+    return HTTPException(
+        status_code=429,
+        detail={
+            "error": "请求过于频繁，请稍后再试",
+            "code": "rate_limited",
+            "retry_after": seconds,
+        },
+        headers={"Retry-After": str(seconds)},
+    )
+
+
+def _enforce_rate_limit(limiter: Any, key: object) -> None:
+    decision = limiter.hit(str(key or "unknown"))
+    if not decision.allowed:
+        raise _rate_limit_error(decision.retry_after)
+
+
+def _email_code_http_error(exc: Exception) -> HTTPException:
+    """Map an EmailCodeError to HTTP; too-many-attempts becomes 429."""
+    retry_after = int(getattr(exc, "retry_after", 0) or 0)
+    if retry_after > 0:
+        seconds = max(1, retry_after)
+        return HTTPException(
+            status_code=429,
+            detail={
+                "error": str(exc),
+                "code": str(getattr(exc, "code", "") or "too_many_attempts"),
+                "retry_after": seconds,
+            },
+            headers={"Retry-After": str(seconds)},
+        )
+    return HTTPException(status_code=400, detail={"error": str(exc)})
+
+
+def _two_factor_locked(retry_after: int) -> HTTPException:
+    seconds = max(1, int(retry_after or 1))
+    return HTTPException(
+        status_code=429,
+        detail={
+            "error": "两步验证失败次数过多，请稍后再试",
+            "code": "too_many_attempts",
+            "retry_after": seconds,
+        },
+        headers={"Retry-After": str(seconds)},
+    )
+
+
+def _reset_captcha_required() -> bool:
+    """Optional reset captcha gate.
+
+    Off by default because the current password-reset form does not collect a
+    captcha yet.  Set ``QINGMENG_AUTH_RESET_CAPTCHA=1`` to require the existing
+    ``email_code`` verification scene on both reset endpoints; the frontend
+    must then send ``captcha`` (the same payload login already uses).
+    """
+    return _env_flag("QINGMENG_AUTH_RESET_CAPTCHA")
 
 
 def _audit_user_action(
@@ -278,15 +343,26 @@ def create_router() -> APIRouter:
             email = service.validate_registration_email(body.email)
         except UserPortalError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
-        if service.email_registered(email):
-            raise HTTPException(status_code=400, detail={"error": "该邮箱已注册"})
+        # Rate limits apply before any account lookup so registered and
+        # unregistered addresses follow the same code path.
+        _enforce_rate_limit(auth_rate_limiters.email_code_send_ip, _client_ip(request))
+        _enforce_rate_limit(auth_rate_limiters.email_code_send_email, email)
         _check_captcha("email_code", body.captcha, request)
         from services.user_email_code_service import EmailCodeError, user_email_code_service
 
+        if service.email_registered(email):
+            # Do not send and do not reveal the conflict: the response is the
+            # same shape as an actually sent code.  The signup attempt itself
+            # will still tell the (authenticated) caller the address exists.
+            return user_email_code_service.sent_payload()
         try:
             return user_email_code_service.send_code(email, body.purpose)
         except EmailCodeError as exc:
-            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            if getattr(exc, "code", "") == "cooldown":
+                # A cooldown reply would itself reveal that a code was sent
+                # recently, so answer like a successful send for every address.
+                return user_email_code_service.sent_payload()
+            raise _email_code_http_error(exc) from exc
 
     @router.post("/api/user/auth/reset-password")
     def request_password_reset(body: PasswordResetRequest, request: Request):
@@ -297,17 +373,27 @@ def create_router() -> APIRouter:
             email = portal.normalize_email(body.email)
         except UserPortalError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        _enforce_rate_limit(auth_rate_limiters.reset_request_ip, _client_ip(request))
+        _enforce_rate_limit(auth_rate_limiters.reset_request_email, email)
+        if _reset_captcha_required():
+            _check_captcha("email_code", body.captcha, request)
         message = "如果该邮箱已注册，重置密码验证码已发送，请查收邮件（10 分钟内有效）。"
+        from services.user_email_code_service import EmailCodeError, user_email_code_service
+
         user = service.get_user_by_email(email)
         if user is not None and str(user.get("status") or "") == "active":
-            from services.user_email_code_service import EmailCodeError, user_email_code_service
-
             try:
-                result = user_email_code_service.send_code(email, "password_reset")
+                user_email_code_service.send_code(email, "password_reset")
             except EmailCodeError as exc:
-                raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
-            return {**result, "message": message}
-        return {"sent": True, "message": message, "expires_in": 600}
+                # A cooldown is only reachable for an existing account; hide
+                # it so the response is identical for unknown addresses.
+                if getattr(exc, "code", "") != "cooldown":
+                    raise _email_code_http_error(exc) from exc
+        # Same keys, same order, same values for existing and unknown
+        # addresses (including retry_after, whose absence used to leak).
+        payload = user_email_code_service.sent_payload()
+        payload["message"] = message
+        return payload
 
     @router.post("/api/user/auth/reset-password/confirm")
     def confirm_password_reset(body: PasswordResetConfirmRequest, request: Request):
@@ -319,16 +405,23 @@ def create_router() -> APIRouter:
             service.validate_password(body.password)
         except UserPortalError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
-        user = service.get_user_by_email(email)
-        if user is None or str(user.get("status") or "") != "active":
-            raise HTTPException(status_code=400, detail={"error": "邮箱验证码不正确或已过期"})
+        _enforce_rate_limit(auth_rate_limiters.reset_confirm_ip, _client_ip(request))
+        _enforce_rate_limit(auth_rate_limiters.reset_confirm_email, email)
+        if _reset_captcha_required():
+            _check_captcha("email_code", body.captcha, request)
         from services.user_email_code_service import EmailCodeError, user_email_code_service
         from services.user_audit_service import user_audit_service
 
+        user = service.get_user_by_email(email)
+        # Always run the code check (also for unknown addresses) so failures,
+        # attempt limits and response timing/shape do not reveal whether the
+        # account exists.
         try:
             user_email_code_service.verify_code(email, "password_reset", body.code)
         except EmailCodeError as exc:
-            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            raise _email_code_http_error(exc) from exc
+        if user is None or str(user.get("status") or "") != "active":
+            raise HTTPException(status_code=400, detail={"error": "邮箱验证码不正确或已过期"})
         try:
             service.set_password(user["id"], body.password, revoke_sessions=True)
         except UserPortalError as exc:
@@ -351,9 +444,13 @@ def create_router() -> APIRouter:
             raise HTTPException(status_code=403, detail={"error": "用户端暂未开放"})
         if not settings.get("registration_enabled"):
             raise HTTPException(status_code=400, detail={"error": "注册暂未开放"})
+        _enforce_rate_limit(auth_rate_limiters.register_ip, _client_ip(request))
+        _enforce_rate_limit(
+            auth_rate_limiters.register_email, str(body.email or "").strip().lower()
+        )
         _check_captcha("register", body.captcha, request)
         code_verified = False
-        if settings.get("email_verification_required"):
+        if service.email_verification_required(settings):
             if body.email_code:
                 from services.user_email_code_service import (
                     EmailCodeError,
@@ -365,7 +462,7 @@ def create_router() -> APIRouter:
                         body.email, "register", body.email_code
                     )
                 except EmailCodeError as exc:
-                    raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+                    raise _email_code_http_error(exc) from exc
         invite_code = str(body.invite_code or "").strip()
         inviter: dict[str, Any] | None = None
         if invite_code and settings.get("invite_enabled"):
@@ -377,6 +474,14 @@ def create_router() -> APIRouter:
         try:
             user, pending = service.register_user(body.email, body.password, body.display_name)
         except UserPortalError as exc:
+            if str(exc) == "该邮箱已注册":
+                # Signup must not double as an account-existence oracle.
+                # Keep a 400 (the account was not created) but with a generic
+                # message; the address owner can use login / password reset.
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "注册失败，请检查邮箱信息后重试"},
+                ) from exc
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
         if pending:
             if code_verified:
@@ -420,6 +525,7 @@ def create_router() -> APIRouter:
         service = _service()
         if not service.settings().get("enabled"):
             raise HTTPException(status_code=403, detail={"error": "用户端暂未开放"})
+        _enforce_rate_limit(auth_rate_limiters.login_ip, _client_ip(request))
         _check_captcha("login", body.captcha, request)
         user = service.authenticate(body.email, body.password)
         if user is None:
@@ -442,20 +548,39 @@ def create_router() -> APIRouter:
         service = _service()
         from services.user_two_factor_service import user_two_factor_service
 
-        with service.Session() as db:
-            token = db.get(UserSecurityTokenModel, hashlib.sha256(
-                body.challenge_token.encode("utf-8")
-            ).hexdigest())
-            user_id = str(getattr(token, "user_id", "") or "")
+        _enforce_rate_limit(auth_rate_limiters.login_2fa_ip, _client_ip(request))
+        challenge_key = hashlib.sha256(body.challenge_token.encode("utf-8")).hexdigest()
+        user_id = user_two_factor_service.usable_login_challenge_user(body.challenge_token)
         if not user_id:
             raise HTTPException(status_code=400, detail={"error": "登录验证已失效，请重新登录"})
         user = service.get_user(user_id)
         if user is None or str(user.get("status") or "") != "active":
             raise HTTPException(status_code=403, detail={"error": "账号不可用"})
+        locked_for = max(
+            auth_rate_limiters.login_2fa_challenge_failures.check(challenge_key),
+            auth_rate_limiters.login_2fa_user_failures.check(user_id),
+        )
+        if locked_for:
+            raise _two_factor_locked(locked_for)
         if not user_two_factor_service.verify_code(user_id, body.code):
+            challenge_failure = auth_rate_limiters.login_2fa_challenge_failures.record_failure(
+                challenge_key
+            )
+            user_failure = auth_rate_limiters.login_2fa_user_failures.record_failure(user_id)
+            if challenge_failure.locked or user_failure.locked:
+                # Burn the challenge as soon as the limit is reached; a retry,
+                # even with the right code, must go through a fresh password
+                # login once the lockout has expired.
+                user_two_factor_service.consume_login_challenge(user_id, body.challenge_token)
+                raise HTTPException(
+                    status_code=400,
+                    detail={"error": "验证码错误次数过多，请重新登录后再试"},
+                )
             raise HTTPException(status_code=400, detail={"error": "验证码不正确或已过期"})
         if not user_two_factor_service.consume_login_challenge(user_id, body.challenge_token):
             raise HTTPException(status_code=400, detail={"error": "登录验证已失效，请重新登录"})
+        auth_rate_limiters.login_2fa_challenge_failures.reset(challenge_key)
+        auth_rate_limiters.login_2fa_user_failures.reset(user_id)
         try:
             raw_cookie, csrf_token, max_age = service.create_session(user_id)
         except UserPortalError as exc:
@@ -468,6 +593,7 @@ def create_router() -> APIRouter:
     def passkey_options(body: PasskeyOptionsRequest, request: Request):
         from services.user_passkey_service import PasskeyError, user_passkey_service
 
+        _enforce_rate_limit(auth_rate_limiters.passkey_options_ip, _client_ip(request))
         host = (
             request.headers.get("x-forwarded-host")
             or request.headers.get("host")
@@ -567,7 +693,7 @@ def create_router() -> APIRouter:
         try:
             return user_email_code_service.send_code(user.get("email"), "email_verify")
         except EmailCodeError as exc:
-            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            raise _email_code_http_error(exc) from exc
 
     @router.post("/api/user/profile/verify-email")
     def verify_profile_email(
@@ -580,7 +706,7 @@ def create_router() -> APIRouter:
         try:
             user_email_code_service.verify_code(user.get("email"), "email_verify", body.code)
         except EmailCodeError as exc:
-            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+            raise _email_code_http_error(exc) from exc
         updated = _service().activate_email(user["id"])
         if updated is None:
             raise HTTPException(status_code=404, detail={"error": "用户不存在"}) from None

@@ -12,6 +12,20 @@ export function formatNumber(value: number | null | undefined): string {
   return numberFormatter.format(Number.isFinite(numeric) ? numeric : 0)
 }
 
+export function formatBytes(value: number | null | undefined): string {
+  const numeric = Number(value)
+  if (!Number.isFinite(numeric) || numeric <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let size = numeric
+  let unit = 0
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024
+    unit += 1
+  }
+  const digits = unit === 0 ? 0 : size >= 100 ? 0 : size >= 10 ? 1 : 2
+  return `${size.toFixed(digits).replace(/\.0+$/, '').replace(/(\.\d*[1-9])0+$/, '$1')} ${units[unit]}`
+}
+
 export function formatMoney(cents: number | null | undefined): string {
   const numeric = Number(cents)
   const value = Number.isFinite(numeric) ? numeric : 0

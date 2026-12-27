@@ -3152,6 +3152,9 @@ html[data-palette="default"] .up-table thead th {
   flex: none;
   align-items: center;
   gap: 5px;
+  /* Keep the menu/account controls pinned to the right edge even after the
+     desktop nav collapses below 1180px; otherwise they sit next to the logo. */
+  margin-left: auto;
 }
 
 .up-topnav__menubtn {

@@ -811,6 +811,20 @@ def create_router(app_version: str) -> APIRouter:
         except Exception:
             thread_tokens = 0
         gateway_summary = await _gateway_ops_summary_view()
+        try:
+            retention_cleanup_status = retention_cleanup_coordinator.runtime_status()
+        except Exception:  # diagnostics must never break the load endpoint
+            retention_cleanup_status = None
+        cleanup_summary = None
+        if isinstance(retention_cleanup_status, dict):
+            cleanup_summary = {
+                "at": retention_cleanup_status.get("last_finished_at"),
+                "started_at": retention_cleanup_status.get("last_started_at"),
+                "next_run_at": retention_cleanup_status.get("next_run_at"),
+                "running": retention_cleanup_status.get("running"),
+                "removed": retention_cleanup_status.get("last_removed"),
+                "error": retention_cleanup_status.get("last_error"),
+            }
         return {
             "admission": gate.stats(),
             "thread_tokens": thread_tokens,
@@ -824,6 +838,8 @@ def create_router(app_version: str) -> APIRouter:
             "upstream_circuit": upstream_circuit.snapshot(),
             "egress": egress_snapshot(),
             "gateway": gateway_summary,
+            "cleanup": cleanup_summary,
+            "retention_cleanup": retention_cleanup_status,
         }
 
     @router.get("/api/system/pool-alerts")
@@ -1392,6 +1408,59 @@ def create_router(app_version: str) -> APIRouter:
         require_admin(authorization)
         return await run_in_threadpool(log_service.delete, body.ids)
 
+    @router.get("/api/admin/user-logs", response_model=CallSummaryPage)
+    async def get_user_logs(
+        type: str = "",
+        start_date: str = "",
+        end_date: str = "",
+        status: CallLogStatus = "",
+        endpoint: str = "",
+        model: str = "",
+        account: str = "",
+        conversation_id: str = "",
+        search: str = "",
+        user_id: str = "",
+        limit: int = Query(default=50, ge=1, le=20000),
+        offset: int = Query(default=0, ge=0),
+        include_facets: bool = True,
+        facet_limit: int = Query(default=200, ge=0, le=20000),
+        authorization: str | None = Header(default=None),
+    ):
+        """Admin-only page of user-scope calls (owner_user_id present).
+
+        Same CallSummaryPage shape as /api/logs; items additionally carry
+        ``user_id`` / ``user_email``.  ``facets`` and ``stats`` cover only the
+        user-scope subset; the unfiltered /api/logs endpoint is unchanged.
+        """
+        require_admin(authorization)
+        payload = await run_in_threadpool(
+            log_service.list_page,
+            type=type.strip(),
+            start_date=start_date.strip(),
+            end_date=end_date.strip(),
+            status=status.strip(),
+            endpoint=endpoint.strip(),
+            model=model.strip(),
+            account=account.strip(),
+            conversation_id=conversation_id.strip(),
+            search=search.strip(),
+            limit=limit,
+            offset=offset,
+            include_facets=include_facets,
+            facet_limit=facet_limit,
+            caller_scope="user",
+            owner_user_id=user_id.strip(),
+            with_user_identity=True,
+        )
+        body = await run_in_threadpool(
+            json.dumps,
+            payload,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return Response(content=body, media_type="application/json")
+
     @router.get(
         "/api/monitor/realtime",
         response_model=RealtimeMonitorView,
@@ -1789,6 +1858,31 @@ def create_router(app_version: str) -> APIRouter:
     async def get_image_storage(authorization: str | None = Header(default=None)):
         require_admin(authorization)
         return storage_stats()
+
+    @router.get("/api/images/retention-cleanup/audit")
+    async def get_image_retention_cleanup_audit(
+        retention_hours: int | None = Query(default=None, ge=1, le=87_600),
+        authorization: str | None = Header(default=None),
+    ):
+        """Admin-only, side-effect-free audit of the local retention gate.
+
+        Unlike POST /api/settings/retention-cleanup/preview (whose image
+        branch calls list_items(refresh_index=True, verify_existing=True) and
+        can rewrite image_index.json), this endpoint only reads the index and
+        the filesystem.  It excludes pending uploads and active personal-asset
+        references the same way the actual deletion path does, so the
+        candidate numbers are what a real run would reclaim.
+        """
+        require_admin(authorization)
+
+        def _load() -> dict[str, Any]:
+            return {
+                "read_only": True,
+                "runtime": retention_cleanup_coordinator.runtime_status(),
+                "image": image_storage_service.retention_cleanup_audit(retention_hours),
+            }
+
+        return await run_in_threadpool(_load)
 
     @router.post("/api/images/storage/compress", response_model=GalleryCompressResult)
     async def compress_all_images(authorization: str | None = Header(default=None)):

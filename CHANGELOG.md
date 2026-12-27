@@ -8,6 +8,36 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.28] 2026-12-27 15:32 — 企业化升级第一批：Vane 中文工坊、用户日志、个人资产、渠道本地化、安全加固（正式版）
+
+### Phase 1 — 内容 / 用户日志 / 清理 / 界面
+- **Vane 中文工坊**：新增 `services/vane_workshop_skills.json`（7 主题×4=28 条中文模板，固定 commit `82cce895...`，MIT 来源/credit/original_path/license）+ 7 张本地 640px WebP 封面；`import_vane_workshop_skills(replace)` 幂等 upsert/同事务删旧；`export_snapshot/restore_snapshot` 可回滚；admin `POST /api/admin/workshop/import-vane`。旧 2536 条已备份到 `migration_20261220/workshop_items_backup_before_vane.json`，部署后由 CLI `workshop_vane_migrate.py` 备份校验+替换（详见报告）。
+- **用户日志**：新 `call_record_owners(call_record_id, sequence, owner_user_id, caller_scope)` 附属索引（create_all 自动建，不改旧表列）；LoggedCall / image_task / editable_file 所有写路径记录 owner+scope；旧记录可从 billing.call_id、user key owner、payload reliable 回填（`scripts/backfill_call_record_owners.py`，dry-run/idempotent，不猜 key_name）。新 `GET /api/admin/user-logs`（admin）只返回 caller_scope=user，same CallSummaryPage，多 user_id/user_email；总 `/api/logs` 和统计仍全量不变。后台用户中心新增独立「用户日志」tab（筛选/分页/详情）。
+- **清理**：实际调度正常每 30 分钟；`/api/system/load` 之前未透出 cleanup，已补 `cleanup`/`retention_cleanup`；新只读 `GET /api/images/retention-cleanup/audit`；真实 `_delete_local_copies` 接入用户资产引用保护；旧 preview 改纯只读 audit（不再写 index、不再把 pending 算可删）；每次图片清理写 `image_auto_cleanup_done` 日志。pending257/2.47GB 历史 imagebed 上传遗留只审计未删（需确认后处理）。
+- **侧栏**：`.up-topnav__actions` 加 margin-left:auto，<1180 折叠导航后菜单/主题/头像按钮组靠右，不再贴品牌。
+
+### Phase 2 — 用户资产库 / 渠道本地化
+- 新 `portal_user_assets` 表 + `services/user_asset_service.py` + `api/user_assets.py`：list/add/delete/export ZIP，owner 隔离（他人 404）、URL 只允许同源/`/images/` 本地前缀、sha256/URL 去重、默认 2GB/用户配额、单次 ZIP 100 张/500MB、原始 master 文件不删。
+- 前端 `/user/#/assets`「我的资产」页：quota、搜索/prompt/model/来源筛选、加载更多、分页多选/全选已加载、单张下载、批量 ZIP 下载、删除、390px。
+- 创意 `workshop/generate` / `edit` 成功后 best-effort 自动 capture 同源本地结果到用户资产（owner、call_id、model、prompt；失败不影响响应）；旧 localStorage 媒体库仍保留。
+- openai-compatible 渠道图本地化：新 `services/creative_media_localizer.py` 下载上游 URL（SSRF 防护：仅 http(s) 公网、拒绝 private/loopback/metadata、禁重定向或逐跳重验、60s、30MB、magic bytes png/jpeg/webp/gif）→ `image_storage_service` 本地落盘 → 返回本地 `/images` URL；b64 也落本地；失败明确错误不回退临时外链；upstream URL 仅服务端审计。
+
+### Phase 3 — 注册、认证与安全
+- 认证：重置密码码 5 次失败作废+600s 锁+IP/email 限流；2FA 防 TOTP 重放/5 次失败锁/IP限流；发码/注册/登录/passkey 限流与枚举统一；可选强制邮箱验证 env、弱密码策略；`services/auth_rate_limit.py` 共享限流器。
+- 安全：`openai_tool_bridge` 普通文本 echo→tool_calls 默认关闭（`OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS` 可开回，显式信封仍保留）；`QINGMENG_TRUSTED_PROXIES` 可信 XFF（默认 only loopback），统一 `request_client_ip`；`/v1` 非图片错误脱敏；`/docs` `/redoc` `/openapi.json` 默认关闭（flags 可开）；登录/注册/创意小 JSON body 2MiB 限制；安全头 + Report-Only CSP；`.dockerignore` 排除 `scripts/_*`/敏感文件、Dockerfile `--forwarded-allow-ips 127.0.0.1`（新镜像 stage 也覆盖 CMD）、scripts/_* 凭据字面量改 env（S-01）。
+- **生产必须**：compose 透传 `QINGMENG_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.19.0.1/32` 等 5 个 env；已随本版部署脚本注入生产 compose。`email_verification_required` 保持 true。
+
+### Phase 4 — 定价同步 UI
+- 后台定价页占位「价格来源与同步」→ 真入口「同步官方价格」`ModelPriceSyncDialog`：LiteLLM 价格 / models.dev 介绍两 tab，读 settings/fx/markup，preview→选择→确认→apply；默认不选、manual_locked 禁选、显式覆盖 manual、run_id/元数据/警告/结果展示、成功后刷新价格表。
+
+### Validation
+- `pytest -q` → **1522 passed, 1 skipped**；`tsc --noEmit`、`npm run build` 通过；新建测试覆盖 Vane 导入/用户资产/日志归属/清理审计/渠道本地化/2FA/限流/安全头等。
+
+### Verification — 2.8.28
+- 真实线上：Vane 迁移 `plan` 检到备份指纹不一致（API对照2536相同），用 `replace --apply --overwrite-backup` 重写当前DB备份（2536）后原子删旧→导入 **28条 / 7主题 / 100%中文**，7封面进 `/data/workshop_covers`，用户端工坊/封面200；真实用户资产 POST 200→export application/zip 1,907,289B→delete200；seedream-5.5 在 huihua 组生成 HTTP200，返回 `https://free.317ak.cc/images/...` 本地URL（非r2外链）并自动进入「我的资产」1条（source workshop）。后台用户日志回填 dry-run `scanned7569 filled724`，apply后 `GET /api/admin/user-logs total=724`（success691/text28/failed0/limited5）、总 `/api/logs total=7569` 仍全量。
+- 安全/清理：`email_verification_required=true`；`/openapi.json,/docs,/redoc`=404；`/user/` 安全头 nosniff/SAMEORIGIN/Referrer-Policy/Permissions-Policy + CSP Report-Only；`QINGMENG_TRUSTED_PROXIES` 生效（user.login 审计 IP=真实112.33.25.159，不是网桥IP）；`/api/system/load cleanup.at=2026-12-27 15:34:59`、retention state error null。清理审计确认调度每30分正常；pending257/2.47GB历史遗留未删（待确认）。
+- 部署：2026-12-27 15:34 CST `qingmeng-gpt:2.8.28`（`sha256:00f50e6cda6461ebed157654d36f464c7d214768b08314d4d6a2860f488b1497`），`/version=2.8.28`、healthy；DB 快照 `/root/qingmeng_before_308.sql.gz`（56,380,828B）；备份 tag `qingmeng/qingmeng-gpt:2.8.28-pre-210-20261227-073432`。compose备份 `docker-compose.yaml.before-2.8.28`。
+
 ## [2.8.27] 2026-12-27 12:37 — 模型能力元数据：尺寸/张数/蒙版按模型约束（G12）
 
 ### Added — 后端模型能力元数据

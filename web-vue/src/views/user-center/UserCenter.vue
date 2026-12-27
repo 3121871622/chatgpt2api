@@ -12,6 +12,7 @@
       <ConsoleSegmentedTabs v-model="activeTab" :options="tabs" aria-label="用户中心功能" />
 
       <UserCenterUsersPanel v-if="activeTab === 'users'" />
+      <UserCenterUserLogsPanel v-else-if="activeTab === 'user-logs'" />
       <UserCenterGroupsPanel v-else-if="activeTab === 'groups'" />
       <UserCenterModelPricesPanel v-else-if="activeTab === 'model-prices'" />
       <UserCenterModelVendorsPanel v-else-if="activeTab === 'model-vendors'" />
@@ -41,11 +42,13 @@ import UserCenterPaymentSettingsPanel from '@/views/user-center/UserCenterPaymen
 import UserCenterPlansPanel from '@/views/user-center/UserCenterPlansPanel.vue'
 import UserCenterPortalSettingsPanel from '@/views/user-center/UserCenterPortalSettingsPanel.vue'
 import UserCenterReferralsPanel from '@/views/user-center/UserCenterReferralsPanel.vue'
+import UserCenterUserLogsPanel from '@/views/user-center/UserCenterUserLogsPanel.vue'
 import UserCenterUsersPanel from '@/views/user-center/UserCenterUsersPanel.vue'
 import UserCenterWorkshopPanel from '@/views/user-center/UserCenterWorkshopPanel.vue'
 
 const tabs: SegmentedOption[] = [
   { value: 'users', label: '用户管理' },
+  { value: 'user-logs', label: '用户日志' },
   { value: 'groups', label: '用户分组' },
   { value: 'model-prices', label: '模型价格' },
   { value: 'model-vendors', label: '模型供应商' },

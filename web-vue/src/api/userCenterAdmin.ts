@@ -1,5 +1,6 @@
 import apiClient from './client'
 import { modelsApi } from './models'
+import type { CallDetail, CallSummary, SystemLogsResponse } from './logs'
 
 // Admin API for the user center (1.9.89). Shapes follow
 // migration_20261220/user_center_contract.md; list responses are normalized so
@@ -76,6 +77,154 @@ export interface AdminModelPricePayload {
   price_cents: number
   enabled: boolean
   note?: string
+}
+
+export type ModelPriceSyncSource = 'litellm' | 'models.dev'
+
+/** GET /api/admin/model-price-sync/settings (2.8.20). */
+export interface AdminModelPriceSyncSourceSetting {
+  url: string
+  note?: string
+}
+
+export interface AdminModelPriceSyncSettings {
+  fx_rate: number
+  fx_rate_source?: string
+  markup_bp: number
+  markup_bp_source?: string
+  sources: Record<string, AdminModelPriceSyncSourceSetting>
+  timeout_seconds?: number
+  max_bytes?: number
+  cache_ttl_seconds?: number
+  run_ttl_seconds?: number
+  aliases?: Record<string, string>
+}
+
+export interface AdminModelPriceSyncPreviewPayload {
+  source: ModelPriceSyncSource
+  refresh?: boolean
+  fx_rate?: number
+  markup_bp?: number
+}
+
+export interface AdminModelPriceSyncFlags {
+  free?: boolean
+  tiered?: boolean
+  deprecated?: boolean
+}
+
+export interface AdminModelPriceSyncCurrent {
+  exists?: boolean
+  has_profile?: boolean
+  unit?: PriceUnit | string
+  price_cents?: number
+  enabled?: boolean
+  updated_at?: string
+  description?: string
+  context_length?: string
+  kind?: string
+}
+
+export interface AdminModelPriceSyncSuggested {
+  unit?: PriceUnit | string
+  price_cents?: number
+  usd?: number
+  usd_basis?: string
+  description?: string
+  input_usd_per_1m?: number | null
+  output_usd_per_1m?: number | null
+  context_length?: number | string | null
+  kind?: string
+  capabilities?: Record<string, unknown>
+}
+
+export interface AdminModelPriceSyncItem {
+  model: string
+  source: string
+  source_model_id?: string
+  source_provider?: string
+  match_type?: string
+  confidence?: string
+  manual_locked?: boolean
+  manual_price_conflict?: boolean
+  manual_profile_conflict?: boolean
+  conflict_fields?: string[]
+  current?: AdminModelPriceSyncCurrent
+  suggested?: AdminModelPriceSyncSuggested
+  reason?: string
+  warnings?: string[]
+  flags?: AdminModelPriceSyncFlags
+  source_url?: string
+  deprecation_date?: string
+  provider?: string
+  mode?: string
+  alternatives?: string[]
+  source_updated_at?: string
+}
+
+export interface AdminModelPriceSyncSummary {
+  local_models?: number
+  matched?: number
+  unmatched_local?: number
+  manual_locked?: number
+  manual_conflicts?: number
+  tiered?: number
+  free?: number
+  deprecated?: number
+  with_description?: number
+  with_context_length?: number
+  source?: string
+}
+
+export interface AdminModelPriceSyncPreview {
+  run_id: string
+  source: string
+  source_url?: string
+  source_sha256?: string
+  source_updated_at?: string
+  source_updated_at_estimated?: boolean
+  fetched_at?: string
+  fx_rate?: number
+  markup_bp?: number
+  fx_rate_source?: string
+  markup_bp_source?: string
+  summary?: AdminModelPriceSyncSummary
+  items?: AdminModelPriceSyncItem[]
+  unmatched_local?: string[]
+}
+
+export interface AdminModelPriceSyncApplyPayload {
+  run_id: string
+  models: string[]
+  confirm: boolean
+  override_manual: boolean
+}
+
+export interface AdminModelPriceSyncSkippedItem {
+  model: string
+  reason?: string
+}
+
+export interface AdminModelPriceSyncFailedItem {
+  model: string
+  error?: string
+}
+
+export interface AdminModelPriceSyncApplyResult {
+  run_id?: string
+  source?: string
+  fx_rate?: number
+  markup_bp?: number
+  applied?: Array<{ model: string; before?: unknown; after?: unknown }>
+  applied_count?: number
+  skipped?: AdminModelPriceSyncSkippedItem[]
+  skipped_count?: number
+  already_applied?: string[]
+  already_applied_count?: number
+  failed?: AdminModelPriceSyncFailedItem[]
+  failed_count?: number
+  actor?: string
+  message?: string
 }
 
 export interface AdminPlan {
@@ -381,6 +530,37 @@ export interface AdminAuditLog {
   detail?: unknown
   ip?: string
   created_at?: string
+}
+
+export type AdminUserLogItem = CallSummary & {
+  user_id?: string
+  user_email?: string
+}
+
+export type AdminUserLogDetail = CallDetail & {
+  user_id?: string
+  user_email?: string
+}
+
+export type AdminUserLogsResponse = Omit<SystemLogsResponse, 'items'> & {
+  items: AdminUserLogItem[]
+}
+
+export type AdminUserLogParams = {
+  type?: string
+  start_date?: string
+  end_date?: string
+  status?: string
+  endpoint?: string
+  model?: string
+  account?: string
+  conversation_id?: string
+  search?: string
+  user_id?: string
+  limit?: number
+  offset?: number
+  include_facets?: boolean
+  facet_limit?: number
 }
 
 export interface ModelSizeOption {
@@ -802,6 +982,18 @@ export const userCenterAdminApi = {
     return apiClient.post<never, unknown>('/api/admin/model-prices/seed-defaults')
   },
 
+  getModelPriceSyncSettings(): Promise<AdminModelPriceSyncSettings> {
+    return apiClient.get<never, AdminModelPriceSyncSettings>('/api/admin/model-price-sync/settings')
+  },
+
+  previewModelPriceSync(payload: AdminModelPriceSyncPreviewPayload): Promise<AdminModelPriceSyncPreview> {
+    return apiClient.post<never, AdminModelPriceSyncPreview>('/api/admin/model-price-sync/preview', payload)
+  },
+
+  applyModelPriceSync(payload: AdminModelPriceSyncApplyPayload): Promise<AdminModelPriceSyncApplyResult> {
+    return apiClient.post<never, AdminModelPriceSyncApplyResult>('/api/admin/model-price-sync/apply', payload)
+  },
+
   async listPlans(): Promise<AdminPlan[]> {
     const payload = await apiClient.get<never, unknown>('/api/admin/plans')
     return extractItems<AdminPlan>(payload)
@@ -957,6 +1149,27 @@ export const userCenterAdminApi = {
   async listAuditLogs(params: { query?: string; action?: string; limit?: number } = {}): Promise<AdminAuditLog[]> {
     const payload = await apiClient.get<never, unknown>('/api/admin/audit-logs', { params })
     return extractItems<AdminAuditLog>(payload)
+  },
+
+  async listUserLogs(params: AdminUserLogParams = {}): Promise<AdminUserLogsResponse> {
+    const clean: Record<string, unknown> = {}
+    const textKeys = [
+      'type', 'start_date', 'end_date', 'status', 'endpoint', 'model',
+      'account', 'conversation_id', 'search', 'user_id',
+    ] as const
+    for (const key of textKeys) {
+      const value = params[key]?.trim()
+      if (value) clean[key] = value
+    }
+    if (params.limit !== undefined) clean.limit = params.limit
+    if (params.offset !== undefined) clean.offset = params.offset
+    if (params.include_facets !== undefined) clean.include_facets = params.include_facets
+    if (params.facet_limit !== undefined) clean.facet_limit = params.facet_limit
+    return apiClient.get<never, AdminUserLogsResponse>('/api/admin/user-logs', { params: clean })
+  },
+
+  getUserLogDetail(id: string): Promise<AdminUserLogDetail> {
+    return apiClient.get<never, AdminUserLogDetail>(`/api/logs/${encodeURIComponent(id)}`)
   },
 
   async getModelProfile(model: string): Promise<AdminModelProfile> {

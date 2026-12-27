@@ -19,6 +19,7 @@ from services.editable_file_task_service import (
 )
 from services.log_service import LoggedCall
 from services.protocol.model_routing import ensure_chat_model, ensure_image_model
+from services.protocol.error_response import protocol_public_error_detail
 from services.protocol import (
     anthropic_v1_messages,
     openai_v1_chat_complete,
@@ -30,6 +31,7 @@ from services.protocol import (
 )
 from utils.helper import has_response_image_generation_tool, is_image_chat_request
 from utils.image_tokens import normalize_output_compression, normalize_output_format
+from utils.log import logger
 
 
 class ImageGenerationRequest(BaseModel):
@@ -197,7 +199,15 @@ def create_router() -> APIRouter:
                 headers={"Retry-After": "5"},
             ) from exc
         except Exception as exc:
-            raise HTTPException(status_code=502, detail={"error": str(exc)}) from exc
+            # S-10: /v1/models must not echo the upstream exception body either.
+            logger.warning({
+                "event": "v1_models_error_sanitized",
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:500],
+            })
+            raise HTTPException(
+                status_code=502, detail=protocol_public_error_detail(exc)
+            ) from exc
 
     @router.post("/v1/images/generations")
     async def generate_images(

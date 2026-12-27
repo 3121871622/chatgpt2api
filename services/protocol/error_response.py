@@ -5,6 +5,60 @@ from typing import Any
 from fastapi.responses import JSONResponse
 
 
+_UPSTREAM_UNAVAILABLE_MESSAGE = "上游服务暂时不可用，请稍后重试"
+
+# Internal failure code -> (public message, OpenAI error type, public short code).
+# The message is deliberately fixed text: upstream bodies (UpstreamHTTPError
+# embeds up to 500 characters of the response) must never reach a /v1 caller.
+_PUBLIC_PROTOCOL_ERRORS: dict[str, tuple[str, str, str]] = {
+    "upstream_connection_timeout": ("上游响应超时，请稍后重试", "server_error", "upstream_timeout"),
+    "image_poll_timeout": ("上游响应超时，请稍后重试", "server_error", "upstream_timeout"),
+    "image_stream_timeout": ("上游响应超时，请稍后重试", "server_error", "upstream_timeout"),
+    "upstream_rate_limited": ("上游请求过于频繁，请稍后重试", "rate_limit_error", "upstream_rate_limited"),
+    "file_upload_throttled": ("上游请求过于频繁，请稍后重试", "rate_limit_error", "upstream_rate_limited"),
+    "upstream_connection_failed": ("无法连接上游服务，请稍后重试", "server_error", "upstream_unreachable"),
+    "upstream_unavailable": (_UPSTREAM_UNAVAILABLE_MESSAGE, "server_error", "upstream_error"),
+    "upstream_error": (_UPSTREAM_UNAVAILABLE_MESSAGE, "server_error", "upstream_error"),
+    "internal_error": ("服务器内部错误，请稍后重试", "server_error", "internal_error"),
+    "no_available_account": ("当前没有可用账号，请稍后重试", "server_error", "no_available_account"),
+    "image_payload_too_large": (
+        "请求体超过上游限制：请减少历史条数、工具结果长度或图片体积后重试",
+        "invalid_request_error",
+        "request_too_large",
+    ),
+}
+_PUBLIC_PROTOCOL_DEFAULT = (_UPSTREAM_UNAVAILABLE_MESSAGE, "server_error", "upstream_error")
+
+
+def protocol_public_error_fields(exc: BaseException) -> tuple[str, str, str]:
+    """Return a client-safe ``(message, error_type, code)`` for a non-image failure.
+
+    Uses the existing failure taxonomy only for its internal code; the original
+    exception text stays in the call record / debug log (S-10).
+    """
+    code = ""
+    try:
+        from services.image_failure import classify_image_exception
+
+        failure = classify_image_exception(exc)
+        code = str(getattr(failure, "code", "") or "")
+    except Exception:
+        code = ""
+    return _PUBLIC_PROTOCOL_ERRORS.get(code, _PUBLIC_PROTOCOL_DEFAULT)
+
+
+def protocol_public_error_detail(exc: BaseException) -> dict[str, Any]:
+    """The ``{"error": {...}}`` detail shape accepted by both error builders."""
+    message, error_type, code = protocol_public_error_fields(exc)
+    return {
+        "error": {
+            "message": message,
+            "type": error_type,
+            "code": code,
+        }
+    }
+
+
 def _message_from_value(value: object) -> str:
     if isinstance(value, str):
         return value

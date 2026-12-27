@@ -28,6 +28,8 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
+from services.creative_media_localizer import normalize_generated_media
+
 _MAX_RESPONSE_BYTES = 64 * 1024 * 1024  # b64 images can be several MB each
 _USER_AGENT = "QingMeng-Creative/2.8.21"
 
@@ -209,7 +211,13 @@ def _decode_json(raw: bytes) -> object:
         raise CreativeUpstreamError(502, "upstream_error", "上游返回了无法解析的响应") from None
 
 
-def _normalized_image_response(data: object, *, model: str) -> dict[str, Any]:
+def _normalized_image_response(
+    data: object,
+    *,
+    model: str,
+    base_url: str | None = None,
+    call_id: str = "",
+) -> dict[str, Any]:
     raw_items: object
     if isinstance(data, list):
         raw_items = data
@@ -254,7 +262,15 @@ def _normalized_image_response(data: object, *, model: str) -> dict[str, Any]:
     }
     if isinstance(data, dict) and isinstance(data.get("usage"), dict):
         result["usage"] = data["usage"]
-    return result
+    # Third-party channels hand back short-lived CDN links (or inline base64).
+    # Both are written to the local image store here so the portal never
+    # returns an upstream URL; failures raise a structured 502/504 instead.
+    return normalize_generated_media(
+        result,
+        protocol="openai",
+        base_url=base_url,
+        call_id=call_id,
+    )
 
 
 def _normalized_chat_response(data: object) -> dict[str, Any]:
@@ -339,7 +355,12 @@ class OpenAICompatAdapter:
             url = openai_endpoint_url(config["base_url"], "/images/generations")
             raw = self._request(url, body, headers, timeout)
             data = _decode_json(raw)
-            return _normalized_image_response(data, model=model)
+            return _normalized_image_response(
+                data,
+                model=model,
+                base_url=_clean(payload.get("base_url")),
+                call_id=_clean(payload.get("_call_id")),
+            )
 
         if operation == "chat.complete":
             body = self._chat_body(payload, model)
@@ -371,7 +392,12 @@ class OpenAICompatAdapter:
                 url, None, {**headers, "Content-Type": content_type}, timeout, body=raw_body
             )
             data = _decode_json(raw)
-            return _normalized_image_response(data, model=model)
+            return _normalized_image_response(
+                data,
+                model=model,
+                base_url=_clean(payload.get("base_url")),
+                call_id=_clean(payload.get("_call_id")),
+            )
 
         raise CreativeUpstreamError(422, "operation_not_supported", "该模型不支持此操作")
 

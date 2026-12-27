@@ -18,6 +18,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse
 
+from api.support import request_client_ip
 from services import epay_service
 from utils.log import logger
 
@@ -110,14 +111,13 @@ def _append_out_trade_no(target: str, out_trade_no: str) -> str:
 
 def _notification_payload(result: dict[str, Any], request: Request) -> dict[str, Any]:
     """Minimum, non-secret evidence kept in portal_user_payment_events."""
-    forwarded = (request.headers.get("x-real-ip") or "").split(",", 1)[0].strip()
     return {
         "pid": _safe_value(result.get("pid"), 32),
         "trade_no": _safe_value(result.get("trade_no"), 128),
         "out_trade_no": _safe_value(result.get("out_trade_no"), 64),
         "amount_cents": int(result.get("amount_cents") or 0),
         "provider": "epay",
-        "remote_ip": _safe_value(forwarded or (request.client.host if request.client else ""), 64),
+        "remote_ip": _safe_value(request_client_ip(request), 64),
     }
 
 

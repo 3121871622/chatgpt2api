@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -17,11 +18,13 @@ from services.content_filter import check_request
 from services.creative_catalog_service import CHAT_COMPLETE, IMAGE_EDIT, IMAGE_GENERATE
 from services.creative_invocation_service import creative_invocation_service
 from services.log_service import LoggedCall
+from services.user_asset_service import user_asset_service
 from services.user_portal_service import require_portal_user
 from services.user_workshop_service import (
     WorkshopError,
     user_workshop_service,
 )
+from utils.log import logger
 
 
 class WorkshopItemPayload(BaseModel):
@@ -47,6 +50,12 @@ class WorkshopItemPayload(BaseModel):
 
 class WorkshopImportPayload(BaseModel):
     limit: int = Field(default=12, ge=1, le=100)
+
+
+class WorkshopVaneImportPayload(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    replace: bool = False
 
 
 class WorkshopGeneratePayload(BaseModel):
@@ -133,6 +142,131 @@ _COVER_MEDIA_TYPES = {
     "webp": "image/webp",
     "gif": "image/gif",
 }
+
+
+def _origin_key(value: str) -> tuple[str, str, int] | None:
+    try:
+        parts = urlsplit(str(value or "").strip())
+        scheme = parts.scheme.lower()
+        if scheme not in {"http", "https"} or not parts.hostname:
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, parts.hostname.lower(), port
+
+
+def _local_workshop_asset_urls(result: object, base_url: str | None) -> list[str]:
+    """Return only this installation's local ``/images/...`` URLs, in order.
+
+    Official handlers return absolute URLs built from ``base_url``; the OpenAI
+    adapter's localizer does the same.  Relative local URLs are accepted too.
+    Never pass remote links into the asset capture (assets must reference a
+    local file that the service can validate).
+    """
+    if not isinstance(result, dict):
+        return []
+    raw_items: list[object] = []
+    data = result.get("data")
+    if isinstance(data, dict):
+        raw_items.append(data)
+    elif isinstance(data, list):
+        raw_items.extend(data)
+    for key in ("images", "urls"):
+        value = result.get(key)
+        if isinstance(value, (str, dict)):
+            raw_items.append(value)
+        elif isinstance(value, list):
+            raw_items.extend(value)
+    if isinstance(result.get("url"), str):
+        raw_items.append(result["url"])
+
+    base_origin = _origin_key(base_url) if base_url else None
+    accepted: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, str):
+            raw = item
+        elif isinstance(item, dict):
+            raw = item.get("url")
+        else:
+            continue
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip()
+        if not candidate:
+            continue
+        if candidate.startswith("/images/"):
+            if "?" in candidate or "#" in candidate:
+                continue
+        elif candidate.lower().startswith(("http://", "https://")):
+            try:
+                parsed = urlsplit(candidate)
+                if (
+                    parsed.username
+                    or parsed.password
+                    or parsed.query
+                    or parsed.fragment
+                    or not parsed.path.startswith("/images/")
+                    or base_origin is None
+                    or _origin_key(candidate) != base_origin
+                ):
+                    continue
+            except ValueError:
+                continue
+        else:
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            accepted.append(candidate)
+    return accepted
+
+
+async def _capture_workshop_assets(
+    *,
+    owner_uid: str,
+    result: object,
+    base_url: str | None,
+    call_id: str,
+    model: str,
+    prompt: str,
+    source: str = "workshop",
+) -> None:
+    """Save a successful workshop result to the owner's asset library, best-effort.
+
+    Runs only after the LoggedCall has completed (billing/log persisted) and
+    never alters the response.  The asset service itself is per-URL defensive;
+    this outer guard covers failures before/around that loop as well.
+    """
+    owner = str(owner_uid or "").strip()
+    if not owner:
+        return
+    try:
+        urls = _local_workshop_asset_urls(result, base_url)
+        if not urls:
+            return
+        await run_in_threadpool(
+            user_asset_service.capture_generated_result,
+            owner,
+            urls,
+            call_id=str(call_id or ""),
+            model=str(model or ""),
+            prompt=str(prompt or ""),
+            source=source,
+            allowed_origins=(base_url,) if base_url else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - asset capture must never break generation
+        try:
+            logger.warning({
+                "event": "user_asset_capture_failed",
+                "call_id": str(call_id or ""),
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:300],
+            })
+        except Exception:
+            pass
 
 
 def create_router() -> APIRouter:
@@ -268,6 +402,7 @@ def create_router() -> APIRouter:
         except HTTPException as exc:
             call.log("调用失败", status="failed", error=str(exc.detail))
             raise
+        base_url = resolve_image_base_url(request)
         payload = {
             "prompt": prompt,
             "model": model,
@@ -276,7 +411,7 @@ def create_router() -> APIRouter:
             "quality": str(body.quality or "auto"),
             "response_format": "url",
             "stream": False,
-            "base_url": resolve_image_base_url(request),
+            "base_url": base_url,
         }
         result = await call.run(
             creative_invocation_service.handler_for(
@@ -288,6 +423,14 @@ def create_router() -> APIRouter:
         )
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if not str(key).startswith("_")}
+        await _capture_workshop_assets(
+            owner_uid=str(identity.get("owner_user_id") or "").strip(),
+            result=result,
+            base_url=base_url,
+            call_id=call.call_id,
+            model=model,
+            prompt=prompt,
+        )
         return result
 
     @router.post("/api/user/workshop/edit")
@@ -332,7 +475,8 @@ def create_router() -> APIRouter:
         payload["images"] = await read_image_sources(image_sources)
         if mask_sources:
             payload["mask"] = await read_image_sources(mask_sources)
-        payload["base_url"] = resolve_image_base_url(request)
+        base_url = resolve_image_base_url(request)
+        payload["base_url"] = base_url
         result = await call.run(
             creative_invocation_service.handler_for(
                 IMAGE_EDIT,
@@ -343,6 +487,14 @@ def create_router() -> APIRouter:
         )
         if isinstance(result, dict):
             result = {key: value for key, value in result.items() if not str(key).startswith("_")}
+        await _capture_workshop_assets(
+            owner_uid=str(identity.get("owner_user_id") or "").strip(),
+            result=result,
+            base_url=base_url,
+            call_id=call.call_id,
+            model=model,
+            prompt=prompt,
+        )
         return result
 
     @router.get("/api/admin/workshop/items")
@@ -383,6 +535,19 @@ def create_router() -> APIRouter:
         require_admin(authorization)
         try:
             return user_workshop_service.import_from_prompt_library(limit=body.limit)
+        except WorkshopError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+
+    @router.post("/api/admin/workshop/import-vane")
+    def admin_workshop_import_vane(
+        body: WorkshopVaneImportPayload | None = None,
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        try:
+            return user_workshop_service.import_vane_workshop_skills(
+                replace=bool(body.replace) if body is not None else False
+            )
         except WorkshopError as exc:
             raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
 

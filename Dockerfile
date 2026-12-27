@@ -130,4 +130,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
     CMD curl -fsS "http://127.0.0.1:${PORT:-80}/version" >/dev/null || exit 1
 
 ENTRYPOINT ["qingmeng-entrypoint"]
-CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "80", "--proxy-headers", "--forwarded-allow-ips", "*", "--access-log", "--timeout-graceful-shutdown", "10"]
+CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "80", "--proxy-headers", "--forwarded-allow-ips", "127.0.0.1", "--access-log", "--timeout-graceful-shutdown", "10"]

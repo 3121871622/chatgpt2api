@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ipaddress
+import os
 from pathlib import Path
 from threading import Event, Thread
 from contextvars import ContextVar
+from functools import lru_cache
 
 from fastapi import HTTPException, Request
 
@@ -10,11 +13,14 @@ from services.account_service import account_service
 from services.admin_auth_service import admin_auth_service
 from services.auth_service import auth_service, client_ip_allowed
 from services.config import config
+from utils.log import logger
 
 BASE_DIR = Path(__file__).resolve().parents[1]
 WEB_DIST_DIR = BASE_DIR / "web_dist"
 
 _request_client_ip: ContextVar[str] = ContextVar("request_client_ip", default="")
+_TRUSTED_PROXIES_ENV = "QINGMENG_TRUSTED_PROXIES"
+_DEFAULT_TRUSTED_PROXIES = "127.0.0.1/32,::1/128"
 
 
 def get_request_client_ip() -> str:
@@ -29,11 +35,109 @@ def reset_request_client_ip(token: object) -> None:
     _request_client_ip.reset(token)  # type: ignore[arg-type]
 
 
+@lru_cache(maxsize=16)
+def _parse_proxy_networks(
+    raw: str,
+) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    for token in raw.replace(";", ",").split(","):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            # A bad entry must never widen what is trusted: skip it and keep
+            # the rest of the configured list (validation is fail-closed).
+            logger.warning({"event": "trusted_proxies_invalid_entry", "entry": token[:120]})
+    return tuple(networks)
+
+
+def trusted_proxies() -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Networks allowed to supply ``X-Forwarded-For``.
+
+    Default is loopback only.  A deployment behind nginx in Docker must add
+    the address the container sees as its direct TCP peer (the docker bridge
+    gateway, typically ``172.17.0.1/32``) through ``QINGMENG_TRUSTED_PROXIES``.
+    """
+    raw = os.environ.get(_TRUSTED_PROXIES_ENV)
+    if raw is None or not str(raw).strip():
+        raw = _DEFAULT_TRUSTED_PROXIES
+    return _parse_proxy_networks(str(raw).strip())
+
+
+def trusted_proxies_display() -> str:
+    raw = os.environ.get(_TRUSTED_PROXIES_ENV)
+    return str(raw).strip() if raw is not None and str(raw).strip() else _DEFAULT_TRUSTED_PROXIES
+
+
+def _ip_candidate(value: object) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse one XFF hop; tolerate ``[v6]`` and ``v4:port`` forms."""
+    text = str(value or "").strip().strip('"')
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end > 1:
+            text = text[1:end]
+    elif text.count(":") == 1 and "." in text:
+        host, _, port = text.rpartition(":")
+        if port.isdigit():
+            text = host
+    try:
+        return ipaddress.ip_address(text)
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(host: str) -> bool:
+    address = _ip_candidate(host)
+    if address is None:
+        return False
+    # a dual-stack socket may report IPv4 peers as ::ffff:a.b.c.d
+    mapped = getattr(address, "ipv4_mapped", None)
+    if mapped is not None:
+        address = mapped
+    return any(address in network for network in trusted_proxies())
+
+
 def request_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()
-    return str(request.client.host if request.client else "")
+    """Resolve the caller IP without trusting client-supplied forwarding data.
+
+    X-Forwarded-For is a left-to-right chain that every proxy appends to.  We
+    consult it only when the direct TCP peer is a configured trusted proxy
+    (``QINGMENG_TRUSTED_PROXIES``, default loopback) and then walk from the
+    right: the first hop that is not itself a trusted proxy is the caller the
+    nearest proxy saw.  For every other peer the header is ignored and the
+    socket peer is used, so a client cannot spoof ``allowed_ips``, captcha
+    remote IP, rate-limit buckets or audit records by adding the header.
+
+    ``uvicorn --forwarded-allow-ips`` is pinned to 127.0.0.1 in the Dockerfile
+    so uvicorn cannot pre-rewrite ``request.client`` from a leftmost XFF value.
+    """
+    peer = str(request.client.host if request.client else "").strip()
+    if not _is_trusted_proxy(peer):
+        return peer
+    forwarded = str(request.headers.get("x-forwarded-for") or "")
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    if not hops:
+        return peer
+    for hop in reversed(hops):
+        if _is_trusted_proxy(hop):
+            continue
+        address = _ip_candidate(hop)
+        # An unparseable hop is not skipped (that would let a client push us
+        # further left); it is returned as-is and fails closed downstream.
+        return _ip_text(address) if address is not None else hop[:120]
+    # All hops are trusted proxies: use the left-most address our outermost
+    # proxy saw (same convention as uvicorn's trusted-host resolver).
+    address = _ip_candidate(hops[0])
+    return _ip_text(address) if address is not None else hops[0][:120]
+
+
+def _ip_text(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> str:
+    mapped = getattr(address, "ipv4_mapped", None)
+    return str(mapped if mapped is not None else address)
 
 
 def extract_bearer_token(authorization: str | None) -> str:

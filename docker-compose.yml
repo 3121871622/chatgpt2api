@@ -32,6 +32,13 @@ services:
       TZ: ${TZ:-Asia/Shanghai}
       # 自动迁移开关：1 开启（默认），0 关闭
       QINGMENG_AUTO_MIGRATE: ${QINGMENG_AUTO_MIGRATE:-1}
+      # Phase3-H 安全加固：这些值来自 .env（compose 需要显式透传才会进容器）
+      # 可信代理：宝塔 nginx -> 127.0.0.1:3100 -> docker 时填容器看到的网桥网关（如 172.17.0.1/32）
+      QINGMENG_TRUSTED_PROXIES: ${QINGMENG_TRUSTED_PROXIES:-}
+      QINGMENG_ENABLE_API_DOCS: ${QINGMENG_ENABLE_API_DOCS:-0}
+      QINGMENG_SMALL_JSON_BODY_LIMIT_BYTES: ${QINGMENG_SMALL_JSON_BODY_LIMIT_BYTES:-2097152}
+      QINGMENG_CSP_MODE: ${QINGMENG_CSP_MODE:-report-only}
+      OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS: ${OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS:-0}
       # 旧库目录（多个用 : 分隔）；不填也会自动探测 /legacy、/legacy-data、/old-data、/app/data、/data/legacy
       QINGMENG_LEGACY_DIRS: ${QINGMENG_LEGACY_DIRS:-/legacy}
       # 并发与调度全部在网页「设置 → 智能调度与维护」中配置，这里不再设置线程数。

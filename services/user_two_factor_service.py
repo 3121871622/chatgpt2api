@@ -147,7 +147,6 @@ class UserTwoFactorService:
                     raise TwoFactorError("验证码不正确或已过期，请确认设备时间后重试")
                 row.enabled = True
                 row.confirmed_at = beijing_now_str()
-                row.last_counter = counter
                 row.updated_at = beijing_now_str()
                 db.commit()
                 return {"enabled": True, "confirmed_at": row.confirmed_at}
@@ -177,7 +176,12 @@ class UserTwoFactorService:
                 row = self._get(db, key)
                 if row is None or not row.enabled or not row.secret:
                     return False
-                counter = self._match_counter(str(row.secret), raw_code)
+                # Never accept a time-step that already authenticated once.
+                # The +-1 window still tolerates small clock drift, but a
+                # code observed in an earlier challenge cannot be replayed.
+                counter = self._match_counter(
+                    str(row.secret), raw_code, after=int(row.last_counter or 0)
+                )
                 if counter is None:
                     return False
                 row.last_counter = counter
@@ -203,6 +207,26 @@ class UserTwoFactorService:
             )
             db.commit()
         return {"challenge_token": raw, "expires_in": LOGIN_CHALLENGE_TTL_SECONDS}
+
+    def usable_login_challenge_user(self, raw_token: object) -> str:
+        """Return the challenge's user id when it is unused and unexpired.
+
+        The login route checks this before touching the TOTP counter, so an
+        expired/replayed challenge can never burn a valid code.
+        """
+        token = str(raw_token or "").strip()
+        if not token:
+            return ""
+        with portal.user_portal_service.Session() as db:
+            row = db.get(UserSecurityTokenModel, _token_hash(token))
+            if (
+                row is None
+                or str(row.purpose or "") != LOGIN_CHALLENGE_PURPOSE
+                or str(row.used_at or "")
+                or not _future(row.expires_at)
+            ):
+                return ""
+            return str(row.user_id or "")
 
     def consume_login_challenge(self, user_id: object, raw_token: object) -> bool:
         key = str(user_id or "").strip()

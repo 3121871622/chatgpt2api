@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import io
 import json
 import urllib.error
+from email.message import Message
 from types import SimpleNamespace
 
 import pytest
@@ -12,11 +14,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 import api.user_workshop as user_workshop_api
+import services.creative_media_localizer as creative_media_localizer
 import services.creative_adapters.openai_compat as openai_compat
 import services.user_billing_service as billing_module
 import services.user_portal_service as portal_module
 from services.creative_catalog_service import CreativeCatalogError, CreativeCatalogService
 from services.creative_invocation_service import creative_invocation_service
+from services.image_storage_service import StoredImage
 from services.model_channel_service import ModelChannelService
 from services.user_billing_service import UserBillingService
 from services.user_portal_service import UserPortalService, require_portal_user
@@ -100,6 +104,66 @@ def _client(ctx):
     app.include_router(user_workshop_api.create_router())
     app.dependency_overrides[require_portal_user] = lambda: ctx.user
     return TestClient(app)
+
+
+@pytest.fixture
+def local_media(tmp_path, monkeypatch):
+    """Temp-dir fake image store: every localized asset lands under tmp_path."""
+    saved: list[dict[str, object]] = []
+    root = tmp_path / "images"
+
+    def save(data: bytes, base_url: str | None = None) -> StoredImage:
+        rel = f"2026/12/27/{len(saved) + 1:02d}.png"
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        url = f"{(base_url or 'https://free.example.test').rstrip('/')}/images/{rel}"
+        saved.append({"rel": rel, "url": url, "data": data, "path": path})
+        return StoredImage(rel=rel, url=url, storage="local", size=len(data))
+
+    monkeypatch.setattr(
+        creative_media_localizer,
+        "image_storage_service",
+        SimpleNamespace(save=save),
+    )
+    audit_file = tmp_path / "creative_media_audit.jsonl"
+    monkeypatch.setattr(creative_media_localizer, "_MEDIA_AUDIT_FILE", audit_file)
+    return SimpleNamespace(saved=saved, root=root, audit_file=audit_file)
+
+
+class _MediaResponse:
+    """Minimal http.client-like response for the localizer's mocked opener."""
+
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        content_type: str = "image/png",
+        content_length: int | None = None,
+    ) -> None:
+        self._body = body
+        self.status = 200
+        self.headers = Message()
+        self.headers["Content-Type"] = content_type
+        if content_length is not None:
+            self.headers["Content-Length"] = str(content_length)
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            data, self._body = self._body, b""
+            return data
+        data, self._body = self._body[:n], self._body[n:]
+        return data
+
+    def close(self) -> None:
+        pass
+
+
+def _upstream_image_result(monkeypatch, payload: dict) -> None:
+    def fake_urlopen(request, timeout=None):
+        return _FakeResponse(json.dumps(payload).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
 
 
 def test_openai_endpoint_url_normalization():
@@ -205,29 +269,54 @@ def test_missing_key_or_base_url_channels_are_not_callable(tmp_path, monkeypatch
         assert info.value.detail["code"] == "model_not_available"
 
 
-def test_openai_image_generate_success_uses_channel_and_no_secret_leak(tmp_path, monkeypatch):
+def test_openai_image_generate_success_uses_channel_and_no_secret_leak(
+    tmp_path, monkeypatch, local_media
+):
     ctx = _setup(tmp_path, monkeypatch)
     channel = _add_openai_channel(ctx)
     ctx.billing.adjust_balance(ctx.user["id"], 1000, note="test")
     client = _client(ctx)
     captured: list[object] = []
+    upstream_url = "https://cdn.example.test/seedream.png?se=2026&sig=TOP-SECRET-SIG"
 
     def fake_urlopen(request, timeout=None):
         captured.append(request)
         return _FakeResponse(json.dumps({
             "created": 123,
-            "data": [{"url": "https://cdn.example.test/seedream.png", "revised_prompt": "a cat"}],
+            "data": [{"url": upstream_url, "revised_prompt": "a cat"}],
             "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
         }).encode())
 
     monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    fetched: list[tuple[str, float, int]] = []
+
+    def fake_fetch(url, *, timeout=60.0, max_bytes=0):
+        fetched.append((str(url), timeout, max_bytes))
+        return _ONE_PIXEL_PNG, "image/png"
+
+    monkeypatch.setattr(creative_media_localizer, "fetch_remote_image", fake_fetch)
     response = client.post(
         "/api/user/workshop/generate",
         json={"model": "seedream-5.5", "prompt": "一只在沙发上的猫", "n": 1, "size": "1024x1024", "quality": "auto"},
     )
     assert response.status_code == 200, response.text
-    assert response.json()["data"][0]["url"] == "https://cdn.example.test/seedream.png"
+    result = response.json()
+    local_url = result["data"][0]["url"]
+    assert "/images/" in local_url and local_url.startswith("http")
+    assert local_url != upstream_url
+    assert (result["data"][0]["width"], result["data"][0]["height"]) == (1, 1)
+    assert "cdn.example.test" not in response.text
+    assert "TOP-SECRET-SIG" not in response.text
+    assert "_creative_media_audit" not in result
     assert "sk-test-secret" not in response.text
+    assert fetched and fetched[0][0] == upstream_url
+    assert fetched[0][2] == creative_media_localizer.MAX_MEDIA_BYTES
+    assert local_media.saved and local_media.saved[0]["data"] == _ONE_PIXEL_PNG
+    audit = json.loads(local_media.audit_file.read_text(encoding="utf-8").splitlines()[0])
+    assert audit["upstream_host"] == "cdn.example.test"
+    assert audit["upstream_url_sha256"] == hashlib.sha256(upstream_url.encode()).hexdigest()
+    assert audit["call_id"]
+    assert "TOP-SECRET-SIG" not in local_media.audit_file.read_text(encoding="utf-8")
     request = captured[0]
     assert request.full_url == "https://api.klong.lat/v1/images/generations"
     assert request.get_header("Authorization") == "Bearer sk-test-secret"
@@ -248,7 +337,7 @@ _ONE_PIXEL_PNG = base64.b64decode(
 )
 
 
-def test_openai_image_edit_multipart_and_b64_response(tmp_path, monkeypatch):
+def test_openai_image_edit_multipart_and_b64_response(tmp_path, monkeypatch, local_media):
     ctx = _setup(tmp_path, monkeypatch)
     channel = _add_openai_channel(ctx)
     ctx.billing.adjust_balance(ctx.user["id"], 1000, note="test")
@@ -271,9 +360,12 @@ def test_openai_image_edit_multipart_and_b64_response(tmp_path, monkeypatch):
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["data"][0]["url"].startswith("data:image/png;base64,")
+    assert "/images/" in body["data"][0]["url"]
+    assert not body["data"][0]["url"].startswith("data:")
     assert body["data"][0]["b64_json"] == b64
+    assert "_creative_media_audit" not in body
     assert "sk-test-secret" not in response.text
+    assert local_media.saved and local_media.saved[0]["data"] == _ONE_PIXEL_PNG
 
     request = captured[0]
     assert request.full_url == "https://api.klong.lat/v1/images/edits"
@@ -390,3 +482,176 @@ def test_openai_upstream_429_through_api_is_not_200_and_not_charged(tmp_path, mo
     assert "sk-test-secret" not in response.text
     assert ctx.billing.billing_records(ctx.user["id"]) == []
     assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] == 1000
+
+
+# --- third-party image localization (2.8.28) ------------------------------
+
+
+def _localize_ctx(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="test")
+    return ctx, _client(ctx)
+
+
+def _assert_not_charged(ctx) -> None:
+    assert ctx.billing.billing_records(ctx.user["id"]) == []
+    assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] == 1000
+
+
+def test_openai_image_localization_blocks_ssrf_and_does_not_charge(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    _upstream_image_result(
+        monkeypatch, {"data": [{"url": "http://169.254.169.254/latest/meta-data"}]}
+    )
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "一只猫"},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "upstream_media_fetch_failed"
+    assert "169.254.169.254" not in response.text
+    assert local_media.saved == []
+    _assert_not_charged(ctx)
+
+
+def test_openai_image_localization_timeout_is_structured_and_not_charged(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    _upstream_image_result(
+        monkeypatch, {"data": [{"url": "https://93.184.216.34/slow.png"}]}
+    )
+
+    def timeout_open(request, *, timeout):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(creative_media_localizer, "_open_url", timeout_open)
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "一只猫"},
+    )
+    assert response.status_code == 504
+    assert response.json()["detail"]["code"] == "upstream_media_timeout"
+    assert local_media.saved == []
+    _assert_not_charged(ctx)
+
+
+def test_openai_image_localization_unreachable_is_structured_and_not_charged(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    _upstream_image_result(
+        monkeypatch, {"data": [{"url": "https://93.184.216.34/gone.png"}]}
+    )
+
+    def unreachable(request, *, timeout):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(creative_media_localizer, "_open_url", unreachable)
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "一只猫"},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "upstream_media_fetch_failed"
+    assert local_media.saved == []
+    _assert_not_charged(ctx)
+
+
+def test_openai_image_localization_bad_mime_is_structured_and_not_charged(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    bad_uri = "data:image/png;base64," + base64.b64encode(b"<html>not an image</html>").decode()
+    _upstream_image_result(monkeypatch, {"data": [{"url": bad_uri}]})
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "一只猫"},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "upstream_media_unsupported_type"
+    assert "data:image" not in response.text
+    assert local_media.saved == []
+    _assert_not_charged(ctx)
+
+
+def test_openai_image_localization_too_large_is_structured_and_not_charged(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    monkeypatch.setattr(creative_media_localizer, "MAX_MEDIA_BYTES", 20)
+    b64 = base64.b64encode(_ONE_PIXEL_PNG).decode()
+    _upstream_image_result(monkeypatch, {"data": [{"b64_json": b64}]})
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "一只猫"},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "upstream_media_too_large"
+    assert local_media.saved == []
+    _assert_not_charged(ctx)
+
+
+def test_openai_image_localization_multiple_images_return_local_urls_once(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    urls = ["https://93.184.216.34/a.png", "https://93.184.216.34/b.png"]
+    _upstream_image_result(monkeypatch, {"data": [{"url": url} for url in urls]})
+    fetched: list[str] = []
+
+    def fake_open(request, *, timeout):
+        fetched.append(request.full_url)
+        return _MediaResponse(
+            _ONE_PIXEL_PNG,
+            content_type="image/png",
+            content_length=len(_ONE_PIXEL_PNG),
+        )
+
+    monkeypatch.setattr(creative_media_localizer, "_open_url", fake_open)
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "两只猫", "n": 2},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert len(body["data"]) == 2
+    assert all("/images/" in item["url"] for item in body["data"])
+    assert len({item["url"] for item in body["data"]}) == 2
+    assert "93.184.216.34" not in response.text
+    assert "_creative_media_audit" not in body
+    assert fetched == urls
+    assert len(local_media.saved) == 2
+    records = ctx.billing.billing_records(ctx.user["id"])
+    assert len(records) == 1
+    assert records[0]["amount_cents"] == 16
+    assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] == 984
+
+
+def test_openai_image_localization_one_bad_image_returns_error_and_saves_nothing(
+    tmp_path, monkeypatch, local_media
+):
+    ctx, client = _localize_ctx(tmp_path, monkeypatch)
+    urls = ["https://93.184.216.34/a.png", "https://93.184.216.34/b.png"]
+    _upstream_image_result(monkeypatch, {"data": [{"url": url} for url in urls]})
+    calls: list[str] = []
+
+    def fake_open(request, *, timeout):
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            return _MediaResponse(_ONE_PIXEL_PNG, content_length=len(_ONE_PIXEL_PNG))
+        raise urllib.error.URLError("boom")
+
+    monkeypatch.setattr(creative_media_localizer, "_open_url", fake_open)
+    response = client.post(
+        "/api/user/workshop/generate",
+        json={"model": "seedream-5.5", "prompt": "两只猫", "n": 2},
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"]["code"] == "upstream_media_fetch_failed"
+    assert calls == urls
+    assert local_media.saved == []
+    _assert_not_charged(ctx)

@@ -99,6 +99,7 @@ class CallRecordService:
                 cls._detail_value(item, "status"),
                 cls._detail_value(item, "key_id"),
                 cls._detail_value(item, "key_name"),
+                cls._detail_value(item, "owner_user_id"),
                 cls._detail_value(item, "account_email"),
                 cls._detail_value(item, "conversation_id"),
                 cls._detail_value(item, "request_text"),
@@ -174,6 +175,8 @@ class CallRecordService:
         account: str = "",
         conversation_id: str = "",
         search: str = "",
+        caller_scope: str = "",
+        owner_user_id: str = "",
     ) -> CallRecordQuery:
         return CallRecordQuery(
             type=self._clean(type),
@@ -185,6 +188,8 @@ class CallRecordService:
             account_email=self._clean(account),
             conversation_id=self._clean(conversation_id),
             search=self._clean(search),
+            caller_scope=self._clean(caller_scope).lower(),
+            owner_user_id=self._clean(owner_user_id),
         )
 
     def list(
@@ -218,10 +223,14 @@ class CallRecordService:
         offset: int = 0,
         include_facets: bool = True,
         facet_limit: int = 200,
+        caller_scope: str = "",
+        owner_user_id: str = "",
+        with_user_identity: bool = False,
     ) -> dict[str, Any]:
         safe_limit = max(1, min(int(limit or 200), 20000))
         safe_offset = max(0, int(offset or 0))
         safe_facet_limit = max(0, min(int(facet_limit or 0), 20000))
+        owner_filter = self._clean(owner_user_id)
         precise = any(self._clean(value) for value in (
             start_date,
             end_date,
@@ -231,6 +240,7 @@ class CallRecordService:
             account,
             conversation_id,
             search,
+            owner_filter,
         ))
         query = self._query(
             type=type,
@@ -242,6 +252,8 @@ class CallRecordService:
             account=account,
             conversation_id=conversation_id,
             search=search,
+            caller_scope=caller_scope,
+            owner_user_id=owner_filter,
         )
         cache_key = (
             query,
@@ -249,6 +261,7 @@ class CallRecordService:
             safe_offset,
             bool(include_facets),
             safe_facet_limit,
+            bool(with_user_identity),
         )
         fingerprint = self.repository.state_fingerprint()
         with self._page_cache_lock:
@@ -265,8 +278,20 @@ class CallRecordService:
         )
         outcomes = page.outcomes
         total_scope = "filtered" if precise else ("type" if type else "all")
+        summaries = self._summaries(page.items)
+        if with_user_identity:
+            owners = [self._clean(item.get("_owner_user_id")) for item in page.items]
+            emails = self.repository.user_emails(owners)
+            summaries = [
+                {
+                    **summary,
+                    "user_id": owner,
+                    "user_email": emails.get(owner, ""),
+                }
+                for summary, owner in zip(summaries, owners)
+            ]
         result = {
-            "items": self._summaries(page.items),
+            "items": summaries,
             "total": page.total,
             "limit": safe_limit,
             "offset": safe_offset,

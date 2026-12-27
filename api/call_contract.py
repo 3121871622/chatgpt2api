@@ -143,6 +143,10 @@ class CallSummary(BaseModel):
     key_id: str
     key_name: str
     role: str
+    # Owner attribution for the admin "user logs" view.  Empty for system /
+    # admin / legacy unowned calls (and for /api/logs, which stays unfiltered).
+    user_id: str = ""
+    user_email: str = ""
     account_email: str
     conversation_id: str
     status_code: int = Field(ge=0)

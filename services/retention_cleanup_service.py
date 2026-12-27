@@ -37,7 +37,19 @@ def _run_log_cleanup(retention_hours: int, dry_run: bool) -> CleanupResult:
 def _run_image_cleanup(retention_hours: int, dry_run: bool) -> CleanupResult:
     if dry_run:
         return preview_image_retention_cleanup(retention_hours)
-    return cleanup_image_retention(retention_hours)
+    result = cleanup_image_retention(retention_hours)
+    # Every successful image-retention pass gets a log line (previously only
+    # the low-disk "image_space" branch logged, so patrols could not see normal
+    # 24h image retention at work even though the state counters moved).
+    logger.info({
+        "event": "image_auto_cleanup_done",
+        "source": "image_retention",
+        "removed": int(result.get("removed") or 0),
+        "kept": int(result.get("kept") or 0),
+        "removed_size_bytes": int(result.get("removed_size_bytes") or 0),
+        "retention_hours": int(result.get("retention_hours") or 0),
+    })
+    return result
 
 
 def _enforce_image_free_space() -> dict[str, Any] | None:

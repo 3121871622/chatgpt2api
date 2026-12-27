@@ -23,6 +23,7 @@ from api import (
     system,
     user_admin,
     user_admin_billing,
+    user_assets,
     user_billing,
     user_creative,
     user_growth,
@@ -39,6 +40,12 @@ from api import (
 from api.errors import install_exception_handlers
 from api.http_compression import AdminGZipMiddleware
 from api.http_observability import RequestObservabilityMiddleware
+from api.security_hardening import (
+    RequestBodyLimitMiddleware,
+    SecurityHeadersMiddleware,
+    csp_mode,
+    default_api_docs_enabled,
+)
 from api.support import (
     WEB_DIST_DIR,
     request_client_ip,
@@ -48,6 +55,7 @@ from api.support import (
     resolve_web_asset,
     set_request_client_ip,
     start_account_lifecycle_watcher,
+    trusted_proxies_display,
 )
 from api.web_cache import static_cache_headers
 from services.account_check_queue import KIND_CHECK, job_queue
@@ -348,8 +356,26 @@ def create_app() -> FastAPI:
                     "event": "database_engine_dispose_failed",
                     "error": str(exc)[:200],
                 })
-    app = FastAPI(title="chatgpt2api", version=app_version, lifespan=lifespan)
+    # The default FastAPI docs expose the full route/schema inventory to
+    # anonymous callers.  Keep them off unless explicitly re-enabled; the
+    # admin-only /api/api-docs endpoint still builds from app.openapi().
+    docs_enabled = default_api_docs_enabled()
+    app = FastAPI(
+        title="chatgpt2api",
+        version=app_version,
+        lifespan=lifespan,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
     install_exception_handlers(app)
+
+    logger.info({
+        "event": "security_hardening_configuration",
+        "trusted_proxies": trusted_proxies_display(),
+        "default_api_docs": docs_enabled,
+        "csp_mode": csp_mode(),
+    })
 
     @app.middleware("http")
     async def bind_request_client_ip(request: Request, call_next):
@@ -358,6 +384,10 @@ def create_app() -> FastAPI:
             return await call_next(request)
         finally:
             reset_request_client_ip(token)
+
+    # Must sit inside the observability/CORS middlewares (added below) and
+    # outside the router; added before them so it becomes an inner layer.
+    app.add_middleware(RequestBodyLimitMiddleware)
 
     app.add_middleware(
         CORSMiddleware,
@@ -405,6 +435,7 @@ def create_app() -> FastAPI:
     app.include_router(model_vendor_admin.create_router())
     app.include_router(user_workshop.create_router())
     app.include_router(user_creative.create_router())
+    app.include_router(user_assets.create_router())
 
     @app.middleware("http")
     async def guard_large_admin_uploads(request: Request, call_next):
@@ -461,12 +492,7 @@ def create_app() -> FastAPI:
                     )
                 except Exception:
                     identity = {"role": "admin"}
-                forwarded = request.headers.get("x-forwarded-for", "")
-                ip = (
-                    forwarded.split(",", 1)[0].strip()
-                    if forwarded
-                    else str(request.client.host if request.client else "")
-                )
+                ip = request_client_ip(request)
                 await run_in_threadpool(
                     user_audit_service.record,
                     identity,
@@ -532,6 +558,10 @@ def create_app() -> FastAPI:
         if asset is None or asset.name == "index.html":
             raise HTTPException(status_code=404, detail="Not Found")
         return FileResponse(asset, headers=static_cache_headers(asset))
+
+    # Outermost user middleware: every response (including the early admin
+    # upload guard and the SPA shells) gets the conservative security headers.
+    app.add_middleware(SecurityHeadersMiddleware)
 
     return app
 

@@ -257,7 +257,10 @@ def _stream_error_payload(
         return exc.to_openai_error()
     if error_builder is not None:
         return error_builder(exc)
-    return {"error": {"message": str(exc), "type": exc.__class__.__name__}}
+    # S-10: no upstream exception text on the wire for non-image /v1 streams.
+    from services.protocol.error_response import protocol_public_error_detail
+
+    return protocol_public_error_detail(exc)
 
 
 def sse_json_stream(
@@ -311,7 +314,10 @@ def anthropic_sse_stream(items) -> Iterator[str]:
             "error_type": exc.__class__.__name__,
             "error": str(exc),
         })
-        error = {"type": "error", "error": {"type": exc.__class__.__name__, "message": str(exc)}}
+        from services.protocol.error_response import protocol_public_error_fields
+
+        message, _error_type, _code = protocol_public_error_fields(exc)
+        error = {"type": "error", "error": {"type": "api_error", "message": message}}
         yield "event: error\n"
         yield f"data: {json.dumps(error, ensure_ascii=False)}\n\n"
 

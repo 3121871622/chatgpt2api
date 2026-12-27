@@ -16,7 +16,7 @@ from services.account_service import (
 )
 from services.config import DATA_DIR
 from services.content_filter import request_text
-from services.log_service import LOG_TYPE_CALL, log_service
+from services.log_service import LOG_TYPE_CALL, call_owner_scope_fields, log_service
 from services.openai_backend_api import EDITABLE_FILE_MODEL, OpenAIBackendAPI
 from services.storage.editable_file_task_repository import EditableFileTaskRepository
 from utils.file_names import is_safe_public_filename
@@ -522,6 +522,7 @@ class EditableFileTaskService:
             "duration_ms": int((time.time() - started) * 1000),
             "status": status,
         }
+        detail.update(call_owner_scope_fields(identity))
         if request_preview:
             detail["request_text"] = request_preview
         if account_email:

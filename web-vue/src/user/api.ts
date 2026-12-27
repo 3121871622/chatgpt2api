@@ -29,6 +29,11 @@ import type {
   TwoFactorSetup,
   TwoFactorStatus,
   UsageItem,
+  UserAssetCreateInput,
+  UserAssetCreateResponse,
+  UserAssetDeleteResponse,
+  UserAssetExportResult,
+  UserAssetListResponse,
   WalletPaymentOptions,
   WalletInfo,
   WorkshopGenerateResult,
@@ -414,6 +419,81 @@ export const monitorApi = {
     request<PortalMonitorData>({ url: '/api/user/monitor', method: 'GET', params: { window } }),
 }
 
+function responseHeader(headers: unknown, name: string): string {
+  const source = headers as { get?: (key: string) => unknown; [key: string]: unknown } | null | undefined
+  if (!source) return ''
+  let value: unknown
+  if (typeof source.get === 'function') {
+    try { value = source.get(name) } catch { value = undefined }
+  }
+  if (value === undefined || value === null) value = source[name] ?? source[name.toLowerCase()]
+  if (Array.isArray(value)) return String(value[0] ?? '')
+  return value === undefined || value === null ? '' : String(value)
+}
+
+/** Read a download filename from either `filename=` or RFC 5987 `filename*=`. */
+export function filenameFromContentDisposition(value: unknown): string {
+  if (typeof value !== 'string' || !value) return ''
+  const star = value.match(/filename\*\s*=\s*([^;]+)/i)
+  if (star) {
+    const raw = star[1].trim().replace(/^["']|["']$/g, '')
+    const encoded = raw.includes("''") ? raw.slice(raw.indexOf("''") + 2) : raw
+    let decoded = encoded
+    try { decoded = decodeURIComponent(encoded) } catch { /* keep the raw header text */ }
+    const cleaned = decoded.replace(/[\r\n"]/g, '').replace(/[\\/]/g, '_').trim()
+    if (cleaned) return cleaned
+  }
+  const quoted = value.match(/filename\s*=\s*"((?:\\.|[^"\\])*)"/i)
+  if (quoted) {
+    const cleaned = quoted[1].replace(/\\(.)/g, '$1').replace(/[\r\n]/g, '').replace(/[\\/]/g, '_').trim()
+    if (cleaned) return cleaned
+  }
+  const bare = value.match(/filename\s*=\s*([^;]+)/i)
+  if (bare) {
+    const cleaned = bare[1].trim().replace(/^["']|["']$/g, '').replace(/[\r\n]/g, '').replace(/[\\/]/g, '_').trim()
+    if (cleaned) return cleaned
+  }
+  return ''
+}
+
+async function exportUserAssetsZip(ids: number[]): Promise<UserAssetExportResult> {
+  try {
+    const response = await http.post<Blob>('/api/user/assets/export', { ids }, {
+      responseType: 'blob',
+      timeout: 120000,
+      headers: { Accept: 'application/zip, application/json' },
+    })
+    if (!(response.data instanceof Blob)) throw new Error('导出响应格式异常')
+    const filename = filenameFromContentDisposition(responseHeader(response.headers, 'content-disposition')) || 'user-assets.zip'
+    const parsedCount = Number(responseHeader(response.headers, 'x-asset-count'))
+    return {
+      blob: response.data,
+      filename,
+      count: Number.isFinite(parsedCount) && parsedCount > 0 ? parsedCount : ids.length,
+    }
+  } catch (error) {
+    // With responseType=blob an error body is also a Blob; decode its JSON so
+    // errorMessage() can still show the backend's Chinese detail.
+    if (axios.isAxiosError(error) && error.response && error.response.data instanceof Blob) {
+      try {
+        const text = await error.response.data.text()
+        if (text) error.response.data = JSON.parse(text)
+      } catch { /* keep the original blob for non-JSON error pages */ }
+    }
+    throw error
+  }
+}
+
+export const assetsApi = {
+  list: (params: { limit?: number; offset?: number; source?: string; search?: string } = {}) =>
+    request<UserAssetListResponse>({ url: '/api/user/assets', method: 'GET', params }),
+  create: (payload: UserAssetCreateInput) =>
+    request<UserAssetCreateResponse>({ url: '/api/user/assets', method: 'POST', data: payload }),
+  remove: (assetId: number) =>
+    request<UserAssetDeleteResponse>({ url: `/api/user/assets/${assetId}`, method: 'DELETE' }),
+  exportZip: (ids: number[]) => exportUserAssetsZip(ids),
+}
+
 export type WalletSnapshot = WalletInfo
 
 const CODE_TEXT: Record<string, string> = {
@@ -456,6 +536,13 @@ const CODE_TEXT: Record<string, string> = {
   upstream_connection_timeout: '上游连接超时，请稍后重试',
   content_policy_violation: '内容安全策略拒绝，请调整输入后重试',
   image_quota_exhausted: '图片额度已用尽，请稍后重试',
+  invalid_asset: '资产参数不正确，请检查后重试',
+  asset_error: '资产操作失败，请稍后重试',
+  asset_not_found: '资产不存在或已被删除',
+  unsupported_asset_type: '不支持的资产类型',
+  asset_too_large: '图片过大，超出资产库大小限制',
+  asset_quota_exceeded: '资产存储空间不足，请先删除部分资产后重试',
+  asset_export_limit_exceeded: '批量导出超出限制，请减少选择后重试',
   no_available_account: '暂无可用账号，请稍后重试',
   invalid_api_key: 'API 密钥无效或已失效',
   permission_denied: '当前操作没有权限',
@@ -584,6 +671,7 @@ export function errorMessage(error: unknown, fallback = '操作失败，请稍�
   if (status === 404) return '请求的内容不存在或暂未开放'
   if (status === 405) return '当前操作暂未开放'
   if (status === 409) return '数据已发生变化，请刷新后重试'
+  if (status === 413) return '请求内容过大或一次选择过多，请减少后重试'
   if (status === 422) return '提交的信息不符合要求，请检查后重试'
   if (status === 429) return '操作过于频繁，请稍后再试'
   if (status >= 500) return '服务器暂时不可用，请稍后重试'

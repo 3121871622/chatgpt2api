@@ -184,14 +184,35 @@ def _retention_cleanup_targets(retention_hours: int) -> list[tuple[str, int]]:
     ]
 
 
-def preview_image_retention_cleanup(retention_hours: int | None = None) -> dict[str, int | bool]:
+def preview_image_retention_cleanup(retention_hours: int | None = None) -> dict[str, object]:
+    """Side-effect-free preview of the local image-retention cleanup.
+
+    The previous implementation called ``list_items(refresh_index=True,
+    verify_existing=True)``, which rewrites/repairs ``image_index.json`` while
+    merely previewing, and it counted pending-upload or user-referenced images
+    that the real deletion path protects.  Delegate to the read-only
+    ``retention_cleanup_audit`` instead: no index write, no file changes, and
+    the counts match what an actual pass would reclaim.
+
+    Legacy flat keys (``removed`` / ``removed_size_bytes`` /
+    ``retention_hours`` / ``dry_run``) are kept for the existing admin
+    preview response; extra keys are additive diagnostics.
+    """
     hours = _retention_hours(retention_hours, config.image_retention_hours)
-    targets = _retention_cleanup_targets(hours)
+    audit = image_storage_service.retention_cleanup_audit(hours)
+    protected = audit.get("protected")
     return {
-        "removed": len(targets),
-        "removed_size_bytes": sum(size for _, size in targets),
+        "removed": int(audit.get("candidate_count") or 0),
+        "removed_size_bytes": int(audit.get("candidate_bytes") or 0),
         "retention_hours": hours,
         "dry_run": True,
+        "read_only": True,
+        "protected": protected if isinstance(protected, dict) else {},
+        "pending_uploads": audit.get("pending_uploads") or {},
+        "index_consistency": audit.get("index_consistency") or {},
+        "reference_lookup_ok": bool(audit.get("reference_lookup_ok", True)),
+        "reference_lookup_error": str(audit.get("reference_lookup_error") or ""),
+        "candidates_truncated": bool(audit.get("candidates_truncated", False)),
     }
 
 
@@ -248,9 +269,11 @@ def cleanup_image_retention(retention_hours: int | None = None) -> dict[str, int
     _cleanup_empty_dirs(config.image_thumbnails_dir)
     _invalidate_storage_stats_cache()
     _prune_imagebed_index_after_local_cleanup()
+    kept = max(0, len(target_sizes) - removed)
     return {
         "removed": removed,
         "removed_size_bytes": removed_size_bytes,
+        "kept": kept,
         "retention_hours": hours,
         "dry_run": False,
     }

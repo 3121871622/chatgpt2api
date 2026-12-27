@@ -478,12 +478,14 @@ class UserPasskeyService:
                 )
             ).scalar_one_or_none()
             if user is None or str(user.status or "") != "active":
-                raise PasskeyError("账户不存在或已停用")
+                # Same message as "no passkey yet": unauthenticated callers
+                # must not learn whether an e-mail address has an account.
+                raise PasskeyError("邮箱或通行密钥不可用，请检查后重试")
             rows = db.execute(
                 select(UserPasskeyModel).where(UserPasskeyModel.user_id == user.id)
             ).scalars().all()
             if not rows:
-                raise PasskeyError("该账号还未添加通行密钥，请先登录后在个人资料中设置")
+                raise PasskeyError("邮箱或通行密钥不可用，请检查后重试")
             challenge = b64url(os.urandom(32))
             token = self._issue_challenge(
                 db, user_id=user.id, challenge=challenge,

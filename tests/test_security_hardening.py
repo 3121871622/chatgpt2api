@@ -25,9 +25,9 @@ def test_placeholder_auth_keys_are_rejected() -> None:
 
 def test_short_auth_key_only_rejected_in_strict_mode(monkeypatch) -> None:
     monkeypatch.delenv("QINGMENG_STRICT_AUTH_KEY", raising=False)
-    assert _auth_key_problem("tang1314") == ""
+    assert _auth_key_problem("abcdefgh") == ""
     monkeypatch.setenv("QINGMENG_STRICT_AUTH_KEY", "1")
-    assert _auth_key_problem("tang1314")
+    assert _auth_key_problem("abcdefgh")
 
 
 def test_long_random_key_is_accepted() -> None:

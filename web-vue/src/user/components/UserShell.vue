@@ -21,6 +21,7 @@ const navItems: NavItem[] = [
   { to: '/genbox', label: '图像工坊', icon: 'image' },
   { to: '/klong', label: '对话画师', icon: 'sparkles' },
   { to: '/canvas', label: '无限画布', icon: 'dashboard' },
+  { to: '/assets', label: '我的资产', icon: 'inbox' },
   { to: '/keys', label: 'API 密钥', icon: 'key' },
   { to: '/usage', label: '调用日志', icon: 'chart' },
   { to: '/wallet', label: '钱包', icon: 'wallet' },

@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 
 from services import user_portal_service as portal
+from services.auth_rate_limit import auth_rate_limiters
 from services.storage.user_center_models import UserEmailCodeModel
 from utils.timezone import beijing_now, beijing_now_str, parse_to_beijing_naive
 
@@ -23,7 +24,12 @@ RESEND_COOLDOWN_SECONDS = 60
 
 
 class EmailCodeError(ValueError):
-    pass
+    """Verification-code failure with optional machine-readable details."""
+
+    def __init__(self, message: str, *, code: str = "", retry_after: int = 0) -> None:
+        super().__init__(message)
+        self.code = code
+        self.retry_after = int(retry_after or 0)
 
 
 def _normalise_code(value: object) -> str:
@@ -65,7 +71,7 @@ class UserEmailCodeService:
                     .limit(1)
                 ).scalars().first()
                 if latest is not None and str(latest.created_at or "") > cutoff:
-                    raise EmailCodeError("验证码发送过于频繁，请 60 秒后再试")
+                    raise EmailCodeError("验证码发送过于频繁，请 60 秒后再试", code="cooldown")
 
             code = f"{secrets.randbelow(1_000_000):06d}"
             try:
@@ -92,7 +98,37 @@ class UserEmailCodeService:
                     )
                 )
                 db.commit()
+            # A fresh code gets a fresh guessing budget.  The per-IP limits still
+            # bound how often an attacker can obtain one.
+            auth_rate_limiters.email_code_failures.reset(self._failure_key(normalized, purpose))
+        return self.sent_payload()
+
+    @staticmethod
+    def sent_payload() -> dict[str, Any]:
+        """Uniform public response for a send request.
+
+        Callers use the same payload when they deliberately do not send a mail
+        (e.g. the address is already registered) so the response shape cannot
+        be used to enumerate accounts.
+        """
         return {"sent": True, "expires_in": CODE_TTL_SECONDS, "retry_after": RESEND_COOLDOWN_SECONDS}
+
+    @staticmethod
+    def _failure_key(email: str, purpose: str) -> str:
+        return f"{purpose}:{email}"
+
+    @staticmethod
+    def _invalidate_active_codes(db: Any, email: str, purpose: str) -> None:
+        rows = db.execute(
+            select(UserEmailCodeModel).where(
+                UserEmailCodeModel.email == email,
+                UserEmailCodeModel.purpose == purpose,
+                UserEmailCodeModel.used_at == "",
+            )
+        ).scalars().all()
+        now = beijing_now_str()
+        for row in rows:
+            row.used_at = now
 
     def verify_code(self, email: object, purpose: str, code: object) -> bool:
         if purpose not in ALLOWED_PURPOSES:
@@ -102,10 +138,18 @@ class UserEmailCodeService:
         except portal.UserPortalError as exc:
             raise EmailCodeError(str(exc)) from exc
         raw_code = _normalise_code(code)
-        if not raw_code:
-            raise EmailCodeError("请输入邮箱验证码")
+        failure_key = self._failure_key(normalized, purpose)
         wanted = _digest(normalized, purpose, raw_code)
         with self._lock:
+            retry_after = auth_rate_limiters.email_code_failures.check(failure_key)
+            if retry_after:
+                raise EmailCodeError(
+                    "验证码错误次数过多，请重新获取验证码后再试",
+                    code="too_many_attempts",
+                    retry_after=retry_after,
+                )
+            if not raw_code:
+                raise EmailCodeError("请输入邮箱验证码")
             with portal.user_portal_service.Session() as db:
                 rows = db.execute(
                     select(UserEmailCodeModel)
@@ -125,10 +169,21 @@ class UserEmailCodeService:
                         match = row
                         break
                 if match is None:
+                    decision = auth_rate_limiters.email_code_failures.record_failure(failure_key)
+                    if decision.locked:
+                        # Five wrong guesses burn every outstanding code for
+                        # this address+purpose: a later correct guess must not
+                        # win after the limiter memory is gone.
+                        self._invalidate_active_codes(db, normalized, purpose)
+                        db.commit()
+                        raise EmailCodeError(
+                            "验证码错误次数过多，请重新获取验证码后再试"
+                        )
                     raise EmailCodeError("邮箱验证码不正确或已过期")
                 match.used_at = beijing_now_str()
                 db.commit()
-                return True
+        auth_rate_limiters.email_code_failures.reset(failure_key)
+        return True
 
 
 user_email_code_service = UserEmailCodeService()

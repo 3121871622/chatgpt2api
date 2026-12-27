@@ -467,3 +467,63 @@ export interface SubscribeResult {
 export interface ListResult<T> {
   items?: T[]
 }
+
+export interface UserAsset {
+  id: number
+  call_id: string
+  url: string
+  thumb_url: string
+  kind: string
+  model: string
+  prompt: string
+  source: string
+  path: string
+  bytes: number
+  sha256: string
+  width: number
+  height: number
+  created_at: string
+}
+
+export interface UserAssetQuota {
+  used_bytes: number
+  limit_bytes: number
+  remaining_bytes: number
+  asset_count: number
+}
+
+export interface UserAssetListResponse {
+  items: UserAsset[]
+  total: number
+  limit: number
+  offset: number
+  has_more?: boolean
+  quota: UserAssetQuota
+}
+
+export interface UserAssetCreateInput {
+  url: string
+  thumb_url?: string
+  call_id?: string
+  kind?: string
+  model?: string
+  prompt?: string
+  source?: string
+}
+
+export interface UserAssetCreateResponse extends UserAsset {
+  duplicate: boolean
+  quota: UserAssetQuota
+}
+
+export interface UserAssetDeleteResponse {
+  ok: boolean
+  id: number
+  quota: UserAssetQuota
+}
+
+export interface UserAssetExportResult {
+  blob: Blob
+  filename: string
+  count: number
+}

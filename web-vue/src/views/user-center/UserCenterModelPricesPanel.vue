@@ -5,6 +5,7 @@
         <p class="mt-1 max-w-5xl text-xs leading-5 text-muted-foreground">
           以「元」填写、后台按「分」保存（0.1 元 = 10 分）：token 按每 1M tokens，图片按张，视频按个或按秒。
           用户端结算时叠加分组倍率与特殊倍率（本页只读）；「模型资料」用于展示信息，「上架」控制用户端可见与可调用。
+          也可通过「同步官方价格」获取 LiteLLM / models.dev 的预览，显式勾选并二次确认后写入（默认不勾选）。
         </p>
       </template>
       <template #actions>
@@ -12,10 +13,10 @@
         <Button
           size="sm"
           variant="outline"
-          :aria-expanded="sourceInfoOpen"
-          @click="sourceInfoOpen = !sourceInfoOpen"
+          title="从 LiteLLM / models.dev 获取预览，显式勾选并二次确认后写入"
+          @click="syncDialogOpen = true"
         >
-          价格来源与同步
+          同步官方价格
         </Button>
         <Button
           size="sm"
@@ -36,17 +37,6 @@
         </Button>
       </template>
     </PanelHeader>
-
-    <CalloutBox v-if="sourceInfoOpen" tone="info" size="sm">
-      <div class="space-y-1 text-xs leading-5">
-        <p class="font-medium text-foreground">价格来源与同步</p>
-        <p>· 价格来源：后台模型价格表，由本页逐项维护并保存；用户端结算时在此基础上叠加分组倍率与特殊倍率。</p>
-        <p>· 自动同步：当前未接入外部价格同步接口（如 NewAPI 价格同步），本页不会自动拉取或覆盖价格。</p>
-        <p>· 渠道模型：仅补充模型目录与能力信息，不会自动写入价格；未定价模型需在此手动填写并保存。</p>
-        <p>· 模型资料与备注：用于用户端展示；上架状态决定模型是否在用户端可见并可调用。</p>
-        <p>· 最近保存：{{ latestUpdatedLabel }}。</p>
-      </div>
-    </CalloutBox>
 
     <CalloutBox v-if="error" tone="error" size="sm">
       <div class="flex flex-wrap items-center justify-between gap-2">
@@ -338,7 +328,7 @@
       <template #footer>
         <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
           <span>单位说明：1M tokens = 每 1M tokens 的单价；张 = 每张图片；个视频 = 每个视频；秒视频 = 每秒视频。</span>
-          <span>列表可滚动 · 显示 {{ visibleRows.length }} / {{ rows.length }} 个模型</span>
+          <span>列表可滚动 · 显示 {{ visibleRows.length }} / {{ rows.length }} 个模型 · 最近保存 {{ latestUpdatedLabel }}</span>
         </div>
         <div
           v-if="dirtyCount > 0"
@@ -358,6 +348,11 @@
       @close="profileEditorOpen = false"
       @saved="onProfileSaved"
     />
+    <ModelPriceSyncDialog
+      :open="syncDialogOpen"
+      @close="syncDialogOpen = false"
+      @applied="onPriceSyncApplied"
+    />
   </div>
 </template>
 
@@ -365,6 +360,7 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { Button, CalloutBox, Checkbox, Input, TableShell } from 'nanocat-ui'
 import type {
+  AdminModelPriceSyncApplyResult,
   AdminGroupSpecialRate,
   AdminModelChannel,
   AdminModelPrice,
@@ -378,6 +374,7 @@ import PanelHeader from '@/components/ai/PanelHeader.vue'
 import StateBadge from '@/components/ai/StateBadge.vue'
 import ProviderIcon from '@/user/components/ProviderIcon.vue'
 import ModelProfileEditorModal from '@/views/user-center/ModelProfileEditorModal.vue'
+import ModelPriceSyncDialog from '@/views/user-center/ModelPriceSyncDialog.vue'
 import { useToast } from '@/composables/useToast'
 import { errorMessage } from '@/lib/errorMessage'
 import {
@@ -449,7 +446,7 @@ const catalogError = ref('')
 const metaError = ref('')
 const savingModel = ref('')
 const savingAll = ref(false)
-const sourceInfoOpen = ref(false)
+const syncDialogOpen = ref(false)
 const profileEditorOpen = ref(false)
 const profileEditorModel = ref('')
 const modelQuery = ref('')
@@ -882,6 +879,49 @@ async function load() {
 
 function reload() {
   return load()
+}
+
+async function onPriceSyncApplied(result: AdminModelPriceSyncApplyResult): Promise<void> {
+  // A sync write changes server-side prices/profiles. Reload them, but keep
+  // any unrelated unsaved row edits so the refresh cannot silently discard
+  // work the admin had in progress before opening the sync dialog.
+  const preserved: Record<string, PriceDraft> = {}
+  const appliedModels = new Set((result.applied || []).map(row => row.model))
+  let dropped = 0
+  for (const row of rows.value) {
+    if (!rowDirty(row)) continue
+    // Unpriced rows are always "dirty" because they carry a default draft;
+    // only preserve values the admin actually changed.
+    const serverDefault = draftFromServer(row.model, row.saved)
+    const isDefaultDraft = row.draft.unit === serverDefault.unit
+      && row.draft.priceYuan === serverDefault.priceYuan
+      && row.draft.enabled === serverDefault.enabled
+      && row.draft.note === serverDefault.note
+    if (isDefaultDraft) continue
+    if (appliedModels.has(row.model)) {
+      // The sync apply just replaced this model's saved price; the fresh
+      // server value is the source of truth from now on.
+      dropped += 1
+      continue
+    }
+    preserved[row.model] = { ...row.draft }
+  }
+  await load()
+  let kept = 0
+  const names = new Set(rows.value.map(row => row.model))
+  for (const [model, draft] of Object.entries(preserved)) {
+    if (!names.has(model)) continue
+    drafts[model] = draft
+    kept += 1
+  }
+  if (kept > 0 || dropped > 0) {
+    const applied = result.applied_count ?? 0
+    const parts: string[] = []
+    if (applied > 0) parts.push(`已刷新同步结果（应用 ${applied} 项）`)
+    if (kept > 0) parts.push(`保留 ${kept} 项未保存的行内修改`)
+    if (dropped > 0) parts.push(`${dropped} 项被同步覆盖的草稿已丢弃`)
+    if (parts.length > 0) toast.warning(parts.join('，'))
+  }
 }
 
 async function savePrice(row: PriceRow) {

@@ -1615,6 +1615,23 @@ class ImageStorageService:
         except (TypeError, ValueError):
             return False
 
+    def _referenced_local_paths_for_cleanup(self) -> set[str]:
+        """Relative image paths owned by active personal assets.
+
+        The user-asset library keeps its metadata in ``portal_user_assets`` and
+        exposes ``referenced_paths()`` as the cleanup hook.  Those master
+        images must not be reclaimed by retention or free-space cleanup.
+        The import is intentionally lazy so a build without the asset library
+        (and storage-only unit tests) keeps working; any *error* from an
+        installed asset library propagates so cleanup fails closed rather
+        than risk deleting a referenced master image.
+        """
+        try:
+            from services.user_asset_service import user_asset_service
+        except ImportError:
+            return set()
+        return {str(path) for path in user_asset_service.referenced_paths() if path}
+
     def _delete_local_copies(
         self,
         rels: list[str],
@@ -1630,6 +1647,10 @@ class ImageStorageService:
         target = None if required_bytes is None else max(0, int(required_bytes))
         if target == 0:
             return []
+
+        # Resolve once per pass: active user-asset masters are protected from
+        # both retention and free-space reclamation (same gate for dry-run).
+        referenced = self._referenced_local_paths_for_cleanup()
 
         removals: list[LocalCopyRemoval] = []
         reclaimed = 0
@@ -1653,6 +1674,9 @@ class ImageStorageService:
                     ):
                         # Never reclaim the only copy of an asset that is still
                         # waiting for its background image-bed upload.
+                        continue
+                    if safe_rel in referenced:
+                        # Active personal-asset master: never reclaim it.
                         continue
                     path = image_local_path(safe_rel)
                     try:
@@ -1744,6 +1768,167 @@ class ImageStorageService:
             required_bytes=required_bytes,
             dry_run=dry_run,
         )
+
+    def retention_cleanup_audit(self, retention_hours: int | None = None) -> dict[str, object]:
+        """Read-only projection of the local-image retention deletion gate.
+
+        This is the side-effect-free diagnostic counterpart of
+        ``cleanup_image_retention``: it reads the index directly and never
+        calls ``list_items(refresh_index=True, verify_existing=True)`` (which
+        can rewrite the index while merely "previewing").  It mirrors the
+        deletion gate exactly:
+
+        * expired = ``created_at + retention_hours <= now`` (Beijing, naive);
+        * only ``local`` copies are considered;
+        * items with a pending upload flag (imagebed / r2 / remote sync) are
+          protected exactly like ``_delete_local_copies`` skips them;
+        * paths referenced by an active personal asset are protected.
+
+        Never deletes a file and never writes the index.
+        """
+        fallback = 1
+        try:
+            fallback = max(1, int(config.image_retention_hours or 1))
+        except (TypeError, ValueError):
+            pass
+        if retention_hours is None:
+            hours = fallback
+        else:
+            try:
+                hours = max(1, int(float(retention_hours)))
+            except (TypeError, ValueError):
+                hours = fallback
+
+        now = beijing_now().replace(tzinfo=None)
+        with self._index_guard():
+            items = self._load_clean_index()
+
+        reference_lookup_ok = True
+        reference_lookup_error = ""
+        try:
+            referenced = self._referenced_local_paths_for_cleanup()
+        except Exception as exc:  # noqa: BLE001 - diagnostics still useful
+            referenced = set()
+            reference_lookup_ok = False
+            reference_lookup_error = (str(exc) or type(exc).__name__)[:300]
+
+        pending_keys = ("imagebed_pending", "remote_sync_pending", "r2_sync_pending")
+        pending_items = [
+            item for item in items.values() if item.get("imagebed_pending")
+        ]
+        local_items = [item for item in items.values() if item.get("local")]
+        expired_local: list[dict[str, object]] = []
+        pending_expired: list[dict[str, object]] = []
+        referenced_expired: list[dict[str, object]] = []
+        missing_expired: list[dict[str, object]] = []
+        mismatch_expired: list[dict[str, object]] = []
+        candidates: list[dict[str, object]] = []
+        local_missing = 0
+        size_mismatch = 0
+
+        for rel, item in items.items():
+            is_local = bool(item.get("local"))
+            actual_size: int | None = None
+            size_mismatched = False
+            if is_local:
+                try:
+                    actual_size = image_local_path(rel).stat().st_size
+                except OSError:
+                    local_missing += 1
+                else:
+                    try:
+                        indexed_size = int(item.get("size") or 0)
+                    except (TypeError, ValueError):
+                        indexed_size = 0
+                    if indexed_size and indexed_size != actual_size:
+                        size_mismatch += 1
+                        size_mismatched = True
+            if not is_local:
+                continue
+            created = parse_to_beijing_naive(item.get("created_at"))
+            if created is None or created + timedelta(hours=hours) > now:
+                continue
+            expired_local.append(item)
+            if actual_size is None:
+                missing_expired.append(item)
+            elif size_mismatched:
+                mismatch_expired.append(item)
+            elif any(item.get(key) for key in pending_keys):
+                pending_expired.append(item)
+            elif rel in referenced:
+                referenced_expired.append(item)
+            else:
+                candidates.append(item)
+
+        try:
+            files_on_disk = {
+                path.relative_to(config.images_dir).as_posix()
+                for path in config.images_dir.rglob("*")
+                if path.is_file()
+            }
+        except OSError:
+            files_on_disk = set()
+        orphan_files = len(files_on_disk - set(items))
+
+        def _bytes_of(rows: list[dict[str, object]]) -> int:
+            total = 0
+            for row in rows:
+                try:
+                    total += max(0, int(row.get("size") or 0))
+                except (TypeError, ValueError):
+                    continue
+            return total
+
+        def _sort_key(row: dict[str, object]) -> str:
+            return str(row.get("created_at") or "")
+
+        candidates.sort(key=_sort_key)
+        pending_items.sort(key=_sort_key)
+        return {
+            "read_only": True,
+            "generated_at": beijing_now_str(),
+            "now": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "retention_hours": hours,
+            "index_items": len(items),
+            "local_items": len(local_items),
+            "expired_local": len(expired_local),
+            "expired_local_bytes": _bytes_of(expired_local),
+            "candidate_count": len(candidates),
+            "candidate_bytes": _bytes_of(candidates),
+            "protected": {
+                "pending_upload": len(pending_expired),
+                "pending_upload_bytes": _bytes_of(pending_expired),
+                "user_asset_reference": len(referenced_expired),
+                "user_asset_reference_bytes": _bytes_of(referenced_expired),
+                "missing_local_file": len(missing_expired),
+                "size_mismatch": len(mismatch_expired),
+                "size_mismatch_bytes": _bytes_of(mismatch_expired),
+            },
+            "pending_uploads": {
+                "count": len(pending_items),
+                "bytes": _bytes_of(pending_items),
+                "oldest_at": str(pending_items[0].get("created_at") or "") if pending_items else None,
+                "newest_at": str(pending_items[-1].get("created_at") or "") if pending_items else None,
+            },
+            "index_consistency": {
+                "local_missing_files": local_missing,
+                "files_not_in_index": orphan_files,
+                "size_mismatch": size_mismatch,
+            },
+            "reference_lookup_ok": reference_lookup_ok,
+            "reference_lookup_error": reference_lookup_error,
+            "oldest_candidate_at": str(candidates[0].get("created_at") or "") if candidates else None,
+            "newest_candidate_at": str(candidates[-1].get("created_at") or "") if candidates else None,
+            "candidates_truncated": len(candidates) > 50,
+            "candidates": [
+                {
+                    "rel": str(row.get("rel") or row.get("path") or ""),
+                    "size": max(0, int(row.get("size") or 0)),
+                    "created_at": str(row.get("created_at") or ""),
+                }
+                for row in candidates[:50]
+            ],
+        }
 
     def list_items(
         self,

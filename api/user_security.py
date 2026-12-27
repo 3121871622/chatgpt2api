@@ -6,6 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 
+from api.support import request_client_ip
 from services.user_portal_service import SESSION_COOKIE_NAME, require_portal_user
 from services.user_security_service import SecurityError, user_security_service
 
@@ -115,7 +116,7 @@ def create_router() -> APIRouter:
             target_type="user",
             target_id=str(user.get("id") or ""),
             summary="修改登录密码，并注销其他登录会话",
-            ip=(request.headers.get("x-forwarded-for") or "").split(",", 1)[0].strip(),
+            ip=request_client_ip(request),
         )
         return result
 

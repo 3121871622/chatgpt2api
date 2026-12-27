@@ -6,7 +6,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from api.support import require_admin
+from api.support import request_client_ip, require_admin
 from services.user_announcement_service import AnnouncementError, user_announcement_service
 from services.user_audit_service import user_audit_service
 from services.user_billing_service import BillingError, NotFoundError, user_billing_service
@@ -47,10 +47,7 @@ class AnnouncementRequest(BaseModel):
 
 
 def _ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "")
-    if forwarded:
-        return forwarded.split(",", 1)[0].strip()[:80]
-    return str(request.client.host if request.client else "")[:80]
+    return request_client_ip(request)[:80]
 
 
 def _multiplier_bp(body: MultiplierRequest) -> int:

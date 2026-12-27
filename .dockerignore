@@ -15,6 +15,32 @@ tests
 docs/*.md
 scripts/test_*.py
 
+# --- S-01 credential hygiene (task-60, 2026-12-27) -------------------------
+# Operator / one-off scripts (scripts/_*.py, scripts/_*.sh ...) contain no
+# runtime dependency and previously held hard-coded credentials.  Never ship
+# them in the image; they are also ignored by git via .git/info/exclude.
+# Keep scripts/ non-underscore runtime helpers (e.g. image_upscale) intact.
+scripts/_*
+# Local secrets, runtime data and backups must never enter the build context.
+.env
+.env.*
+config.local*.json
+data
+dist
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.dump
+*.bak
+*.pem
+*.key
+*.log
+backups
+.pytest_cache
+.codex
+.claude
+
 web
 web-vue/dist
 web-vue/node_modules

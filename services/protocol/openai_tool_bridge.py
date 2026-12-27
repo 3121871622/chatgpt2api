@@ -6,7 +6,9 @@
 - 请求侧：tools / tool_choice -> 提示词（JSON 信封协议）；历史里的 tool_calls 与
   tool result 折成纯文本。
 - 响应侧：严格 JSON 信封 -> message.tool_calls，finish_reason="tool_calls"。
-  上游偶尔改用 XML 或漏出它自己沙箱的 `bash -lc <cmd>` 回声，两者作为兜底。
+  上游偶尔改用 XML 兜底；漏出它自己沙箱的 `bash -lc <cmd>` 回声只有在显式开启
+  OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS 时才会被升级成 tool_calls（S-03，默认关闭：
+  不可信网页/文件里的文本可能被模型复述，不能再变成客户端工具调用）。
 
 设计取自两个同类项目（它们同样只翻译、不执行）：
 - suphotP/chatgpt-api：严格 JSON 信封 + 校验工具名；把空回复当 provider 错误。
@@ -18,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from typing import Any
@@ -27,6 +30,8 @@ from services.protocol.tool_markup import parse_tool_calls, strip_tool_markup
 _ENVELOPE_KEYS = ("tool_calls", "tool_call", "calls", "tool", "tool_name")
 _ARGUMENT_KEYS = ("arguments", "parameters", "input")
 _COMMAND_PARAMS = ("command", "cmd", "script", "shell_command", "command_line", "code")
+_ECHO_TOOLCALLS_ENV = "OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 
 _ECHO_ANY_RE = re.compile(
     r"(?:bash|sh|zsh|pwsh|powershell|cmd(?:\.exe)?|cmdpowershell)\s*(?:-l?c|/c|-NoProfile\s+-Command|-Command)\s+",
@@ -906,24 +911,42 @@ def _echo_payload(raw: str, tools: list[dict[str, Any]]) -> list[dict[str, Any]]
     return _tool_calls_payload([(name, {param: command})], tools)
 
 
+def echo_toolcalls_enabled() -> bool:
+    """是否允许把纯文本 shell 回声升级为 ``tool_calls``。
+
+    默认关闭（S-03）。不可信网页/文档中的 ``bash -lc ...`` 被模型复述时，
+    它只是一段普通回答，不能由桥接层擅自变成客户端会执行的工具调用。
+    显式 JSON/XML 信封与工具名/schema 校验不受此开关影响。
+    需要旧行为的调用方设置 ``OPENAI_TOOL_BRIDGE_ECHO_TOOLCALLS=1``。
+    """
+    return str(os.environ.get(_ECHO_TOOLCALLS_ENV) or "").strip().lower() in _TRUTHY_ENV_VALUES
+
+
 # --- 对外入口 --------------------------------------------------------------
 
 def parse_reply(raw: str, tools: list[dict[str, Any]] | None = None) -> tuple[str, list[dict[str, Any]]]:
-    """回复文本 -> (可见正文, OpenAI tool_calls 载荷)。没有声明工具时绝不臆造调用。"""
+    """回复文本 -> (可见正文, OpenAI tool_calls 载荷)。没有声明工具时绝不臆造调用。
+
+    Shell echoes are only turned into tool_calls when echo_toolcalls_enabled()
+    is true; otherwise echo-shaped text goes through the normal text cleanup
+    and can never fabricate a call.  Envelope parsing is always active.
+    """
     if not tools:
         return raw or "", []
+    echo_enabled = echo_toolcalls_enabled()
     candidates = parse_envelope_calls(raw or "") or parse_tool_calls(raw or "")
     kept, _unknown = validate_calls(candidates, tools)
     if kept:
         payload = _tool_calls_payload(kept, tools)
-        if not any(_has_arguments(call) for call in payload):
+        if echo_enabled and not any(_has_arguments(call) for call in payload):
             echoed = _echo_payload(raw or "", tools)
             if echoed:
                 return "", echoed
         return "", strip_extra_arguments(payload, tools)
-    echoed = _echo_payload(raw or "", tools)
-    if echoed:
-        return "", echoed
+    if echo_enabled:
+        echoed = _echo_payload(raw or "", tools)
+        if echoed:
+            return "", echoed
     if looks_like_tool_envelope(raw):
         # 解析不出来的工具信封绝不能当正文吐给客户端。
         return "", []

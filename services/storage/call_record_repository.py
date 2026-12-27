@@ -57,6 +57,28 @@ class CallRecordStateModel(DatabaseBase):
     generation = Column(String(64), nullable=False)
 
 
+class CallRecordOwnerModel(DatabaseBase):
+    """Additive call-record attribution index (no ALTER on the old table).
+
+    ``create_all`` cannot add columns to an existing ``call_records`` table,
+    so owner attribution lives in this companion table keyed by the record id.
+    Keep in sync with ``CallRecordRepository.append`` / ``delete`` /
+    ``cleanup_before``; the backfill helper fills it for historical records.
+    """
+
+    __tablename__ = "call_record_owners"
+
+    call_record_id = Column(String(64), primary_key=True)
+    sequence = Column(Integer, nullable=False, default=0)
+    owner_user_id = Column(String(64), nullable=False, default="")
+    caller_scope = Column(String(16), nullable=False, default="system")
+
+    __table_args__ = (
+        Index("ix_call_record_owners_scope_sequence", "caller_scope", "sequence"),
+        Index("ix_call_record_owners_owner_sequence", "owner_user_id", "sequence"),
+    )
+
+
 @dataclass(frozen=True)
 class CallRecordWrite:
     payload: dict[str, Any]
@@ -80,6 +102,10 @@ class CallRecordQuery:
     account_email: str = ""
     conversation_id: str = ""
     search: str = ""
+    # ``caller_scope`` (user/system) + owner filter come from the additive
+    # call_record_owners index, never from payload JSON scans.
+    caller_scope: str = ""
+    owner_user_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,6 +148,26 @@ class CallRecordRepository:
         value = row.payload
         return cls._copy(value) if isinstance(value, dict) else {}
 
+    @classmethod
+    def _owner_fields(cls, payload: object) -> tuple[str, str]:
+        """(owner_user_id, caller_scope) from the record detail."""
+        if not isinstance(payload, dict):
+            return "", "system"
+        detail = payload.get("detail")
+        source = detail if isinstance(detail, dict) else payload
+        owner = cls._clean(source.get("owner_user_id"))
+        return (owner, "user") if owner else ("", "system")
+
+    @classmethod
+    def _owner_row(cls, row: CallRecordModel) -> CallRecordOwnerModel:
+        owner, scope = cls._owner_fields(row.payload)
+        return CallRecordOwnerModel(
+            call_record_id=row.id,
+            sequence=int(row.sequence or 0),
+            owner_user_id=owner,
+            caller_scope=scope,
+        )
+
     def _row(self, record: CallRecordWrite) -> CallRecordModel:
         payload = self._copy(record.payload)
         record_id = self._clean(payload.get("id")) or uuid4().hex
@@ -150,6 +196,8 @@ class CallRecordRepository:
         session = self.Session()
         try:
             session.add(row)
+            session.flush()
+            session.add(self._owner_row(row))
             session.commit()
             return self._copy(row.payload)
         except Exception:
@@ -166,6 +214,8 @@ class CallRecordRepository:
         session = self.Session()
         try:
             session.add_all(rows)
+            session.flush()
+            session.add_all([self._owner_row(row) for row in rows])
             session.commit()
             return len(rows)
         except Exception:
@@ -179,6 +229,8 @@ class CallRecordRepository:
             for row in rows:
                 try:
                     session.add(row)
+                    session.flush()
+                    session.add(self._owner_row(row))
                     session.commit()
                     imported += 1
                 except Exception:
@@ -218,6 +270,7 @@ class CallRecordRepository:
         filters: Sequence[Any],
         *,
         limit: int | None = None,
+        join_owner: bool = False,
     ) -> dict[str, int]:
         """Group one facet column.
 
@@ -227,9 +280,14 @@ class CallRecordRepository:
         on every poll.  Ties are ordered by value so the result is stable.
         """
         count = func.count(CallRecordModel.sequence)
+        statement = select(column, count)
+        if join_owner:
+            statement = statement.join(
+                CallRecordOwnerModel,
+                CallRecordOwnerModel.call_record_id == CallRecordModel.id,
+            )
         statement = (
-            select(column, count)
-            .where(*filters, func.trim(column) != "")
+            statement.where(*filters, func.trim(column) != "")
             .group_by(column)
             .order_by(count.desc(), column.asc())
         )
@@ -255,6 +313,23 @@ class CallRecordRepository:
         facet_limit: int | None = None,
     ) -> CallRecordPage:
         filters = self._filters(query)
+        # User-scope queries join the additive attribution index.  Keeping
+        # the join out of the default /api/logs path leaves its result set
+        # and statistics unchanged.
+        user_scope = bool(query.caller_scope or query.owner_user_id)
+        if query.caller_scope:
+            filters.append(CallRecordOwnerModel.caller_scope == query.caller_scope)
+        if query.owner_user_id:
+            filters.append(CallRecordOwnerModel.owner_user_id == query.owner_user_id)
+
+        def scoped(statement):
+            if user_scope:
+                statement = statement.join(
+                    CallRecordOwnerModel,
+                    CallRecordOwnerModel.call_record_id == CallRecordModel.id,
+                )
+            return statement.where(*filters)
+
         session = self.Session()
         try:
             # One grouped scan feeds total, image_count and the outcome stats.
@@ -276,8 +351,7 @@ class CallRecordRepository:
                 0,
             )
             outcome_rows = session.execute(
-                select(CallRecordModel.outcome, outcome_count, image_total)
-                .where(*filters)
+                scoped(select(CallRecordModel.outcome, outcome_count, image_total))
                 .group_by(CallRecordModel.outcome)
                 .order_by(outcome_count.desc(), CallRecordModel.outcome.asc())
             ).all()
@@ -296,26 +370,42 @@ class CallRecordRepository:
             # column directly avoids hydrating 200 ORM rows and deep-copying
             # ~3MB of payload; the decoded dict is owned by this page and
             # build_call_summary never mutates it.
-            payloads = session.scalars(
-                select(CallRecordModel.payload)
-                .where(*filters)
-                .order_by(CallRecordModel.sequence.desc())
-                .offset(max(0, int(offset)))
-                .limit(max(1, int(limit)))
-            ).all()
-            items = [value if isinstance(value, dict) else {} for value in payloads]
+            if user_scope:
+                payload_rows = session.execute(
+                    scoped(select(CallRecordModel.payload, CallRecordOwnerModel.owner_user_id))
+                    .order_by(CallRecordOwnerModel.sequence.desc())
+                    .offset(max(0, int(offset)))
+                    .limit(max(1, int(limit)))
+                ).all()
+                items = []
+                for payload, owner in payload_rows:
+                    item = payload if isinstance(payload, dict) else {}
+                    item["_owner_user_id"] = str(owner or "")
+                    items.append(item)
+            else:
+                payloads = session.scalars(
+                    select(CallRecordModel.payload)
+                    .where(*filters)
+                    .order_by(CallRecordModel.sequence.desc())
+                    .offset(max(0, int(offset)))
+                    .limit(max(1, int(limit)))
+                ).all()
+                items = [value if isinstance(value, dict) else {} for value in payloads]
 
             if include_facets:
                 facets = {
                     "statuses": self._limit_facet_counts(outcomes, facet_limit),
                     "endpoints": self._counts(
-                        session, CallRecordModel.endpoint, filters, limit=facet_limit
+                        session, CallRecordModel.endpoint, filters,
+                        limit=facet_limit, join_owner=user_scope,
                     ),
                     "models": self._counts(
-                        session, CallRecordModel.model, filters, limit=facet_limit
+                        session, CallRecordModel.model, filters,
+                        limit=facet_limit, join_owner=user_scope,
                     ),
                     "accounts": self._counts(
-                        session, CallRecordModel.account_email, filters, limit=facet_limit
+                        session, CallRecordModel.account_email, filters,
+                        limit=facet_limit, join_owner=user_scope,
                     ),
                 }
             else:
@@ -436,12 +526,16 @@ class CallRecordRepository:
             session.close()
         return [value if isinstance(value, dict) else {} for value in payloads]
 
-    def state_fingerprint(self) -> tuple[int, int, str]:
+    def state_fingerprint(self) -> tuple[int, int, str, int]:
         """Cheap (count, max sequence, cursor generation) token for read caches.
 
         Appends increase ``max(sequence)``; deletes and retention cleanup
         change the row count.  Both are cheap to read, so a cached page can be
         reused without a TTL while new/deleted logs stay visible immediately.
+
+        The final element counts user-scope owner rows: the attribution index
+        is additive and a backfill can change it without touching
+        ``call_records``.
         """
         session = self.Session()
         try:
@@ -452,9 +546,36 @@ class CallRecordRepository:
                     select(CallRecordStateModel.generation)
                     .where(CallRecordStateModel.id == 1)
                     .scalar_subquery(),
+                    select(func.count(CallRecordOwnerModel.call_record_id))
+                    .where(CallRecordOwnerModel.caller_scope == "user")
+                    .scalar_subquery(),
                 )
             ).one()
-            return int(row[0] or 0), int(row[1] or 0), str(row[2] or "")
+            return (
+                int(row[0] or 0),
+                int(row[1] or 0),
+                str(row[2] or ""),
+                int(row[3] or 0),
+            )
+        finally:
+            session.close()
+
+    def user_emails(self, user_ids: Sequence[str]) -> dict[str, str]:
+        """Resolve portal user ids to emails for one page of user logs."""
+        ids = tuple(dict.fromkeys(
+            self._clean(value) for value in user_ids if self._clean(value)
+        ))
+        if not ids:
+            return {}
+        from services.storage.user_center_models import UserAccountModel
+
+        session = self.Session()
+        try:
+            rows = session.execute(
+                select(UserAccountModel.id, UserAccountModel.email)
+                .where(UserAccountModel.id.in_(ids))
+            ).all()
+            return {str(user_id): str(email or "") for user_id, email in rows}
         finally:
             session.close()
 
@@ -548,6 +669,10 @@ class CallRecordRepository:
             return 0
         session = self.Session()
         try:
+            session.execute(
+                delete(CallRecordOwnerModel)
+                .where(CallRecordOwnerModel.call_record_id.in_(target_ids))
+            )
             result = session.execute(delete(CallRecordModel).where(CallRecordModel.id.in_(target_ids)))
             removed = max(0, int(result.rowcount or 0))
             if removed and not preserve_cursor:
@@ -590,6 +715,13 @@ class CallRecordRepository:
                 select(func.count(CallRecordModel.sequence)).where(*filters)
             ) or 0)
             if removed and not dry_run:
+                session.execute(
+                    delete(CallRecordOwnerModel).where(
+                        CallRecordOwnerModel.sequence.in_(
+                            select(CallRecordModel.sequence).where(*filters)
+                        )
+                    )
+                )
                 session.execute(delete(CallRecordModel).where(*filters))
                 if not preserve_cursor:
                     self._rotate_generation(session)

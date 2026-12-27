@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from api.support import request_client_ip
 from services.public_status_service import WINDOW_MINUTES, public_status_service
 from utils.log import logger
 
@@ -77,14 +78,9 @@ _rate_limiter = _FixedWindowLimiter(_PER_CLIENT_PER_MINUTE, _GLOBAL_PER_MINUTE)
 
 
 def _client_key(request: Request) -> str:
-    # Nginx forwards the real visitor address. A client connecting directly to
-    # :3100 can spoof this header, which only affects its own fair-use bucket;
-    # the global limit still bounds aggregate work.
-    for header in ("x-real-ip", "x-forwarded-for"):
-        value = str(request.headers.get(header) or "").strip()
-        if value:
-            return value.split(",", 1)[0].strip()[:120]
-    return str(request.client.host if request.client else "unknown")[:120]
+    # Shared trusted-proxy resolver: XFF is consulted only when the peer is a
+    # configured proxy; spoofed headers cannot pick another fair-use bucket.
+    return (request_client_ip(request) or "unknown")[:120]
 
 
 def create_router() -> APIRouter:

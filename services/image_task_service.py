@@ -30,6 +30,7 @@ from services.image_task_view import image_task_page, image_task_row
 from services.json_file import read_json_file, write_json_file
 from services.log_service import (
     LOG_TYPE_CALL,
+    call_owner_scope_fields,
     collect_image_attempts,
     image_request_metadata,
     image_result_metrics,
@@ -889,6 +890,7 @@ class ImageTaskService:
             "status": status,
             "image_request": True,
         }
+        detail.update(call_owner_scope_fields(identity))
         if request_payload is not None:
             detail["request_meta"] = image_request_metadata(request_payload)
         detail.update(image_result_metrics(result))

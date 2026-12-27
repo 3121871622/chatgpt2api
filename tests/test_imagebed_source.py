@@ -71,7 +71,9 @@ def test_source_zip_contains_generic_package(client: TestClient) -> None:
     assert "img.example.com" in config
 
     # No internal deployment hosts or tokens may leak into the distributable.
-    for forbidden in ("317ak", "43.139.53.57", "171.80.2.230", "tang1314", "111.170.18.164"):
+    # The former admin token literal is intentionally not repeated in source;
+    # the remaining internal hosts/domains still guard against package leaks.
+    for forbidden in ("317ak", "43.139.53.57", "171.80.2.230", "111.170.18.164"):
         for name in names:
             text = archive.read(name).decode("utf-8", errors="ignore")
             assert forbidden not in text, (forbidden, name)

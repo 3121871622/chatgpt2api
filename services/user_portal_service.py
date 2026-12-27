@@ -85,6 +85,73 @@ _RESERVED_PORTAL_PATHS = frozenset(
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._~-]{1,64}$")
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
+# A small, local deny-list so the policy works without any external service.
+# Only new/changed passwords are checked; existing hashes are never revalidated.
+_COMMON_WEAK_PASSWORDS = frozenset(
+    {
+        "password",
+        "password1",
+        "password12",
+        "password123",
+        "password1234",
+        "passw0rd",
+        "p@ssw0rd",
+        "p@ssword",
+        "qwerty123",
+        "qwertyuiop",
+        "q1w2e3r4",
+        "1q2w3e4r",
+        "1qaz2wsx",
+        "12345678",
+        "123456789",
+        "1234567890",
+        "11111111",
+        "00000000",
+        "88888888",
+        "abc12345",
+        "abc123456",
+        "abcd1234",
+        "a1234567",
+        "a123456789",
+        "aa123456",
+        "qq123456",
+        "woaini1314",
+        "iloveyou",
+        "admin123",
+        "admin1234",
+        "welcome1",
+        "welcome123",
+        "letmein1",
+        "monkey123",
+        "dragon123",
+        "football1",
+        "sunshine1",
+        "princess1",
+        "123123123",
+        "abcdefgh",
+        "abcdefgh1",
+        "test1234",
+        "test123456",
+        "changeme",
+        "changeme1",
+    }
+)
+
+
+def _looks_like_weak_password(value: str) -> bool:
+    """Reject trivial patterns in addition to the local common-password list."""
+    folded = value.casefold()
+    if folded in _COMMON_WEAK_PASSWORDS:
+        return True
+    if len(set(folded)) < 4:
+        return True
+    classes = (
+        any(ch.isalpha() for ch in value)
+        + any(ch.isdigit() for ch in value)
+        + any(not ch.isalnum() for ch in value)
+    )
+    return classes < 2
+
 _DEFAULT_SETTINGS: dict[str, Any] = {
     "enabled": True,
     "path": _DEFAULT_PORTAL_PATH,
@@ -427,7 +494,7 @@ class UserPortalService:
             "path": settings["path"],
             "registration_enabled": bool(settings["registration_enabled"]),
             "password_min_length": int(settings["password_min_length"]),
-            "email_verification_required": bool(settings["email_verification_required"]),
+            "email_verification_required": self.email_verification_required(settings),
             "email_domain_restriction_enabled": bool(
                 settings.get("email_domain_restriction_enabled")
             ),
@@ -439,6 +506,24 @@ class UserPortalService:
             "invite_reward_inviter_cents": int(settings.get("invite_reward_inviter_cents") or 0),
             "invite_reward_invitee_cents": int(settings.get("invite_reward_invitee_cents") or 0),
         }
+
+    @staticmethod
+    def _env_requires_email_verification() -> bool:
+        raw = os.environ.get("QINGMENG_AUTH_REQUIRE_EMAIL_VERIFICATION", "")
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    def email_verification_required(
+        self, settings: Mapping[str, Any] | None = None
+    ) -> bool:
+        """Effective "email verification required" policy.
+
+        The admin setting wins normally; ``QINGMENG_AUTH_REQUIRE_EMAIL_VERIFICATION``
+        can force it on (never off) without editing the settings file.  It is
+        also reflected in the public config so the signup form keeps showing
+        the e-mail code field when the override is active.
+        """
+        current = settings if settings is not None else self.settings()
+        return bool(current.get("email_verification_required")) or self._env_requires_email_verification()
 
     @staticmethod
     def _current_admin_path() -> str:
@@ -600,7 +685,7 @@ class UserPortalService:
         name = _clean(display_name) or email_normalized.split("@", 1)[0]
         if len(name) > _DISPLAY_NAME_MAX_LENGTH:
             raise UserPortalError("显示名称过长")
-        verification_required = bool(settings["email_verification_required"])
+        verification_required = self.email_verification_required(settings)
         now = beijing_now_str()
         with self.Session() as db:
             if self._user_by_email(db, email_normalized) is not None:
@@ -663,6 +748,8 @@ class UserPortalService:
             raise UserPortalError(f"密码至少需要 {minimum} 位")
         if len(raw_password) > _PASSWORD_MAX_LENGTH:
             raise UserPortalError("密码过长")
+        if _looks_like_weak_password(raw_password):
+            raise UserPortalError("密码过于简单，请使用不常见的字母、数字和符号组合")
         return raw_password
 
     def get_user_by_email(self, email: object) -> dict[str, Any] | None:
