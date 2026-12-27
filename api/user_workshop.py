@@ -386,11 +386,18 @@ def create_router() -> APIRouter:
     @router.get("/api/user/workshop/items")
     def user_workshop_items(
         compact: bool = False,
+        limit: int = Query(default=0, ge=0, le=200),
+        offset: int = Query(default=0, ge=0),
         user: dict[str, Any] = Depends(require_portal_user),
     ):
         items = user_workshop_service.list_items(published_only=True)
+        total = len(items)
+        if limit:
+            items = items[offset:offset + limit]
+        elif offset:
+            items = items[offset:]
         if not compact:
-            return {"items": items}
+            return {"items": items, "total": total}
         # The 1000+ item shelf is ~2.3MB because every row carries its full
         # prompt; slow links hit the 25s browser timeout. List responses only
         # need card metadata; full prompts/reference metadata stay available
@@ -408,7 +415,7 @@ def create_router() -> APIRouter:
             row["prompt"] = ""
             row["compact"] = True
             light.append(row)
-        return {"items": light}
+        return {"items": light, "total": total}
 
     @router.get("/api/user/workshop/items/{item_id}")
     def user_workshop_item(item_id: int, user: dict[str, Any] = Depends(require_portal_user)):

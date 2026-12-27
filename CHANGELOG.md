@@ -8,6 +8,12 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.34] 2026-12-27 21:40 — 创意工坊首屏分页 + 后台加载（内容更快出现）
+
+- `GET /api/user/workshop/items` 新增 `limit`/`offset`（0..200，默认0兼容旧响应）以及 `total` 返回；`compact=1` 时同样可分页。
+- `WorkshopView` 首屏只请求48条轻量摘要（约8KB gzip），实测 `1.8–3.6s` 出现首屏24张卡片（改前整包约5.6s）；`totalCount`显示1036。其余点击“加载更多”按200条分页追加（`loadMore`，带loading态）；浏览器实测后台整包会与封面图片抢连接并挂60s+，因此不自动拉全量。刷新有 loadSeq 防旧请求覆盖。`KlongPromptsView` 之前已改compact。
+- 验证：`tsc --noEmit`、`npm run build`、`pytest tests/test_user_workshop.py tests/test_vane_workshop.py` 12 passed。
+
 ## [2.8.33] 2026-12-27 21:12 — 展示图全量轻压缩（加载更快，省 50% 存储）
 
 - 将 `data/workshop_covers` 全部 **1288 张**展示图从 640×640 WebP q82 重新编码为 **480×480 WebP q76**；文件名/`cover_url` 不变，数据库无需改动。

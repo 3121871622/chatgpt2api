@@ -41,7 +41,7 @@
           <p>画廊里的每张作品都带有完整提示词与可复用的模型设置。喜欢就复制，或者直接「开始创作」——提示词会自动带入。</p>
         </div>
         <div class="up-wshophero__counts">
-          <strong>{{ items.length }}</strong>
+          <strong>{{ totalCount }}</strong>
           <span>件精选作品</span>
         </div>
       </section>
@@ -63,7 +63,7 @@
       </div>
 
       <p class="up-priceresult">
-        共 {{ filtered.length }} 件作品
+        共 {{ hasFilter ? filtered.length : totalCount }} 件作品
         <button v-if="hasFilter" type="button" class="up-linkbtn" style="margin-left:8px" @click="clearFilters">重置筛选</button>
       </p>
 
@@ -104,9 +104,9 @@
           </div>
         </article>
       </div>
-      <div v-if="filtered.length > visibleLimit" class="up-wshopmore">
-        <button type="button" class="up-btn" @click="visibleLimit += 24">
-          加载更多 <span class="up-field__hint">已显示 {{ displayed.length }} / {{ filtered.length }}</span>
+      <div v-if="filtered.length > visibleLimit || items.length < totalCount" class="up-wshopmore">
+        <button type="button" class="up-btn" :disabled="loadingMore" @click="loadMore">
+          {{ loadingMore ? '正在加载…' : '加载更多' }} <span class="up-field__hint">已显示 {{ displayed.length }} / {{ hasFilter ? filtered.length : totalCount }}</span>
         </button>
       </div>
     </template>
@@ -165,6 +165,7 @@ import type { WorkshopItem } from '../types'
 const router = useRouter()
 
 const items = ref<WorkshopItem[]>([])
+const totalCount = ref(0)
 const loading = ref(true)
 const error = ref('')
 const query = ref('')
@@ -175,6 +176,7 @@ const detailItem = ref<WorkshopItem | null>(null)
 const brokenCovers = ref<Record<number, boolean>>({})
 const vendorByModel = ref<Record<string, { icon: string; name: string }>>({})
 const visibleLimit = ref(24)
+const loadingMore = ref(false)
 
 function modeLabel(item: WorkshopItem): string {
   if (item.type === 'video') return '视频作品'
@@ -209,27 +211,56 @@ const displayed = computed(() => filtered.value.slice(0, visibleLimit.value))
 
 watch([query, typeFilter, tagFilter], () => { visibleLimit.value = 24 })
 
+let loadSeq = 0
+
+async function loadMore(): Promise<void> {
+  if (loadingMore.value) return
+  if (items.value.length < totalCount.value) {
+    loadingMore.value = true
+    try {
+      const page = await workshopApi.itemsCompact({ limit: 200, offset: items.value.length })
+      items.value = items.value.concat(page.items || [])
+      totalCount.value = Number(page.total ?? totalCount.value) || totalCount.value
+      visibleLimit.value = Math.max(visibleLimit.value + 24, items.value.length)
+    } catch (err) {
+      error.value = errorMessage(err, '更多作品加载失败，请稍后重试')
+    } finally {
+      loadingMore.value = false
+    }
+    return
+  }
+  visibleLimit.value += 24
+}
+
 async function load(): Promise<void> {
+  const seq = ++loadSeq
   loading.value = true
+  error.value = ''
   try {
     // Fetch model→vendor metadata alongside the items so provider icons are
     // already known when the first card renders (no temporary initial badge).
     const pricingPromise = billingApi.pricing().catch(() => null)
-    const result = await workshopApi.itemsCompact()
-    const pricing = await pricingPromise
-    items.value = result.items || []
-    error.value = ''
-    if (pricing) {
+    // Paint the first screen from 48 light rows immediately. Remaining rows
+    // load on demand via "加载更多": on this high-latency link a background
+    // all-at-once request contends with cover images and can hang 60s+.
+    const result = await workshopApi.itemsCompact({ limit: 48, offset: 0 })
+    if (seq !== loadSeq) return
+    const firstItems = result.items || []
+    items.value = firstItems
+    totalCount.value = Number(result.total ?? firstItems.length) || firstItems.length
+    loading.value = false
+    void pricingPromise.then((pricing) => {
+      if (seq !== loadSeq || !pricing) return
       const map: Record<string, { icon: string; name: string }> = {}
       for (const price of pricing.items || []) {
         map[price.model] = { icon: price.vendor_icon || '', name: price.vendor || price.display_name || price.model }
       }
       vendorByModel.value = map
-    }
+    })
   } catch (err) {
-    error.value = errorMessage(err, '创意工坊加载失败')
+    if (seq === loadSeq) error.value = errorMessage(err, '创意工坊加载失败')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

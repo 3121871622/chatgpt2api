@@ -348,11 +348,11 @@ export const workshopTasksApi = {
 export const workshopApi = {
   items: () => request<{ items: WorkshopItem[] }>({ url: '/api/user/workshop/items', method: 'GET' }),
   /** Light shelf: prompt is an excerpt; use item(id) before showing/copying the full prompt. */
-  itemsCompact: () =>
-    request<{ items: WorkshopItem[] }>({
+  itemsCompact: (params: { limit?: number; offset?: number } = {}) =>
+    request<{ items: WorkshopItem[]; total?: number }>({
       url: '/api/user/workshop/items',
       method: 'GET',
-      params: { compact: true },
+      params: { compact: true, ...(params.limit ? { limit: params.limit } : {}), ...(params.offset ? { offset: params.offset } : {}) },
       timeout: 60_000,
     }),
   item: (id: number | string) =>
