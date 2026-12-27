@@ -86,24 +86,44 @@ async function load(): Promise<void> {
   loading.value = true
   error.value = ''
   try {
-    const result = await workshopApi.items()
+    const result = await workshopApi.itemsCompact()
     items.value = result.items || []
   } catch (err) { error.value = errorMessage(err, '提示词画廊加载失败') }
   finally { loading.value = false }
 }
+async function fullItem(item: WorkshopItem): Promise<WorkshopItem> {
+  if (!item.compact) return item
+  const result = await workshopApi.item(item.id)
+  return result.item || item
+}
 async function copyPrompt(item: WorkshopItem): Promise<void> {
-  if (await copyText(item.prompt)) toastSuccess('提示词已复制')
-  else toastError('复制失败，请手动选择提示词')
+  try {
+    const full = await fullItem(item)
+    if (await copyText(full.prompt)) toastSuccess('提示词已复制')
+    else toastError('复制失败，请手动选择提示词')
+  } catch (err) {
+    toastError(errorMessage(err, '完整提示词加载失败，请稍后重试'))
+  }
 }
-function bringToKlong(item: WorkshopItem): void {
-  try { sessionStorage.setItem('qm_klong_prefill', item.prompt) } catch { /* noop */ }
-  toastSuccess('已带入对话画师输入框')
-  void router.push('/klong')
+async function bringToKlong(item: WorkshopItem): Promise<void> {
+  try {
+    const full = await fullItem(item)
+    try { sessionStorage.setItem('qm_klong_prefill', full.prompt) } catch { /* noop */ }
+    toastSuccess('已带入对话画师输入框')
+    void router.push('/klong')
+  } catch (err) {
+    toastError(errorMessage(err, '完整提示词加载失败，请稍后重试'))
+  }
 }
-function bringToCanvas(item: WorkshopItem): void {
-  try { sessionStorage.setItem('qm_canvas_prefill', item.prompt) } catch { /* noop */ }
-  toastSuccess('已带入无限画布提示词输入框')
-  void router.push('/canvas')
+async function bringToCanvas(item: WorkshopItem): Promise<void> {
+  try {
+    const full = await fullItem(item)
+    try { sessionStorage.setItem('qm_canvas_prefill', full.prompt) } catch { /* noop */ }
+    toastSuccess('已带入无限画布提示词输入框')
+    void router.push('/canvas')
+  } catch (err) {
+    toastError(errorMessage(err, '完整提示词加载失败，请稍后重试'))
+  }
 }
 onMounted(load)
 </script>

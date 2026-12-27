@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.32] 2026-12-27 20:30 — 修复创意工坊加载超时（无法连接服务器）
+
+- **原因**：扩容后 `/api/user/workshop/items` 返回1036条含完整中文 prompt 的响应约2.36MB（gzip后约664KB）；在慢链路约需22s，超过用户端 axios 25s 超时，前端返回 `status=0`，显示“创意工坊加载失败 无法连接服务器，请检查网络后重试”。服务端日志均为200，非接口异常。
+- **修复**：`GET /api/user/workshop/items?compact=1` 返回卡片轻量列表（仅卡片展示字段，prompt 为空、`compact:true`；实测 gzip `98,669B` / 5.6s，原完整响应 gzip `664KB` / 22s）。前端 WorkshopView / KlongPromptsView 用轻量列表；点开详情、复制完整提示词、带入画布/对话画师时，按需调用 `GET /api/user/workshop/items/{id}` 取完整 prompt。默认无 `compact` 参数仍返回完整旧格式，兼容原有 API。
+- `workshopApi.itemsCompact()` + 列表 `compact` 类型；用户端 axios 总超时25s→45s（工坊轻量列表60s）；KlongPromptsView 同样懒取完整 prompt。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_user_workshop.py tests/test_vane_workshop.py` 12 passed。20:31 上线后用户端实测：`?compact=1` HTTP200、gzip `98,669B`、5.6s；页面24张首屏卡片加载成功，点开详情打开并显示完整 prompt，0 JS/console error。首版2.8.32“prompt截220字”仍gzip350KB/15s，已改为纯摘要字段；镜像 digest `sha256:6871a8794260c8a8f53efa020fc36787e8a1f7c82a10e8f578542bfb96301cca`，DB快照 `/root/qingmeng_before_312.sql.gz`（58,387,406B），备份 tag `qingmeng/qingmeng-gpt:2.8.32-pre-210-20261227-123120`。
+
 ## [2.8.31] 2026-12-27 19:50 — 创意工坊扩容：1036条中文作品 / 1036张独立本地封面
 
 ### Changed — 创意工坊不再只有28条、不再同主题共用拼图封面

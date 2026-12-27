@@ -59,7 +59,7 @@ import type {
  */
 export const http = axios.create({
   baseURL: '',
-  timeout: 25000,
+  timeout: 45000,
   withCredentials: true,
   headers: { Accept: 'application/json' },
 })
@@ -347,6 +347,14 @@ export const workshopTasksApi = {
 
 export const workshopApi = {
   items: () => request<{ items: WorkshopItem[] }>({ url: '/api/user/workshop/items', method: 'GET' }),
+  /** Light shelf: prompt is an excerpt; use item(id) before showing/copying the full prompt. */
+  itemsCompact: () =>
+    request<{ items: WorkshopItem[] }>({
+      url: '/api/user/workshop/items',
+      method: 'GET',
+      params: { compact: true },
+      timeout: 60_000,
+    }),
   item: (id: number | string) =>
     request<{ item: WorkshopItem }>({ url: `/api/user/workshop/items/${encodeURIComponent(String(id))}`, method: 'GET' }),
   /** Transparent async wrapper: submit a durable task, poll until terminal, return the old generate result shape. */

@@ -208,6 +208,8 @@ export interface WorkshopItem {
   created_at?: string
   updated_at?: string
   published_at?: string
+  /** True for the lightweight shelf list (prompt is an excerpt). */
+  compact?: boolean
 }
 
 export interface WorkshopGenerateResult {
