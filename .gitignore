@@ -9,7 +9,11 @@ web_dist
 # Virtual environments
 .venv
 .idea
-data
+# Runtime data stays local; static workshop covers are shipped in the repo
+# so a downloaded source package renders the showcase without extra assets.
+data/*
+!data/workshop_covers/
+!data/workshop_covers/*.webp
 config.json
 config.local*.json
 edit

@@ -64,6 +64,7 @@ def test_vane_data_is_complete_chinese_and_has_valid_local_covers():
         assert CJK.search(theme["name"]) and CJK.search(theme["summary"])
 
     seen_ids: set[str] = set()
+    seen_item_covers: set[str] = set()
     for item in items:
         counts[item["theme"]] += 1
         prompt_id = item["prompt_item_id"]
@@ -98,11 +99,21 @@ def test_vane_data_is_complete_chinese_and_has_valid_local_covers():
         assert item["image_mode"] in {"generate", "edit"}
         assert item["type"] == "image" and item["status"] == "published"
         assert item["model"] == "gpt-image-2"
-        assert item["cover_url"] == covers[item["theme"]]
+        # Every template has its own generated cover; the old theme-level
+        # contact sheet made all four cards in a theme look identical.
+        item_cover_name = item["cover_url"].rsplit("/", 1)[-1]
+        assert re.fullmatch(r"[a-f0-9]{32}\.webp", item_cover_name), item_cover_name
+        item_cover_path = ROOT / "data" / "workshop_covers" / item_cover_name
+        assert item_cover_path.is_file(), item_cover_path
+        assert item_cover_path.stat().st_size < 200_000
+        with Image.open(item_cover_path) as image:
+            assert image.format == "WEBP" and image.width == 640 and image.height == 640
+        seen_item_covers.add(item["cover_url"])
         assert item["reference_image_urls"] == []
         assert set(item["params"]["slots"]) == set(re.findall(r"【[^【】]+】", item["prompt"]))
 
     assert all(count == 4 for count in counts.values()), counts
+    assert len(seen_item_covers) == 28
     assert sum(counts.values()) == len(items) - 0
 
 

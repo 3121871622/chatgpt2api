@@ -8,6 +8,20 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.31] 2026-12-27 19:50 — 创意工坊扩容：1036条中文作品 / 1036张独立本地封面
+
+### Changed — 创意工坊不再只有28条、不再同主题共用拼图封面
+- 接入系统内置提示词库中文条目：同步 DavidWu 提示词源（494条，含「UI与界面/信息图设计/海报设计/摄影/插画/3D」等分类；分类写入 `category` + `tags` 供页面筛选），启用已缓存但停用的 freestylefly 中文源；提示词库 1747条中共筛出 **1203条中文标题+中文 prompt**（不翻译英文条目，英文 prompt 541条、英文标题3条排除）。
+- 按提示词内容批量判定 `image_mode`：最终 **270 edit / 766 generate**（1203候选中原 blank 的通过 gpt-6 文本分类；DavidWu 分类原样保留；8条失败批走关键词 fallback）；UI 显示 图片编辑/图片生成 徽章并按模式可用。
+- 封面本地化：原预览可用的 1082 条下载并转 640×640 WebP；没有有效预览的用号池 `gpt-image-2`（auto-fill 提示词）生成；再按图片内容 sha256 去重（949 unique），对60条重复封面重新用号池生成59张新封面，最终保留 **1008条提示词作品 + Vane 28条 = 1036条**，**1036张封面内容全部唯一**，全部为 `/api/user/workshop/covers/<hash>.webp` 本地 URL。未上架：12条无封面、183条内容重复（避免“图全一样”）。
+- Vane 28条每条改用按该模板 prompt 由号池生成的独立封面（原7张拼图联系表→28张各自封面）；`build_vane_workshop_skills.py` 改为按 `prompt_item_id` 生成稳定 md5 cover 名，`themes.cover_url` 指到各主题首条。
+- `.gitignore` 增加例外：`data/workshop_covers/*.webp` 纳入 Git；1288张封面 WebP（约80MB）随仓库/部署包分发，staging 会复制进镜像并同步到 `/data/workshop_covers`。`tests/test_vane_workshop.py` 增加28条独立封面断言。
+
+### Verification
+- `pytest -q tests/test_vane_workshop.py` → 6 passed；最终全量 pytest / tsc / build 见部署记录。
+- 线上数据：1036条全部 published、`image_mode` 无空、cover_url 全部本地且文件存在；封面 sha256 1036个唯一；分类：UI与界面147 / 人像/角色146 / 摄影136 / 信息图设计93 / 场景/叙事82 / 海报设计77 / 动漫/插画63 / 插画/艺术50 / 3D/手办/潮玩49 / 产品展示图47 / 古风/历史33 / 文档设计29 / 其他20 / Logo设计16 / 建筑/空间8 + Vane主题。
+- 2026-12-27 19:57 CST 上线 `qingmeng-gpt:2.8.31`（`sha256:b39a0cd6b3c1acce5fe74b7d93e6b781626ecb6bc97d16bf247d12d90e3e7c76`），`/version=2.8.31` healthy；DB 快照 `/root/qingmeng_before_311.sql.gz`（56,924,999B）；备份 tag `qingmeng/qingmeng-gpt:2.8.31-pre-210-20261227-115657`。临时用户实测：用户端 `/api/user/workshop/items` total=1036、uniqueCovers=1036、allLocal=true，抽10张封面 HTTP 200/640×640（含0/27/28/300/700/1035），页面首屏24张图自然加载；0 JS/console error。临时用户已清理。
+
 ## [2.8.30] 2026-12-27 17:50 — G07 异步创作任务 / 任务历史 + G15 后台窄屏（正式版）
 
 ### Added — G07 统一图片生成任务 / 历史 / 重试
