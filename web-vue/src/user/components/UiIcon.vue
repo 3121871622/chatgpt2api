@@ -17,6 +17,7 @@ const markup = computed(() => iconPaths[props.name] || iconPaths.info)
 <template>
   <svg
     class="up-icon"
+    :class="{ 'up-icon--spin': name === 'loader' }"
     :width="size"
     :height="size"
     viewBox="0 0 24 24"

@@ -33,6 +33,11 @@ body.up-drawer-open {
   vertical-align: middle;
 }
 
+.up-icon--spin {
+  animation: up-spin 0.85s linear infinite;
+  transform-origin: 50% 50%;
+}
+
 .up-skiplink {
   position: fixed;
   top: -64px;
@@ -2993,6 +2998,9 @@ html[data-palette="default"] .up-table thead th {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  /* Keep the small loader spinning. On Windows with "reduce animations"
+     enabled, `.up-icon--spin` was the only loading feedback in the creative
+     tools and users reported it as stuck. Other decorative motion stays off. */
   .up-skel,
   .up-spinner {
     animation: none;

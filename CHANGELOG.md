@@ -8,6 +8,19 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.24] 2026-12-27 10:44 — 修复创意入口绘制中的转圈加载动画（正式版）
+
+### Fixed — loader 图标从不旋转
+- 根因1：四入口所有等待态都使用 `<UiIcon name="loader">`，但 `UiIcon` 只是静态 SVG，没有绑定旋转动画；仅 `WorkshopCreateView` 有一条指向不存在类名 `.up-iconglyph` 的无效 CSS，其余按钮/画布等待/GenBox/Klong 等待都没有动画。
+- 根因2：Windows「减少动画」会让 `prefers-reduced-motion: reduce` 匹配，旧 CSS 对 loader 也设 `animation:none`；本机 Edge `matchMedia` 实测 `reduce=true`，就绪态 `computed animationName=none`（2.8.23 线上中间热修的遗漏）。
+- 修复：`UiIcon` 在 `name === 'loader'` 时自动加 `up-icon--spin`；`user.css` 增加 `up-spin 0.85s linear infinite` + `transform-origin`；小尺寸 loader 加载指示器在 reduced-motion 下仍保持旋转（本次用户明确反馈静态转圈无反馈），其余装饰动画照旧尊重 reduced-motion；删除 WorkshopCreate 里失效的局部 CSS。
+- 覆盖所有复用 `UiIcon loader` 的位置：四个功能的主按钮、画布节点等待、GenBox 并排对比等待、Klong 生成中等待、助手/提示词优化中状态；其它用户端页面共用此图标也一起生效。
+- 验证：`tsc --noEmit`、`npm run build` 通过；build 产物包含 `up-icon--spin` / `up-spin`；部署后 Edge（`prefers-reduced-motion: reduce` 仍为 true 的本机）实测生成中 `.up-icon--spin` 的 computed `animationName=up-spin`、`animationDuration=0.85s`、`animationPlayState=running`。
+
+### Verification — 2.8.24
+- 10:43 CST 上线后，真实临时用户在 Klong 发送消息期间：`busy=true`，页面 `.up-icon--spin` 数量1，getComputedStyle 返回 `animationName=up-spin`、`0.85s`、`running`；本机 matchMedia(`prefers-reduced-motion: reduce`) 仍为 `true`，说明修复不再被 Windows“减少动画”吞掉。页面 0 JS 异常/0 console error；loader 全局共用 `UiIcon`，四入口的按钮/等待块均同步生效。
+- 部署：`qingmeng-gpt:2.8.24`（`sha256:41f6844ebea6492ac1c5b5ab7666b43318e63fe9489a36a7e04a025b265c2e73`），`/version=2.8.24`、healthy；DB 快照 `/root/qingmeng_before_304.sql.gz`（48,316,761B）；备份 tag `qingmeng/qingmeng-gpt:2.8.24-pre-210-20261227-024312`。注：2.8.23 是 10:35 CST 的线上中间热修（未推送 git），发现 `prefers-reduced-motion: reduce` 仍把 loader 设 animation:none 后，由 2.8.24 修正并正式推送。
+
 ## [2.8.22] 2026-12-27 10:05 — 四个创意入口加“使用分组”下拉（切组自动重载模型）（正式版）
 
 ### Added — 分红可选（6 个创意视图）

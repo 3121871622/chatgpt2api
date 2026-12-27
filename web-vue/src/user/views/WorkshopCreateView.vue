@@ -311,7 +311,6 @@ onBeforeUnmount(revokeReferencePreviews)
 .up-createresults h2 { margin: 3px 0 0; font-size: 20px; }
 .up-createresult-loading { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; min-height: 280px; color: hsl(var(--muted-foreground)); text-align: center; font-size: 12px; }
 .up-createresult-loading strong { color: hsl(var(--foreground)); font-size: 15px; }
-.up-createresult-loading .up-iconglyph { animation: up-spin 1.2s linear infinite; }
 .up-createresult-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; margin-top: 14px; }
 .up-createresult { margin: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--muted) / 0.25); }
 .up-createresult img { display: block; width: 100%; aspect-ratio: 1; object-fit: cover; background: hsl(var(--muted)); }
