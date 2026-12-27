@@ -66,16 +66,13 @@
             <div class="up-field">
               <label for="workshop-size">尺寸</label>
               <select id="workshop-size" v-model="size" class="up-input">
-                <option value="">自动</option>
-                <option value="1024x1024">1024 × 1024</option>
-                <option value="1024x1536">1024 × 1536</option>
-                <option value="1536x1024">1536 × 1024</option>
+                <option v-for="option in sizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
               </select>
             </div>
             <div class="up-field">
               <label for="workshop-count">生成张数</label>
               <select id="workshop-count" v-model.number="count" class="up-input">
-                <option :value="1">1 张</option><option :value="2">2 张</option><option :value="3">3 张</option><option :value="4">4 张</option>
+                <option v-for="n in countOptions" :key="n" :value="n">{{ n }} 张</option>
               </select>
             </div>
             <div class="up-field">
@@ -136,6 +133,7 @@ import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { priceText } from '../format'
 import { toastError, toastSuccess } from '../toast'
 import type { CreativeOperation, WorkshopItem } from '../types'
@@ -170,6 +168,7 @@ const {
 const modelAvailable = computed(
   () => !!model.value && imageModels.value.some((item) => item.model === model.value),
 )
+const { sizeOptions, countOptions } = useModelCapabilities(imageModels, model, size, count)
 
 function revokeReferencePreviews(): void {
   for (const url of referencePreviews.value) URL.revokeObjectURL(url)
@@ -223,6 +222,8 @@ async function generate(): Promise<void> {
   if (!text) { toastError('请先输入提示词'); return }
   if (!modelAvailable.value) { toastError(modelsEmptyMessage.value || '当前没有可用图像模型'); return }
   if (isEdit.value && !referenceFiles.value.length) { toastError('这是图片编辑作品，请先上传参考图'); return }
+  if (!sizeOptions.value.some((option) => option.value === size.value)) { toastError('当前尺寸不被所选模型支持，请重新选择尺寸'); return }
+  if (!countOptions.value.includes(count.value)) { toastError('当前张数超过所选模型的支持上限，请重新选择张数'); return }
   generating.value = true
   generateError.value = ''
   try {

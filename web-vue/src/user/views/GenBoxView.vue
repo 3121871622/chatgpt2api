@@ -69,10 +69,14 @@
         <summary>更多设置</summary>
         <div class="up-genbox__advgrid">
           <label>尺寸
-            <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select>
+            <select v-model="size" class="up-input">
+              <option v-for="option in sizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
           </label>
           <label>每模型张数
-            <select v-model.number="count" class="up-input"><option :value="1">1 张</option><option :value="2">2 张</option></select>
+            <select v-model.number="count" class="up-input">
+              <option v-for="n in countOptions" :key="n" :value="n">{{ n }} 张</option>
+            </select>
           </label>
           <label>质量
             <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
@@ -125,6 +129,7 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { GENBOX_COMPARE_RUNS_KEY } from '../creativeStorage'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
@@ -162,6 +167,7 @@ const {
   emptyMessage: chatModelsEmptyMessage,
   reload: reloadChatModels,
 } = useCreativeCatalog('chat.complete', chatModel)
+const { sizeOptions, countOptions } = useModelCapabilities(imageModels, selected, size, count)
 const modelsError = computed(() => imageModelsError.value || chatModelsError.value || '')
 const chatModelAvailable = computed(
   () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
@@ -247,6 +253,8 @@ async function runCompare(): Promise<void> {
   if (!selected.value.every((model) => imageModels.value.some((item) => item.model === model))) {
     error.value = '所选模型当前不可用，请重新选择模型'; return
   }
+  const capabilityError = invalidCapabilityMessage()
+  if (capabilityError) { error.value = capabilityError; return }
   error.value = ''
   runs.value = selected.value.map((model) => ({ model, prompt: text, status: 'running', images: [], error: '', ms: 0 }))
   await Promise.all(runs.value.map((run) => runOne(run, text)))
@@ -256,12 +264,28 @@ async function rerun(run: CompareRun): Promise<void> {
   if (running.value) return
   const text = prompt.value.trim() || run.prompt.trim()
   if (!text) return
+  const capabilityError = invalidCapabilityMessage()
+  if (capabilityError) {
+    run.status = 'error'
+    run.error = capabilityError
+    return
+  }
   if (!imageModels.value.some((item) => item.model === run.model)) {
     run.status = 'error'
     run.error = '该模型当前不可用于图像生成，请重新选择模型后再对比'
     return
   }
   await runOne(run, text)
+}
+
+function invalidCapabilityMessage(): string {
+  if (!sizeOptions.value.some((option) => option.value === size.value)) {
+    return '当前尺寸不被所选模型支持，请重新选择尺寸'
+  }
+  if (!countOptions.value.includes(count.value)) {
+    return '当前张数超过所选模型的支持上限，请重新选择张数'
+  }
+  return ''
 }
 
 function saveRun(run: CompareRun): void {

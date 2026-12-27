@@ -89,9 +89,17 @@
         <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <p v-if="imageEstimateText" class="up-field__hint">{{ imageEstimateText }}</p>
         <div class="up-klong__options">
-          <label>尺寸 <select v-model="size" class="up-input"><option value="">自动</option><option value="1024x1024">1024 × 1024</option><option value="1024x1536">1024 × 1536</option><option value="1536x1024">1536 × 1024</option></select></label>
+          <label>尺寸
+            <select v-model="size" class="up-input">
+              <option v-for="option in sizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+            </select>
+          </label>
           <label>质量 <select v-model="quality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select></label>
-          <label>张数 <select v-model.number="count" class="up-input"><option :value="1">1 张</option><option :value="2">2 张</option><option :value="3">3 张</option><option :value="4">4 张</option></select></label>
+          <label>张数
+            <select v-model.number="count" class="up-input">
+              <option v-for="n in countOptions" :key="n" :value="n">{{ n }} 张</option>
+            </select>
+          </label>
         </div>
         <div class="up-klong__refbox">
           <label for="klong-reference" class="up-btn up-btn--sm up-klong__pick">选择参考图（可选）</label>
@@ -103,7 +111,7 @@
           </div>
           <p v-else class="up-field__hint">上传一张图后，Agent 的提示词会用于「基于参考图」的图片编辑；不传则按文生图。</p>
         </div>
-        <div class="up-klong__refbox">
+        <div v-if="supportsMask" class="up-klong__refbox">
           <div class="up-klong__maskrow">
             <label
               for="klong-mask"
@@ -136,6 +144,7 @@
             {{ referenceFile ? '可选蒙版（与参考图同尺寸，透明区域代表要重绘的地方）；仅支持蒙版的模型会使用它。不使用蒙版就留空。' : '先选择参考图后，才可选择或在线绘制蒙版。' }}
           </p>
         </div>
+        <p v-else class="up-field__hint">当前所选模型不支持蒙版，已隐藏蒙版上传与在线画蒙版。</p>
         <p class="up-field__hint">{{ klongBillingHint }}</p>
         <p v-if="modelsError" class="up-klong__err">
           {{ modelsError }}
@@ -162,6 +171,7 @@ import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
@@ -252,6 +262,10 @@ const imageModelAvailable = computed(
 
 const activeChatModel = computed(() => chatModels.value.find((m) => m.model === chatModel.value) || null)
 const activeImageModel = computed(() => imageModels.value.find((m) => m.model === imageModel.value) || null)
+const { sizeOptions, countOptions, supportsMask } = useModelCapabilities(imageModels, imageModel, size, count)
+watch(supportsMask, (supported) => {
+  if (!supported) clearMask()
+}, { immediate: true })
 
 function modelOptionText(item: PriceItem): string {
   return `${item.display_name || item.model} · ${priceText(item)}`
@@ -319,6 +333,7 @@ function pickMask(event: Event): void {
   const file = input.files?.[0]
   input.value = ''
   if (!file) return
+  if (!supportsMask.value) { error.value = '当前模型不支持蒙版'; return }
   if (!referenceFile.value) { error.value = '请先选择参考图，再选择蒙版'; return }
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为蒙版'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '蒙版不能超过 50MB'; return }
@@ -339,6 +354,7 @@ function clearMask(): void {
 }
 
 function openMaskEditor(): void {
+  if (!supportsMask.value) { error.value = '当前模型不支持蒙版'; return }
   if (!referenceFile.value) { error.value = '请先选择参考图，再在线画蒙版'; return }
   if (generatingAny.value) { error.value = '图片正在生成中，请稍后再编辑蒙版'; return }
   error.value = ''
@@ -346,6 +362,7 @@ function openMaskEditor(): void {
 }
 
 function applyOnlineMask(file: File): void {
+  if (!supportsMask.value) { maskEditorOpen.value = false; return }
   if (maskObjectUrl) URL.revokeObjectURL(maskObjectUrl)
   maskObjectUrl = URL.createObjectURL(file)
   maskFile.value = file
@@ -406,8 +423,9 @@ async function send(): Promise<void> {
   busy.value = true
   try {
     const skillBlock = activeSkill.value.instruction ? `【技能：${activeSkill.value.label}】\n${activeSkill.value.instruction}` : ''
+    const hasMask = supportsMask.value && !!maskFile.value
     const referenceBlock = referenceFile.value
-      ? `（补充：我会上传一张参考图${maskFile.value ? '和一张蒙版（透明区域=需要重绘）' : ''}；请给基于参考图进行编辑的提示词，写清保留与要修改的部分${maskFile.value ? '，并说明只改蒙版区域' : ''}。）`
+      ? `（补充：我会上传一张参考图${hasMask ? '和一张蒙版（透明区域=需要重绘）' : ''}；请给基于参考图进行编辑的提示词，写清保留与要修改的部分${hasMask ? '，并说明只改蒙版区域' : ''}。）`
       : ''
     const messageForAgent = [skillBlock, referenceBlock, text].filter(Boolean).join('\n\n')
     const result = await workshopApi.assistant({ message: messageForAgent, model: chatModel.value, history })
@@ -426,20 +444,29 @@ async function generate(message: KlongMessage): Promise<void> {
     message.error = imageModelsEmptyMessage.value || '当前没有可用的图像模型，请稍后重试'
     return
   }
+  if (!sizeOptions.value.some((option) => option.value === size.value)) {
+    message.error = '当前尺寸不被所选模型支持，请重新选择尺寸'
+    return
+  }
+  if (!countOptions.value.includes(count.value)) {
+    message.error = '当前张数超过所选模型的支持上限，请重新选择张数'
+    return
+  }
   message.generating = true
   message.error = ''
+  const hasMask = supportsMask.value && !!maskFile.value
   try {
     let result
     if (referenceFile.value) {
       const form = new FormData()
-      form.append('prompt', maskFile.value ? `${message.prompt}\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。` : message.prompt)
+      form.append('prompt', hasMask ? `${message.prompt}\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。` : message.prompt)
       form.append('model', imageModel.value)
       form.append('n', String(count.value))
       form.append('quality', quality.value)
       if (size.value) form.append('size', size.value)
       form.append('response_format', 'url')
       form.append('images', referenceFile.value, referenceFile.value.name)
-      if (maskFile.value) form.append('mask', maskFile.value, maskFile.value.name)
+      if (hasMask && maskFile.value) form.append('mask', maskFile.value, maskFile.value.name)
       result = await workshopApi.edit(form)
     } else {
       result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: count.value, size: size.value || null, quality: quality.value })

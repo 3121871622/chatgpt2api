@@ -14,6 +14,7 @@ from sqlalchemy import select
 from services import user_portal_service as portal
 from services.model_detail_service import model_detail
 from services.storage.user_center_models import (
+    ModelCapabilitiesModel,
     ModelProfileModel,
     ModelProfileParametersModel,
 )
@@ -25,9 +26,119 @@ TEXT_FIELDS = (
     "request_example", "request_example_endpoint",
 )
 
+CAPABILITY_FIELDS = (
+    "size_options",
+    "max_n",
+    "supports_mask",
+    "supports_stream",
+    "output_formats",
+)
+
 
 class ModelProfileError(ValueError):
     pass
+
+
+def default_model_capabilities() -> dict[str, Any]:
+    """Default structured capabilities returned when a model has no override row."""
+    return {
+        "size_options": [
+            {"value": "", "label": "自动"},
+            {"value": "1024x1024", "label": "1024 × 1024"},
+            {"value": "1024x1536", "label": "1024 × 1536"},
+            {"value": "1536x1024", "label": "1536 × 1024"},
+        ],
+        "max_n": 4,
+        "supports_mask": True,
+        "supports_stream": False,
+        "output_formats": ["png"],
+    }
+
+
+def _capability_int(value: object, *, label: str, low: int, high: int) -> int:
+    if isinstance(value, bool):
+        raise ModelProfileError(f"{label} 必须是 {low}–{high} 的整数")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip().lstrip("+-").isdigit():
+        number = int(value.strip())
+    else:
+        raise ModelProfileError(f"{label} 必须是 {low}–{high} 的整数")
+    if number < low or number > high:
+        raise ModelProfileError(f"{label} 必须在 {low} 到 {high} 之间")
+    return number
+
+
+def normalize_model_capabilities(
+    value: object,
+    current: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a (possibly partial) capabilities payload and merge it on *current*.
+
+    Unknown keys are rejected rather than silently dropped so a misspelled
+    capability cannot appear saved but have no effect.
+    """
+    if not isinstance(value, dict):
+        raise ModelProfileError("capabilities 必须是对象")
+    unknown = sorted(key for key in value if key not in CAPABILITY_FIELDS)
+    if unknown:
+        raise ModelProfileError("capabilities 包含不支持的字段：" + ", ".join(str(key) for key in unknown))
+
+    base = default_model_capabilities()
+    if isinstance(current, dict):
+        for key in CAPABILITY_FIELDS:
+            if key in current:
+                base[key] = current[key]
+    # Deep copy: callers must not mutate a previous detail/default list.
+    result = json.loads(json.dumps(base, ensure_ascii=False))
+
+    if "size_options" in value:
+        raw = value["size_options"]
+        if not isinstance(raw, list):
+            raise ModelProfileError("capabilities.size_options 必须是数组")
+        if len(raw) > 12:
+            raise ModelProfileError("capabilities.size_options 最多 12 项")
+        options: list[dict[str, str]] = []
+        for index, item in enumerate(raw, 1):
+            if not isinstance(item, dict) or set(item) != {"value", "label"}:
+                raise ModelProfileError(f"capabilities.size_options 第 {index} 项必须是 {{value, label}}")
+            option_value = item.get("value")
+            option_label = item.get("label")
+            if not isinstance(option_value, str) or not isinstance(option_label, str):
+                raise ModelProfileError(f"capabilities.size_options 第 {index} 项的 value/label 必须是字符串")
+            option_value = option_value.strip()
+            option_label = option_label.strip()
+            if len(option_value) > 60 or len(option_label) > 60:
+                raise ModelProfileError(f"capabilities.size_options 第 {index} 项的 value/label 不能超过 60 个字符")
+            options.append({"value": option_value, "label": option_label})
+        result["size_options"] = options
+
+    if "max_n" in value:
+        result["max_n"] = _capability_int(value["max_n"], label="capabilities.max_n", low=1, high=8)
+
+    for key in ("supports_mask", "supports_stream"):
+        if key in value:
+            if not isinstance(value[key], bool):
+                raise ModelProfileError(f"capabilities.{key} 必须是布尔值")
+            result[key] = value[key]
+
+    if "output_formats" in value:
+        raw = value["output_formats"]
+        if not isinstance(raw, list):
+            raise ModelProfileError("capabilities.output_formats 必须是数组")
+        if len(raw) > 8:
+            raise ModelProfileError("capabilities.output_formats 最多 8 项")
+        formats: list[str] = []
+        for index, item in enumerate(raw, 1):
+            if not isinstance(item, str):
+                raise ModelProfileError(f"capabilities.output_formats 第 {index} 项必须是字符串")
+            text = item.strip()
+            if len(text) > 32:
+                raise ModelProfileError(f"capabilities.output_formats 第 {index} 项不能超过 32 个字符")
+            formats.append(text)
+        result["output_formats"] = formats
+
+    return result
 
 
 def _list(value: object, *, max_items: int = 50) -> list[str]:
@@ -186,6 +297,25 @@ class ModelProfileService:
             "updated_at": str(row.updated_at or ""),
         }
 
+    @staticmethod
+    def _capabilities_from_row(row: ModelCapabilitiesModel) -> dict[str, Any]:
+        defaults = default_model_capabilities()
+
+        def _list_json(raw: object, fallback: list[Any]) -> list[Any]:
+            try:
+                parsed = json.loads(str(raw or "[]"))
+            except (TypeError, ValueError):
+                return fallback
+            return parsed if isinstance(parsed, list) else fallback
+
+        return {
+            "size_options": _list_json(row.size_options_json, defaults["size_options"]),
+            "max_n": int(row.max_n) if row.max_n is not None else defaults["max_n"],
+            "supports_mask": bool(row.supports_mask),
+            "supports_stream": bool(row.supports_stream),
+            "output_formats": _list_json(row.output_formats_json, defaults["output_formats"]),
+        }
+
     def get_detail(self, model: object) -> dict[str, Any]:
         """Static defaults merged with an admin override row, if present."""
         key = str(model or "").strip()
@@ -199,6 +329,7 @@ class ModelProfileService:
             "sort_order": 0,
             "has_profile": False,
             "updated_at": "",
+            "capabilities": default_model_capabilities(),
         }
         if not key:
             return detail
@@ -216,6 +347,9 @@ class ModelProfileService:
             params_row = db.get(ModelProfileParametersModel, key)
             if params_row is not None:
                 detail["request_parameters"] = str(params_row.parameters_text or "")
+            capabilities_row = db.get(ModelCapabilitiesModel, key)
+            if capabilities_row is not None:
+                detail["capabilities"] = self._capabilities_from_row(capabilities_row)
         if not detail["request_example"]:
             detail["request_example"] = _default_request_example(key, detail)
         if not detail["request_example_endpoint"]:
@@ -227,7 +361,21 @@ class ModelProfileService:
     def list_overrides(self) -> list[dict[str, Any]]:
         with portal.user_portal_service.Session() as db:
             rows = db.execute(select(ModelProfileModel)).scalars().all()
-            return [self._row_dict(row) for row in rows]
+            capability_rows = {
+                str(row.model): row
+                for row in db.execute(select(ModelCapabilitiesModel)).scalars().all()
+            }
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                item = self._row_dict(row)
+                capability_row = capability_rows.get(str(row.model))
+                item["capabilities"] = (
+                    self._capabilities_from_row(capability_row)
+                    if capability_row is not None
+                    else default_model_capabilities()
+                )
+                items.append(item)
+            return items
 
     def save_profile(self, model: object, payload: dict[str, Any]) -> dict[str, Any]:
         key = str(model or "").strip()
@@ -252,6 +400,11 @@ class ModelProfileService:
             detail["display_name"] = key
         if detail["kind"] not in KINDS:
             raise ModelProfileError("模型类型只能是 chat/image/video/embedding/audio/other")
+        capabilities_to_save: dict[str, Any] | None = None
+        if "capabilities" in payload and payload.get("capabilities") is not None:
+            capabilities_to_save = normalize_model_capabilities(
+                payload.get("capabilities"), current.get("capabilities")
+            )
         try:
             sort_order = int(payload.get("sort_order", current.get("sort_order", 0)) or 0)
         except (TypeError, ValueError):
@@ -275,6 +428,21 @@ class ModelProfileService:
                 db.add(params_row)
             params_row.parameters_text = detail["request_parameters"]
             params_row.updated_at = now
+            if capabilities_to_save is not None:
+                capabilities_row = db.get(ModelCapabilitiesModel, key)
+                if capabilities_row is None:
+                    capabilities_row = ModelCapabilitiesModel(model=key)
+                    db.add(capabilities_row)
+                capabilities_row.size_options_json = json.dumps(
+                    capabilities_to_save["size_options"], ensure_ascii=False
+                )
+                capabilities_row.max_n = int(capabilities_to_save["max_n"])
+                capabilities_row.supports_mask = bool(capabilities_to_save["supports_mask"])
+                capabilities_row.supports_stream = bool(capabilities_to_save["supports_stream"])
+                capabilities_row.output_formats_json = json.dumps(
+                    capabilities_to_save["output_formats"], ensure_ascii=False
+                )
+                capabilities_row.updated_at = now
             db.commit()
         return self.get_detail(key)
 
@@ -283,12 +451,15 @@ class ModelProfileService:
         with portal.user_portal_service.Session() as db:
             row = db.get(ModelProfileModel, key)
             params_row = db.get(ModelProfileParametersModel, key)
-            if row is None and params_row is None:
+            capabilities_row = db.get(ModelCapabilitiesModel, key)
+            if row is None and params_row is None and capabilities_row is None:
                 raise ModelProfileError("模型资料不存在")
             if row is not None:
                 db.delete(row)
             if params_row is not None:
                 db.delete(params_row)
+            if capabilities_row is not None:
+                db.delete(capabilities_row)
             db.commit()
         return {"deleted": True, "model": key}
 

@@ -223,6 +223,19 @@ export interface WorkshopAssistantReply {
   model: string
 }
 
+export interface ModelSizeOption {
+  value: string
+  label: string
+}
+
+export interface ModelCapabilities {
+  size_options: ModelSizeOption[]
+  max_n: number
+  supports_mask: boolean
+  supports_stream: boolean
+  output_formats: string[]
+}
+
 export interface PriceItem {
   model: string
   unit: string
@@ -256,6 +269,7 @@ export interface PriceItem {
   request_parameters?: string
   has_profile?: boolean
   health?: ModelHealthStats
+  capabilities?: ModelCapabilities
 }
 
 export type CreativeOperation = 'chat.complete' | 'image.generate' | 'image.edit'

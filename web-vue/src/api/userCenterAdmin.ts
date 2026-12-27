@@ -383,6 +383,19 @@ export interface AdminAuditLog {
   created_at?: string
 }
 
+export interface ModelSizeOption {
+  value: string
+  label: string
+}
+
+export interface ModelCapabilities {
+  size_options: ModelSizeOption[]
+  max_n: number
+  supports_mask: boolean
+  supports_stream: boolean
+  output_formats: string[]
+}
+
 export interface AdminModelProfile {
   model: string
   display_name?: string
@@ -396,6 +409,7 @@ export interface AdminModelProfile {
   request_example_endpoint?: string
   request_parameters?: string
   sort_order?: number
+  capabilities?: ModelCapabilities
   has_profile?: boolean
   updated_at?: string
 }

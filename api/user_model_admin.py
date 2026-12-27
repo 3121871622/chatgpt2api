@@ -21,6 +21,7 @@ class ModelProfilePayload(BaseModel):
     request_example_endpoint: str | None = None
     request_parameters: str | None = None
     sort_order: int | None = None
+    capabilities: Any = None
 
 
 class ModelPromotionPayload(BaseModel):

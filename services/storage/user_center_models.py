@@ -241,6 +241,24 @@ class ModelProfileParametersModel(DatabaseBase):
     updated_at = Column(String(40), nullable=False, default="")
 
 
+class ModelCapabilitiesModel(DatabaseBase):
+    """Structured capability metadata for one model (G12).
+
+    Kept separately from portal_model_profiles so adding the feature never
+    needs an ALTER on an existing table; create_all adds the new table.
+    """
+
+    __tablename__ = "portal_model_capabilities"
+
+    model = Column(String(200), primary_key=True)
+    size_options_json = Column(Text, nullable=False, default="[]")
+    max_n = Column(Integer, nullable=False, default=4)
+    supports_mask = Column(Boolean, nullable=False, default=True)
+    supports_stream = Column(Boolean, nullable=False, default=False)
+    output_formats_json = Column(Text, nullable=False, default='["png"]')
+    updated_at = Column(String(40), nullable=False, default="")
+
+
 class ModelPromotionModel(DatabaseBase):
     __tablename__ = "portal_model_promotions"
 
@@ -494,6 +512,7 @@ __all__ = [
     "UserAuditLogModel",
     "ModelProfileModel",
     "ModelProfileParametersModel",
+    "ModelCapabilitiesModel",
     "ModelPromotionModel",
     "ModelChannelModel",
     "UserWalletModel",

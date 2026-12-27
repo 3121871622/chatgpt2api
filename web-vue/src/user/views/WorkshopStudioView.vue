@@ -58,15 +58,12 @@
             <div class="up-studio__advgrid">
               <label>尺寸
                 <select v-model="newSize" class="up-input">
-                  <option value="">自动</option>
-                  <option value="1024x1024">1024 × 1024</option>
-                  <option value="1024x1536">1024 × 1536</option>
-                  <option value="1536x1024">1536 × 1024</option>
+                  <option v-for="option in newSizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
               </label>
               <label>张数
                 <select v-model.number="newCount" class="up-input">
-                  <option :value="1">1 张</option><option :value="2">2 张</option><option :value="3">3 张</option><option :value="4">4 张</option>
+                  <option v-for="n in newCountOptions" :key="n" :value="n">{{ n }} 张</option>
                 </select>
               </label>
               <label>质量
@@ -244,6 +241,7 @@ import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog, useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { normalizeModelCapabilities, useModelCapabilities } from '../composables/useModelCapabilities'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { priceIsFree, priceText } from '../format'
 import { addGenBoxLibrary, listGenBoxLibrary, type GenBoxLibraryItem } from '../genboxLibrary'
@@ -316,6 +314,12 @@ const {
   reload: reloadChatModels,
   ensureLoaded: ensureChatModels,
 } = useCreativeCatalog('chat.complete', chatModel)
+const { sizeOptions: newSizeOptions, countOptions: newCountOptions } = useModelCapabilities(
+  imageModels,
+  newModel,
+  newSize,
+  newCount,
+)
 const pageError = computed(() => imageModelsError.value || chatModelsError.value || '')
 const newModelAvailable = computed(
   () => !!newModel.value && imageModels.value.some((model) => model.model === newModel.value),
@@ -674,6 +678,13 @@ async function runRound(round: CanvasRound): Promise<void> {
     toastError(round.error)
     return
   }
+  const modelCapabilities = normalizeModelCapabilities(callable.find((item) => item.model === round.model)?.capabilities)
+  if (!modelCapabilities.size_options.some((option) => option.value === (round.size || '')) || round.n > modelCapabilities.max_n) {
+    round.status = 'error'
+    round.error = '该节点使用的尺寸或张数超出当前模型能力，请新建节点后再试。'
+    toastError(round.error)
+    return
+  }
   round.status = 'running'
   round.error = ''
   await nextTick()
@@ -701,6 +712,8 @@ async function createRound(): Promise<void> {
   const prompt = newPrompt.value.trim()
   if (!prompt) { toastError('请先输入提示词'); return }
   if (!newModelAvailable.value) { toastError(imageModelsEmptyMessage.value || '当前没有可用图像模型'); return }
+  if (!newSizeOptions.value.some((option) => option.value === newSize.value)) { toastError('当前尺寸不被所选模型支持，请重新选择尺寸'); return }
+  if (!newCountOptions.value.includes(newCount.value)) { toastError('当前张数超过所选模型的支持上限，请重新选择张数'); return }
   creating.value = true
   const round = makeRound(prompt, referenceUrl.value)
   rounds.value.push(round)

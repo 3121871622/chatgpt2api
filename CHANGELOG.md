@@ -8,6 +8,26 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.27] 2026-12-27 12:37 — 模型能力元数据：尺寸/张数/蒙版按模型约束（G12）
+
+### Added — 后端模型能力元数据
+- 新 ORM/表 `portal_model_capabilities`（model PK, size_options_json, max_n, supports_mask, supports_stream, output_formats_json, updated_at，create_all 自动建）；`default_model_capabilities()` 默认：自动+1024x1024+1024x1536+1536x1024、max_n 4、supports_mask true、supports_stream false、output_formats ["png"]。
+- `model_profile_service`：`get_detail()` 永远带 capabilities；保存/删除 profile 同步；`normalize_model_capabilities` 严格校验（size_options≤12×60、max_n 1..8、bool、output_formats≤8×32、未知字段拒绝）；部分更新保留其余字段。
+- `ModelProfilePayload.capabilities` 可选；普通资料保存未提交 capabilities 不改能力行；无记录用默认。`/api/user/pricing`、`/api/user/creative/catalog` items 都透出 capabilities；catalog revision 纳入 capabilities。
+
+### Changed — 前台按能力生成约束
+- 新 `useModelCapabilities`：缺省回退旧四档/max_n=4/supports_mask=true；尺寸不在新选项时回退自动或首项；count clamp 1..max_n（无选中项时不误改）；GenBox 多选取 size_options 交集+min max_n。
+- GenBox、Klong、WorkshopStudio、WorkshopCreate 的尺寸/张数 option 由 capabilities 生成；Klong `supports_mask=false` 时隐藏/禁用蒙版上传与在线画蒙版、清已选蒙版并双重 guard，true 时保留现功能；提交/重跑时校验 size/n（旧节点不合法会报错不发请求）。
+- 管理端 `ModelProfileEditorModal` 新增「模型能力」区：尺寸选项 `value|label` 文本、最多12项，最大张数1–8，支持蒙版/流式，输出格式，解析预览，恢复默认只填表单，保存后回填；仅能力字段变更才提交 capabilities，普通资料保存不重置。
+
+### Validation
+- 全量 `pytest -q` → **1341 passed, 1 skipped**（127.47s）；`npx tsc --noEmit`、`npm run build` 通过。
+- 单测/验收：capabilities 26 passed + related66；前台 static 38/38、browser 158/158（含旧 136）、旧回归17/40/56/25/34/28；管理端 mock 29/29；0 JS/console error。
+
+### Verification — 2.8.27
+- 线上管理员 `GET /api/admin/model-profiles/gpt-image-2` 返回默认 capabilities：4 个 size_options（自动 + 3 档）、max_n4、supports_mask true、supports_stream false、output_formats ["png"]。真实临时用户 `GET /api/user/creative/catalog?operation=image.generate` 与 `/api/user/pricing` 所有 item 均含 capabilities（allHave=true）；Klong 页尺寸下拉显示 `自动/1024 × 1024/1024 × 1536/1536 × 1024`、张数 `1–4`；0 JS/console error。
+- 部署：2026-12-27 12:39 CST `qingmeng-gpt:2.8.27`（`sha256:26ed192490c5a166fb74df3c7aed3a03572e00aad0845e707897a945765d3dff`），`/version=2.8.27`、healthy；DB 快照 `/root/qingmeng_before_307.sql.gz`（49,109,107B）；备份 tag `qingmeng/qingmeng-gpt:2.8.27-pre-210-20261227-043915`。
+
 ## [2.8.26] 2026-12-27 12:12 — 四个创意菜单中文化：图像工坊 / 对话画师（正式版）
 
 ### Changed — 中文菜单名

@@ -366,6 +366,7 @@ class CreativeCatalogService:
                     "free_active": item.get("free_active"),
                     "promotion_id": item.get("promotion_id"),
                     "operations": item.get("operations"),
+                    "capabilities": item.get("capabilities"),
                 }
                 for item in items
             ],
