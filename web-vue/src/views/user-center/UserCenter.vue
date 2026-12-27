@@ -9,7 +9,7 @@
         </template>
       </PanelHeader>
 
-      <ConsoleSegmentedTabs v-model="activeTab" :options="tabs" aria-label="用户中心功能" />
+      <ConsoleSegmentedTabs v-model="activeTab" :options="tabs" aria-label="用户中心功能" wrap />
 
       <UserCenterUsersPanel v-if="activeTab === 'users'" />
       <UserCenterUserLogsPanel v-else-if="activeTab === 'user-logs'" />

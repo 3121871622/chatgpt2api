@@ -8,6 +8,23 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.30] 2026-12-27 17:50 — G07 异步创作任务 / 任务历史 + G15 后台窄屏（正式版）
+
+### Added — G07 统一图片生成任务 / 历史 / 重试
+- 新表 `portal_creative_tasks`（id 32hex、user_id、kind=image.generate、status queued/running/succeeded/failed、request_json、result_json、error/error_code、call_id、retry_of、request_key、created_ns、时间戳）；新 `services/creative_task_service.py`（进程内 ThreadPoolExecutor，默认2 worker，状态机、异常脱敏、结果压缩<900KB、请求大小上限、stale recovery、并发/重试幂等）。
+- `api/user_workshop.py` 抽出 `prepare_workshop_generate_request()` / `run_workshop_generate_core()`，同步 `/api/user/workshop/generate` 与异步 worker 共用同一计费/内容审核/渠道/owner 日志/资产捕获；原同步接口保留。新增：`POST /api/user/workshop/tasks`（202；同 owner 同请求进行中合并返回200同 task）、`GET /api/user/workshop/tasks`（owner/status/limit/offset分页倒序）、`GET .../tasks/{id}`、`POST .../tasks/{id}/retry`（仅failed→新子task；重复retry返回同一子task）。owner隔离404、CSRF、错误码、stale中断→failed `task_interrupted`/可重试。
+- 前端 `workshopApi.generate` 透明异步：提交 task→每1.2s轮询→succeeded 返回原 generate 结果形状（所有现有生成入口不改即走异步）；failed 抛 `WorkshopTaskError`（中文+code）；瞬断0/429/5xx最多5次、404 fatal、poll Promise 去重、页面卸载取消。新 `/user/#/tasks`「任务历史」：全部/运行中/成功/失败筛选、分页/加载更多、2s 自动跟踪、刷新续查、缩略图/原图、error+error_code、失败重试防连点、390px；侧栏入口。
+
+### Fixed — G15 后台 P2 窄屏
+- `ConsoleSegmentedTabs` 新增 `wrap`（≤1200px 自动 grid 换行；用户中心 390→4行12tab全可见，1440单行）；`userCenterResponsive.ts` ResizeObserver 按内容宽切换；后台用户日志/模型价格在窄屏转卡片（390/768 可读、全部操作可达；1440 无内滚），搜索/详情/同步dialog/能力modal 保留；task69 QA 三视口 allError0。
+
+### Validation
+- `pytest -q` → **1545 passed, 1 skipped**；`tsc --noEmit`、`npm run build` 通过；G07 static 57/57、browser 326/326（原285+41新；0 JS/console error）；新 `tests/test_creative_tasks.py` 10 passed（create/worker/失败→重试/去重/owner/CSRF/stale/压缩/全量回归）。
+
+### Verification — 2.8.30
+- 真实线上临时用户：`POST /api/user/workshop/tasks`（gpt-image-2）→202 queued；立即同请求重发→200 同 task（running，不重复建）；轮询→succeeded，result data[0].url 为 `https://free.317ak.cc/images/...` 本地 URL；对 succeeded 调 retry→400 `task_not_retryable`；list total=1。`/user/#/tasks` 任务历史页加载 1 张任务卡（成功 / gpt-image-2 / 1024x1024 / 打开原图），0 JS/console error。临时用户已连同 `portal_creative_tasks`/资产/钱包等清理。
+- 部署：2026-12-27 17:51 CST `qingmeng-gpt:2.8.30`（`sha256:2eb03a39aff4e5edc6e27002012d0c4f54ed1a540746c4170040306c016e8cde`），`/version=2.8.30`、healthy；DB 快照 `/root/qingmeng_before_310.sql.gz`（53,948,726B）；备份 tag `qingmeng/qingmeng-gpt:2.8.30-pre-210-20261227-095156`。
+
 ## [2.8.29] 2026-12-27 17:00 — 创意深化：G10 批注、G08 云同步、G15 响应式修复（正式版）
 
 ### Added — G08 创意状态服务端持久化

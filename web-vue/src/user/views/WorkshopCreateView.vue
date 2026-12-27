@@ -131,7 +131,7 @@ import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { errorMessage, workshopApi } from '../api'
+import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { priceText } from '../format'
@@ -248,7 +248,7 @@ async function generate(): Promise<void> {
     else toastSuccess(`已生成 ${images.length} 张图片`)
   } catch (err) {
     generateError.value = errorMessage(err, '生成失败，请稍后重试')
-    toastError(generateError.value)
+    if (!isWorkshopTaskCancelled(err)) toastError(generateError.value)
   } finally {
     generating.value = false
   }
@@ -258,7 +258,7 @@ onMounted(async () => {
   await loadFrom()
   await ensureModelsLoaded()
 })
-onBeforeUnmount(revokeReferencePreviews)
+onBeforeUnmount(() => { cancelWorkshopTaskPolls(); revokeReferencePreviews() })
 </script>
 
 <style scoped>

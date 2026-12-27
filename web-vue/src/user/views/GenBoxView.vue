@@ -122,12 +122,12 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { errorMessage, workshopApi } from '../api'
+import { cancelWorkshopTaskPolls, errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { GENBOX_COMPARE_RUNS_KEY } from '../creativeStorage'
@@ -377,6 +377,7 @@ async function enhancePrompt(): Promise<void> {
 
 restoreRuns()
 watch(runs, persistRuns, { deep: true, immediate: true })
+onBeforeUnmount(() => { cancelWorkshopTaskPolls() })
 
 </script>
 

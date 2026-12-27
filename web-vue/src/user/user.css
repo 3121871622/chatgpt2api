@@ -3053,7 +3053,7 @@ html[data-palette="default"] .up-table thead th {
 .up-topnav__inner {
   display: flex;
   align-items: center;
-  gap: 18px;
+  gap: 12px;
   width: 100%;
   max-width: 1320px;
   height: 100%;
@@ -3130,7 +3130,7 @@ html[data-palette="default"] .up-table thead th {
   flex: none;
   align-items: center;
   min-height: 34px;
-  padding: 7px 9px;
+  padding: 7px 6px;
   border-radius: 8px;
   color: hsl(var(--muted-foreground));
   font-size: 12.5px;

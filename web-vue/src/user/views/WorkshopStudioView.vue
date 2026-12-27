@@ -241,7 +241,7 @@ import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { errorMessage, workshopApi } from '../api'
+import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog, useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { normalizeModelCapabilities, useModelCapabilities } from '../composables/useModelCapabilities'
@@ -808,7 +808,7 @@ async function runRound(round: CanvasRound): Promise<void> {
   } catch (err) {
     round.status = 'error'
     round.error = errorMessage(err, '生成失败，请稍后重试')
-    toastError(round.error)
+    if (!isWorkshopTaskCancelled(err)) toastError(round.error)
   }
 }
 
@@ -1440,6 +1440,7 @@ onMounted(async () => {
   if (newPrompt.value) document.getElementById('studio-prompt')?.focus()
 })
 onBeforeUnmount(() => {
+  cancelWorkshopTaskPolls()
   window.removeEventListener('pointermove', onDrag)
   window.removeEventListener('pointerup', endDrag)
   window.removeEventListener('pointermove', onPan)

@@ -6,7 +6,7 @@ import re
 from typing import Any
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,6 +17,7 @@ from services.application_database import DEFAULT_DATA_DIR
 from services.content_filter import check_request
 from services.creative_catalog_service import CHAT_COMPLETE, IMAGE_EDIT, IMAGE_GENERATE
 from services.creative_invocation_service import creative_invocation_service
+from services.creative_task_service import CreativeTaskError, creative_task_service
 from services.log_service import LoggedCall
 from services.user_asset_service import user_asset_service
 from services.user_portal_service import require_portal_user
@@ -269,6 +270,96 @@ async def _capture_workshop_assets(
             pass
 
 
+def prepare_workshop_generate_request(
+    owner_uid: str,
+    *,
+    model: object,
+    prompt: object,
+) -> tuple[str, str, dict[str, Any]]:
+    """Validate the shared generate input without running or charging it.
+
+    Keep the same order as the original sync endpoint: model/catalog eligibility
+    is checked before prompt emptiness.  Both the sync endpoint and the async
+    task submitter call this helper so their 4xx details stay identical.
+    """
+    model_value = str(model or "gpt-image-2").strip()
+    if not model_value or model_value == "auto":
+        model_value = "gpt-image-2"
+    decision = creative_invocation_service.ensure_operation(
+        owner_uid, IMAGE_GENERATE, model_value
+    )
+    prompt_value = str(prompt or "").strip()
+    if not prompt_value:
+        raise HTTPException(status_code=400, detail={"error": "请输入提示词"})
+    return model_value, prompt_value, decision
+
+
+async def run_workshop_generate_core(
+    *,
+    owner_uid: str,
+    model: object,
+    prompt: object,
+    n: object,
+    size: object,
+    quality: object,
+    base_url: str,
+    call_id: str = "",
+) -> dict[str, Any]:
+    """The single generate core shared by the sync route and async task worker.
+
+    No FastAPI Request is passed in: callers resolve ``base_url`` before calling.
+    Everything else (LoggedCall, content filter, billing, channel dispatch,
+    response cleanup and best-effort asset capture) is the original sync path.
+    """
+    model_value, prompt_value, decision = prepare_workshop_generate_request(
+        owner_uid, model=model, prompt=prompt
+    )
+    identity = creative_invocation_service.build_identity(
+        owner_uid, name="创意工坊", operation=IMAGE_GENERATE
+    )
+    call_kwargs: dict[str, Any] = {"request_text": prompt_value}
+    if call_id:
+        call_kwargs["call_id"] = str(call_id)
+    call = LoggedCall(
+        identity, "/v1/images/generations", model_value, "创意工坊文生图", **call_kwargs,
+    )
+    creative_invocation_service.attach_route_metadata(call, decision)
+    try:
+        await run_in_threadpool(check_request, prompt_value)
+    except HTTPException as exc:
+        call.log("调用失败", status="failed", error=str(exc.detail))
+        raise
+    payload = {
+        "prompt": prompt_value,
+        "model": model_value,
+        "n": int(n or 1),
+        "size": size or None,
+        "quality": str(quality or "auto"),
+        "response_format": "url",
+        "stream": False,
+        "base_url": base_url,
+    }
+    result = await call.run(
+        creative_invocation_service.handler_for(
+            IMAGE_GENERATE,
+            protocol=decision["protocol"],
+            channel_id=decision.get("channel_id"),
+        ),
+        payload,
+    )
+    if isinstance(result, dict):
+        result = {key: value for key, value in result.items() if not str(key).startswith("_")}
+    await _capture_workshop_assets(
+        owner_uid=str(identity.get("owner_user_id") or "").strip(),
+        result=result,
+        base_url=base_url,
+        call_id=call.call_id,
+        model=model_value,
+        prompt=prompt_value,
+    )
+    return result
+
+
 def create_router() -> APIRouter:
     router = APIRouter()
 
@@ -379,59 +470,16 @@ def create_router() -> APIRouter:
         uid = str(user.get("id") or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail={"error": "请先登录"})
-        model = str(body.model or "gpt-image-2").strip()
-        if not model or model == "auto":
-            model = "gpt-image-2"
-        decision = creative_invocation_service.ensure_operation(uid, IMAGE_GENERATE, model)
-        prompt = str(body.prompt or "").strip()
-        if not prompt:
-            raise HTTPException(status_code=400, detail={"error": "请输入提示词"})
-
-        # Synthetic owner-bound identity for the cookie session.  Blank id
-        # keeps this out of per-API-key quota accounting; the wallet is owner
-        # scoped and preflight/charge rules still apply.
-        identity = creative_invocation_service.build_identity(
-            uid, name="创意工坊", operation=IMAGE_GENERATE
-        )
-        call = LoggedCall(
-            identity, "/v1/images/generations", model, "创意工坊文生图", request_text=prompt,
-        )
-        creative_invocation_service.attach_route_metadata(call, decision)
-        try:
-            await run_in_threadpool(check_request, prompt)
-        except HTTPException as exc:
-            call.log("调用失败", status="failed", error=str(exc.detail))
-            raise
         base_url = resolve_image_base_url(request)
-        payload = {
-            "prompt": prompt,
-            "model": model,
-            "n": int(body.n or 1),
-            "size": body.size or None,
-            "quality": str(body.quality or "auto"),
-            "response_format": "url",
-            "stream": False,
-            "base_url": base_url,
-        }
-        result = await call.run(
-            creative_invocation_service.handler_for(
-                IMAGE_GENERATE,
-                protocol=decision["protocol"],
-                channel_id=decision.get("channel_id"),
-            ),
-            payload,
-        )
-        if isinstance(result, dict):
-            result = {key: value for key, value in result.items() if not str(key).startswith("_")}
-        await _capture_workshop_assets(
-            owner_uid=str(identity.get("owner_user_id") or "").strip(),
-            result=result,
+        return await run_workshop_generate_core(
+            owner_uid=uid,
+            model=body.model,
+            prompt=body.prompt,
+            n=body.n,
+            size=body.size,
+            quality=body.quality,
             base_url=base_url,
-            call_id=call.call_id,
-            model=model,
-            prompt=prompt,
         )
-        return result
 
     @router.post("/api/user/workshop/edit")
     async def user_workshop_edit(
@@ -496,6 +544,106 @@ def create_router() -> APIRouter:
             prompt=prompt,
         )
         return result
+
+    @router.post("/api/user/workshop/tasks")
+    async def user_workshop_task_create(
+        body: WorkshopGeneratePayload,
+        request: Request,
+        response: Response,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        base_url = resolve_image_base_url(request)
+        model_value, prompt_value, _decision = await run_in_threadpool(
+            prepare_workshop_generate_request,
+            uid,
+            model=body.model,
+            prompt=body.prompt,
+        )
+        task_request = {
+            "model": model_value,
+            "prompt": prompt_value,
+            "n": int(body.n or 1),
+            "size": body.size or None,
+            "quality": str(body.quality or "auto"),
+            "base_url": base_url,
+        }
+        try:
+            task, created = await run_in_threadpool(
+                creative_task_service.create_task, uid, task_request
+            )
+        except CreativeTaskError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": str(exc), "code": exc.code},
+            ) from exc
+        response.status_code = 202 if created else 200
+        return {"task": task}
+
+    @router.get("/api/user/workshop/tasks")
+    async def user_workshop_task_list(
+        user: dict[str, Any] = Depends(require_portal_user),
+        limit: int = Query(default=20, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        status: str = Query(default=""),
+    ):
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        try:
+            return await run_in_threadpool(
+                creative_task_service.list_tasks,
+                uid,
+                limit=limit,
+                offset=offset,
+                status=status,
+            )
+        except CreativeTaskError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": str(exc), "code": exc.code},
+            ) from exc
+
+    @router.get("/api/user/workshop/tasks/{task_id}")
+    async def user_workshop_task_detail(
+        task_id: str,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        task = await run_in_threadpool(creative_task_service.get_task, uid, task_id)
+        if task is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": "任务不存在", "code": "task_not_found"},
+            )
+        return {"task": task}
+
+    @router.post("/api/user/workshop/tasks/{task_id}/retry")
+    async def user_workshop_task_retry(
+        task_id: str,
+        request: Request,
+        response: Response,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        base_url = resolve_image_base_url(request)
+        try:
+            task, created = await run_in_threadpool(
+                creative_task_service.retry_task, uid, task_id, base_url=base_url
+            )
+        except CreativeTaskError as exc:
+            raise HTTPException(
+                status_code=exc.status_code,
+                detail={"error": str(exc), "code": exc.code},
+            ) from exc
+        response.status_code = 202 if created else 200
+        return {"task": task}
 
     @router.get("/api/admin/workshop/items")
     def admin_workshop_items(authorization: str | None = Header(default=None)):

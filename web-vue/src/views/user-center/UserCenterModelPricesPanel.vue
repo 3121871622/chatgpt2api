@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-4">
+  <div ref="layoutRoot" class="space-y-4" :class="{ 'uc-prices-compact': !wideLayout }">
     <PanelHeader title="模型价格" align="start">
       <template #copy>
         <p class="mt-1 max-w-5xl text-xs leading-5 text-muted-foreground">
@@ -153,7 +153,7 @@
       hover-rows
       sticky-header
       scroll-mode="page"
-      scroll-class="max-h-[min(42rem,66dvh)] overflow-y-auto"
+      :scroll-class="wideLayout ? 'max-h-[min(42rem,66dvh)] overflow-y-auto' : ''"
       :loading="loading && rows.length === 0"
       loading-title="正在加载模型价格"
       loading-description="读取模型目录、价格表、供应商与分组倍率。"
@@ -161,7 +161,7 @@
       :empty-colspan="5"
       :empty-title="error ? '模型价格加载失败' : (rows.length ? '没有匹配的模型' : '暂无模型价格')"
       :empty-description="error || (rows.length ? '调整搜索关键词或筛选条件后再试。' : '点击右上角「刷新」读取模型目录与渠道模型。')"
-      table-class="w-full min-w-[1120px] table-fixed text-left text-sm"
+      :table-class="wideLayout ? 'w-full min-w-[1120px] table-fixed text-left text-sm' : 'w-full uc-prices-table--cards text-left text-sm'"
       head-class="normal-case tracking-normal"
     >
       <template #colgroup>
@@ -181,7 +181,7 @@
         </tr>
       </template>
 
-      <tr v-for="row in visibleRows" :key="row.model" class="border-t border-border align-top">
+      <tr v-for="row in visibleRows" :key="row.model" class="uc-price-card border-t border-border align-top" :data-model="row.model">
         <td class="py-3 pl-4 pr-4 align-top">
           <div class="flex items-start gap-2.5">
             <ProviderIcon :icon="vendorIconFor(row.model)" :name="vendorNameFor(row.model)" :size="28" class="mt-0.5 shrink-0" />
@@ -377,6 +377,7 @@ import ModelProfileEditorModal from '@/views/user-center/ModelProfileEditorModal
 import ModelPriceSyncDialog from '@/views/user-center/ModelPriceSyncDialog.vue'
 import { useToast } from '@/composables/useToast'
 import { errorMessage } from '@/lib/errorMessage'
+import { useUserCenterWideLayout } from './userCenterResponsive'
 import {
   PRICE_UNIT_OPTIONS,
   autoPriceUnit,
@@ -430,6 +431,7 @@ const CAPABILITY_LABELS: Record<string, string> = {
 }
 
 const toast = useToast()
+const { layoutRoot, wideLayout } = useUserCenterWideLayout(1120)
 
 const prices = ref<AdminModelPrice[]>([])
 const catalogModels = ref<string[]>([])
@@ -1027,3 +1029,89 @@ onMounted(() => {
   void load()
 })
 </script>
+
+<style scoped>
+/*
+ * Tables below 1120px of usable content width become cards. This is driven by
+ * the measured content width (not a viewport breakpoint), because the admin
+ * shell changes its sidebar/padding at different viewport sizes.
+ */
+.uc-prices-compact :deep(.table-shell__scroll) {
+  overflow-x: visible;
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards > colgroup),
+.uc-prices-compact :deep(.uc-prices-table--cards > thead) {
+  display: none;
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards > tbody) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards > tbody > tr) {
+  display: block;
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards > tbody > tr > td) {
+  display: block;
+  min-width: 0;
+  padding: 0 !important;
+  border: 0 !important;
+}
+
+.uc-prices-compact :deep(.uc-prices-table--cards > tbody > tr.uc-price-card) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    'model'
+    'price'
+    'group'
+    'listing'
+    'action';
+  gap: 10px;
+}
+
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(1)) { grid-area: model; }
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(2)) { grid-area: price; }
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(3)) { grid-area: group; }
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(4)) { grid-area: listing; }
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(5)) { grid-area: action; }
+
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(2)::before),
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(3)::before) {
+  display: block;
+  margin-bottom: 4px;
+  color: hsl(var(--muted-foreground));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(2)::before) { content: '基础价 / 计价单位'; }
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(3)::before) { content: '分组倍率（只读）'; }
+
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(4) > div) {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.uc-prices-compact :deep(.uc-price-card > td:nth-child(5) > div) {
+  justify-content: flex-start;
+}
+</style>

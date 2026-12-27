@@ -45,6 +45,11 @@ import type {
   WorkshopGenerateResult,
   WorkshopAssistantReply,
   WorkshopItem,
+  WorkshopTask,
+  WorkshopTaskCreateInput,
+  WorkshopTaskListParams,
+  WorkshopTaskListResponse,
+  WorkshopTaskResponse,
 } from './types'
 
 /**
@@ -189,6 +194,154 @@ export const creativeApi = {
       url: '/api/user/creative/catalog',
       method: 'GET',
       params: { operation },
+  }),
+}
+
+export const WORKSHOP_TASK_POLL_MS = 1200
+const WORKSHOP_POLL_MAX_TRANSIENT_FAILURES = 5
+let workshopPollEpoch = 0
+const workshopPollWaiters = new Set<() => void>()
+const workshopTaskPollers = new Map<string, Promise<WorkshopGenerateResult>>()
+
+export class WorkshopTaskError extends Error {
+  code: string
+  task: WorkshopTask | null
+  retryable: boolean
+
+  constructor(message: string, code: string, task: WorkshopTask | null = null) {
+    super(message)
+    this.name = 'WorkshopTaskError'
+    this.code = code || 'task_failed'
+    this.task = task
+    this.retryable = !!task?.retryable
+  }
+}
+
+export class WorkshopTaskCancelledError extends Error {
+  code = 'task_cancelled'
+
+  constructor() {
+    super('已停止等待，任务仍在后台运行，可在任务历史查看')
+    this.name = 'WorkshopTaskCancelledError'
+  }
+}
+
+export function isWorkshopTaskCancelled(error: unknown): boolean {
+  return error instanceof WorkshopTaskCancelledError
+    || (!!error && typeof error === 'object' && (error as { code?: unknown }).code === 'task_cancelled')
+}
+
+/**
+ * Stop all pending task polls. Called when a generation view unmounts or the
+ * page is hidden/unloaded. The task itself keeps running on the server and can
+ * be resumed from the task history page.
+ */
+export function cancelWorkshopTaskPolls(): void {
+  workshopPollEpoch += 1
+  workshopTaskPollers.clear()
+  const waiters = [...workshopPollWaiters]
+  workshopPollWaiters.clear()
+  for (const wake of waiters) wake()
+}
+
+function waitForWorkshopPoll(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false
+    let timer = 0
+    const finish = () => {
+      if (settled) return
+      settled = true
+      window.clearTimeout(timer)
+      workshopPollWaiters.delete(finish)
+      resolve()
+    }
+    timer = window.setTimeout(finish, ms)
+    workshopPollWaiters.add(finish)
+  })
+}
+
+function taskTerminalResult(task: WorkshopTask): WorkshopGenerateResult {
+  if (task.status === 'failed') {
+    throw new WorkshopTaskError(task.error || '生成任务失败，请稍后重试', task.error_code || 'task_failed', task)
+  }
+  if (task.status === 'succeeded') {
+    if (!task.result || typeof task.result !== 'object') {
+      throw new WorkshopTaskError(task.error || '任务返回结果格式异常，请稍后重试', task.error_code || 'task_invalid_result', task)
+    }
+    return task.result
+  }
+  throw new WorkshopTaskError('任务尚未完成', 'task_pending', task)
+}
+
+async function pollWorkshopTaskLoop(initial: WorkshopTask, epoch: number): Promise<WorkshopGenerateResult> {
+  let current = initial
+  let transientFailures = 0
+  for (;;) {
+    if (epoch !== workshopPollEpoch) throw new WorkshopTaskCancelledError()
+    await waitForWorkshopPoll(WORKSHOP_TASK_POLL_MS)
+    if (epoch !== workshopPollEpoch) throw new WorkshopTaskCancelledError()
+    try {
+      const response = await workshopTasksApi.get(current.id)
+      if (epoch !== workshopPollEpoch) throw new WorkshopTaskCancelledError()
+      current = response.task
+      transientFailures = 0
+    } catch (error) {
+      if (epoch !== workshopPollEpoch) throw new WorkshopTaskCancelledError()
+      const status = errorStatus(error)
+      if (status === 404) {
+        throw new WorkshopTaskError(errorMessage(error, '任务不存在或已被删除'), errorCode(error) || 'task_not_found', current)
+      }
+      if (status === 0 || status === 429 || status >= 500) {
+        transientFailures += 1
+        if (transientFailures >= WORKSHOP_POLL_MAX_TRANSIENT_FAILURES) throw error
+        continue
+      }
+      throw error
+    }
+    if (current.status === 'succeeded' || current.status === 'failed') return taskTerminalResult(current)
+  }
+}
+
+function pollWorkshopTask(task: WorkshopTask): Promise<WorkshopGenerateResult> {
+  if (task.status === 'succeeded' || task.status === 'failed') {
+    try { return Promise.resolve(taskTerminalResult(task)) } catch (error) { return Promise.reject(error) }
+  }
+  const existing = workshopTaskPollers.get(task.id)
+  if (existing) return existing
+  const epoch = workshopPollEpoch
+  const tracked = Promise.resolve().then(() => pollWorkshopTaskLoop(task, epoch))
+  workshopTaskPollers.set(task.id, tracked)
+  const cleanup = () => {
+    if (workshopTaskPollers.get(task.id) === tracked) workshopTaskPollers.delete(task.id)
+  }
+  void tracked.then(cleanup, cleanup)
+  return tracked
+}
+
+export const workshopTasksApi = {
+  submit: (data: WorkshopTaskCreateInput) =>
+    request<WorkshopTaskResponse>({
+      url: '/api/user/workshop/tasks',
+      method: 'POST',
+      data,
+      timeout: 60_000,
+    }),
+  get: (id: string) =>
+    request<WorkshopTaskResponse>({
+      url: `/api/user/workshop/tasks/${encodeURIComponent(String(id))}`,
+      method: 'GET',
+    }),
+  list: (params: WorkshopTaskListParams = {}) =>
+    request<WorkshopTaskListResponse>({
+      url: '/api/user/workshop/tasks',
+      method: 'GET',
+      params,
+    }),
+  retry: (id: string) =>
+    request<WorkshopTaskResponse>({
+      url: `/api/user/workshop/tasks/${encodeURIComponent(String(id))}/retry`,
+      method: 'POST',
+      timeout: 60_000,
     }),
 }
 
@@ -196,13 +349,12 @@ export const workshopApi = {
   items: () => request<{ items: WorkshopItem[] }>({ url: '/api/user/workshop/items', method: 'GET' }),
   item: (id: number | string) =>
     request<{ item: WorkshopItem }>({ url: `/api/user/workshop/items/${encodeURIComponent(String(id))}`, method: 'GET' }),
-  generate: (data: { prompt: string; model: string; n: number; size?: string | null; quality: string }) =>
-    request<WorkshopGenerateResult>({
-      url: '/api/user/workshop/generate',
-      method: 'POST',
-      data,
-      timeout: 240_000,
-    }),
+  /** Transparent async wrapper: submit a durable task, poll until terminal, return the old generate result shape. */
+  generate: async (data: WorkshopTaskCreateInput): Promise<WorkshopGenerateResult> => {
+    const submitted = await workshopTasksApi.submit(data)
+    if (!submitted?.task?.id) throw new WorkshopTaskError('任务提交失败，请稍后重试', 'task_submit_invalid')
+    return pollWorkshopTask(submitted.task)
+  },
   edit: (data: FormData) =>
     request<WorkshopGenerateResult>({
       url: '/api/user/workshop/edit',
@@ -587,6 +739,15 @@ const CODE_TEXT: Record<string, string> = {
   state_too_large: '云端数据过大，无法保存',
   invalid_state: '云端数据格式无效',
   invalid_namespace: '不支持的云端数据类型',
+  task_cancelled: '已停止等待，任务仍在后台运行，可在任务历史查看',
+  task_not_found: '任务不存在或已被删除',
+  task_not_retryable: '只有失败的任务可以重试',
+  task_interrupted: '服务重启，任务中断，可重试',
+  task_worker_failed: '任务执行异常，请稍后重试',
+  task_invalid_result: '任务返回结果格式异常，请稍后重试',
+  task_request_too_large: '任务请求过大，请精简提示词后重试',
+  invalid_task_status: '任务状态筛选无效',
+  invalid_pagination: '分页参数无效',
   no_available_account: '暂无可用账号，请稍后重试',
   invalid_api_key: 'API 密钥无效或已失效',
   permission_denied: '当前操作没有权限',
@@ -685,7 +846,11 @@ function readError(error: unknown): { status: number; code: string; message: str
     if (!message && typeof data?.message === 'string' && data.message.trim()) message = data.message
     return { status, code, message, structured }
   }
-  if (error instanceof Error) return { status: 0, code: '', message: error.message || '', structured: false }
+  if (error instanceof Error) {
+    const record = error as unknown as Record<string, unknown>
+    const code = typeof record.code === 'string' ? record.code.trim() : ''
+    return { status: 0, code, message: error.message || '', structured: false }
+  }
   return { status: 0, code: '', message: '', structured: false }
 }
 
@@ -698,6 +863,7 @@ export function errorCode(error: unknown): string {
 }
 
 export function errorMessage(error: unknown, fallback = '操作失败，请稍后重试'): string {
+  if (error instanceof WorkshopTaskError && error.message) return error.message
   const { status, code, message, structured } = readError(error)
   if (
     structured &&

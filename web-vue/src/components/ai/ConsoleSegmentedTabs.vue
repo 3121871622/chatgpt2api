@@ -1,7 +1,7 @@
 <template>
   <div
     class="console-segmented-tabs"
-    :class="`console-segmented-tabs--${fit}`"
+    :class="[`console-segmented-tabs--${fit}`, { 'console-segmented-tabs--wrap': wrap }]"
   >
     <SegmentedTabs
       :model-value="modelValue"
@@ -22,8 +22,11 @@ withDefaults(defineProps<{
   options: SegmentedOption[]
   ariaLabel?: string
   fit?: 'stretch' | 'content'
+  /** On narrow viewports, let every tab wrap into a grid instead of hiding some behind a horizontal scrollbar. */
+  wrap?: boolean
 }>(), {
   fit: 'stretch',
+  wrap: false,
 })
 
 const emit = defineEmits<{
@@ -41,5 +44,18 @@ const emit = defineEmits<{
 .console-segmented-tabs--content {
   width: max-content;
   max-width: 100%;
+}
+
+@media (max-width: 1200px) {
+  .console-segmented-tabs--wrap :deep(.ui-segmented) {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(5.5rem, 1fr));
+    align-items: stretch;
+    overflow-x: visible;
+  }
+
+  .console-segmented-tabs--wrap :deep(.ui-segmented-btn) {
+    justify-content: center;
+  }
 }
 </style>

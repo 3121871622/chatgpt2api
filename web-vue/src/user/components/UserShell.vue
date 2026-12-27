@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { useUserAuthStore } from '../stores/auth'
 import { usePortalStore } from '../stores/portal'
 import { formatMoney, initials } from '../format'
+import { cancelWorkshopTaskPolls } from '../api'
 import { disposeGenBoxLibraryCloudSync, ensureGenBoxLibraryCloudSync } from '../genboxLibrary'
 import { toastSuccess } from '../toast'
 import { isDarkTheme, toggleUserTheme } from '../theme'
@@ -23,6 +24,7 @@ const navItems: NavItem[] = [
   { to: '/klong', label: '对话画师', icon: 'sparkles' },
   { to: '/canvas', label: '无限画布', icon: 'dashboard' },
   { to: '/assets', label: '我的资产', icon: 'inbox' },
+  { to: '/tasks', label: '任务历史', icon: 'clock' },
   { to: '/keys', label: 'API 密钥', icon: 'key' },
   { to: '/usage', label: '调用日志', icon: 'chart' },
   { to: '/wallet', label: '钱包', icon: 'wallet' },
@@ -75,6 +77,10 @@ function onDocKeydown(event: KeyboardEvent): void {
   }
 }
 
+function onPageHide(): void {
+  cancelWorkshopTaskPolls()
+}
+
 watch(
   () => route.fullPath,
   () => {
@@ -90,12 +96,14 @@ watch(navOpen, (open) => {
 onMounted(() => {
   void portal.refresh()
   ensureGenBoxLibraryCloudSync()
+  window.addEventListener('pagehide', onPageHide)
   document.addEventListener('pointerdown', onDocPointerDown)
   document.addEventListener('keydown', onDocKeydown)
 })
 
 onBeforeUnmount(() => {
   disposeGenBoxLibraryCloudSync()
+  window.removeEventListener('pagehide', onPageHide)
   document.removeEventListener('pointerdown', onDocPointerDown)
   document.removeEventListener('keydown', onDocKeydown)
   document.body.classList.remove('up-drawer-open')

@@ -217,6 +217,60 @@ export interface WorkshopGenerateResult {
   message?: string
 }
 
+export type WorkshopTaskStatus = 'queued' | 'running' | 'succeeded' | 'failed'
+
+export interface WorkshopTaskRequest {
+  model: string
+  prompt: string
+  n: number
+  size?: string | null
+  quality: string
+}
+
+export interface WorkshopTaskCreateInput {
+  prompt: string
+  model: string
+  n: number
+  size?: string | null
+  quality: string
+}
+
+export interface WorkshopTask {
+  id: string
+  kind: string
+  status: WorkshopTaskStatus
+  model: string
+  prompt: string
+  created_at: string
+  updated_at: string
+  started_at: string
+  finished_at: string
+  result: WorkshopGenerateResult | null
+  error: string
+  error_code: string
+  call_id: string
+  retryable: boolean
+  retry_of: string
+  request: WorkshopTaskRequest
+}
+
+export interface WorkshopTaskResponse {
+  task: WorkshopTask
+}
+
+export interface WorkshopTaskListResponse {
+  items: WorkshopTask[]
+  total: number
+  limit: number
+  offset: number
+}
+
+export interface WorkshopTaskListParams {
+  limit?: number
+  offset?: number
+  status?: WorkshopTaskStatus | ''
+}
+
 export interface WorkshopAssistantReply {
   reply: string
   prompt: string

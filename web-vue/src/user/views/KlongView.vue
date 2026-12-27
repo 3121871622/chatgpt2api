@@ -171,7 +171,7 @@ import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { errorMessage, workshopApi } from '../api'
+import { cancelWorkshopTaskPolls, errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
@@ -666,7 +666,7 @@ onMounted(async () => {
   } catch { /* noop */ }
   await Promise.all([ensureImageModels(), ensureChatModels()])
 })
-onBeforeUnmount(() => { save(); clearReference() })
+onBeforeUnmount(() => { cancelWorkshopTaskPolls(); save(); clearReference() })
 </script>
 
 <style scoped>

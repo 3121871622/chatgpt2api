@@ -1,5 +1,5 @@
 <template>
-  <div class="space-y-4">
+  <div ref="layoutRoot" class="space-y-4" :class="{ 'uc-logs-compact': !wideLayout }">
     <PanelHeader title="用户日志" align="start">
       <template #copy>
         <p class="mt-1 max-w-4xl text-xs leading-5 text-muted-foreground">
@@ -86,7 +86,7 @@
       :empty-colspan="7"
       :empty-title="hasActiveFilters ? '没有匹配的用户调用' : '暂无用户日志'"
       :empty-description="hasActiveFilters ? '调整筛选条件，或点击「重置」后再试。' : '用户端调用后会出现在这里；系统 / 管理员调用请到总日志查看。'"
-      table-class="w-full min-w-[1180px] table-fixed text-left text-sm"
+      :table-class="wideLayout ? 'w-full min-w-[1080px] table-fixed text-left text-sm' : 'w-full uc-logs-table--cards text-left text-sm'"
       head-class="normal-case tracking-normal"
     >
       <template #colgroup>
@@ -112,7 +112,7 @@
 
       <template v-for="row in items" :key="row.id">
         <tr
-          class="border-t border-border align-top"
+          class="uc-log-card border-t border-border align-top"
           :data-call-id="row.id"
           :data-user-id="row.user_id || ''"
           :data-model="row.model || ''"
@@ -170,7 +170,7 @@
           </td>
         </tr>
 
-        <tr v-if="expandedId === row.id" class="border-t border-border bg-muted/20">
+        <tr v-if="expandedId === row.id" class="uc-log-expand border-t border-border bg-muted/20">
           <td colspan="7" class="px-4 py-3 align-top">
             <p v-if="detailLoadingId === row.id" class="text-xs text-muted-foreground">正在加载调用详情…</p>
             <div
@@ -273,11 +273,13 @@ import type {
   AdminUserLogsResponse,
 } from '@/api/userCenterAdmin'
 import { errorMessage } from '@/lib/errorMessage'
+import { useUserCenterWideLayout } from './userCenterResponsive'
 
 const PAGE_SIZE = 50
 type BadgeTone = 'success' | 'danger' | 'warning' | 'info' | 'muted'
 type FacetState = AdminUserLogsResponse['facets']
 type StatsState = AdminUserLogsResponse['stats']
+const { layoutRoot, wideLayout } = useUserCenterWideLayout(1080)
 
 const filters = reactive({
   search: '',
@@ -636,4 +638,85 @@ onMounted(() => {
 .uc-logs-select:focus {
   border-color: hsl(var(--primary));
 }
+
+/*
+ * When the content column is too narrow for the 7-column table, turn the same
+ * tbody rows into readable cards. Keeping one DOM (table -> CSS grid) avoids
+ * duplicating 50 rows on phones and keeps the existing row/detail logic.
+ */
+.uc-logs-compact :deep(.table-shell__scroll) {
+  overflow-x: visible;
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards) {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards > colgroup),
+.uc-logs-compact :deep(.uc-logs-table--cards > thead) {
+  display: none;
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards > tbody) {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards > tbody > tr) {
+  display: block;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards > tbody > tr > td) {
+  display: block;
+  min-width: 0;
+  padding: 0 !important;
+  border: 0 !important;
+}
+
+.uc-logs-compact :deep(.uc-logs-table--cards > tbody > tr.uc-log-card) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'time action'
+    'user status'
+    'model model'
+    'image image'
+    'error error';
+  align-items: start;
+  gap: 6px 12px;
+}
+
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(1)) { grid-area: time; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(2)) { grid-area: user; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(3)) { grid-area: model; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(4)) { grid-area: status; text-align: right; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(5)) { grid-area: image; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(6)) { grid-area: error; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(7)) { grid-area: action; text-align: right; }
+
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(2)::before),
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(3)::before),
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(5)::before),
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(6)::before) {
+  display: block;
+  margin-bottom: 2px;
+  color: hsl(var(--muted-foreground));
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(2)::before) { content: '用户'; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(3)::before) { content: '模型 / 端点'; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(5)::before) { content: '图片'; }
+.uc-logs-compact :deep(.uc-log-card > td:nth-child(6)::before) { content: '错误'; }
 </style>
