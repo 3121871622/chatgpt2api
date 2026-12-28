@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.40] 2026-12-28 18:30 — 用户调用日志 + 当日营收（总日志不变）
+
+- 新增 `services/user_call_log_service.py`：按 `call_id` 把用户域 call log 与持久化 `portal_user_billing_records` 关联，返回每条调用的 `billing{amount_cents,unit,quantity,unit_price_cents,billing_status,description}`；并汇总 `billing_users/billed_calls/free_calls/refund_events/gross_consumption_cents/refund_cents/net_revenue_cents/recharge_paid_cents`（退款按负向计费金额；充值只取 paid 单）。`cost_cents`/`gross_profit_cents` 保持 null，不把未采集成本当0。
+- 新增 API：`GET /api/admin/user-call-logs`（旧 `/api/logs`、`/api/admin/user-logs` 原样保留）；`GET /api/admin/user-call-stats`。默认返回 `today_billing_stats`（Asia/Shanghai 当天）和筛选范围 `billing_stats`。
+- 后台「用户中心 → 用户调用日志」：新增当日经营指标条（消费/退款/净收入/已支付充值/计费用户/毛利“成本未采集”）；每条调用显示 `¥金额 · 计费状态`（无计费记录明确标注）。原总日志页面不变。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_user_logs.py` 10 passed。上线后 `/api/admin/user-call-logs` 200：日志记录 UUID 与 billing 的 `call_id` 不同，已补 `call_id` 字段并用它关联（首200条中193条命中billing，抽查免费行`billing_status=free`、金额0）；旧`/api/admin/user-logs`/`/api/logs`仍正常返回全部。全范围 `billing_stats`: 1668行/14用户/1笔计费/1667免费/消费¥0.10/净收入¥0.10/充值¥0；`today_billing_stats`: 320行/5用户/0笔计费/320免费/消费¥0/毛利null(成本未采集)。`/api/admin/user-call-stats` 200。管理员浏览器（真实1440）：用户中心→用户调用日志tab正常，当日经营指标条与每行`¥金额·计费状态`显示，0 JS异常/0 console error（截图 `migration_20261220/verify_240_user_call_logs.png`）。上线 `qingmeng-gpt:2.8.40`（digest `sha256:05eabcdfc019cbd02bd416dba34db305a6a3c97f9974fd510196798a662eb205`，DB快照 `/root/qingmeng_before_320.sql.gz` 116,965,119B，备份 tag `qingmeng/qingmeng-gpt:2.8.40-pre-210-20261228-101134`）。
+
 ## [2.8.39] 2026-12-28 15:30 — 无限画布 B2 第三批：助手读取选区/上游
 
 - 底部 dock 新增「✦ 助手」：懒加载 `chat.complete` 模型，输入消息调用现有 `workshopApi.assistant`（owner/CSRF/审核/文本 token 计费不变）。

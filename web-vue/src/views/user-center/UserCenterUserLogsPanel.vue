@@ -1,9 +1,9 @@
 <template>
   <div ref="layoutRoot" class="space-y-4" :class="{ 'uc-logs-compact': !wideLayout }">
-    <PanelHeader title="用户日志" align="start">
+    <PanelHeader title="用户调用日志" align="start">
       <template #copy>
         <p class="mt-1 max-w-4xl text-xs leading-5 text-muted-foreground">
-          只查看 owner 属于用户端的调用（附用户邮箱与 user_id）；可按日期范围、用户、模型、状态、端点与关键词筛选。
+          只查看 owner 属于用户端的调用（附用户邮箱与 user_id、计费金额）；可按日期范围、用户、模型、状态、端点与关键词筛选。总系统日志仍照旧。
         </p>
       </template>
       <template #actions>
@@ -24,6 +24,15 @@
     </CalloutBox>
 
     <MetricStrip :items="metricItems" columns-class="grid-cols-2 md:grid-cols-3 xl:grid-cols-6" density="compact" />
+
+    <CalloutBox tone="info" size="sm">
+      <div class="space-y-1 text-xs leading-5">
+        <p class="font-medium text-foreground">当日经营（Asia/Shanghai）· 金额来自持久化计费记录</p>
+        <p>用户消费/退款/净收入/充值按 billing 与充值表统计；上游成本尚未采集，当日毛利先显示“—”，不会把无成本数据当成利润。</p>
+        <p>{{ rangeBillingText }}</p>
+      </div>
+    </CalloutBox>
+    <MetricStrip :items="todayMetricItems" columns-class="grid-cols-2 md:grid-cols-3 xl:grid-cols-6" density="compact" />
 
     <div class="space-y-2">
       <FilterToolbar :bordered="false" gap="tight" mobile-mode="stack">
@@ -141,6 +150,12 @@
               {{ durationText(row) }}
               <span v-if="row.status_code"> · HTTP {{ row.status_code }}</span>
             </p>
+            <p
+              v-if="row.billing"
+              class="mt-1 text-[11px] font-medium text-foreground"
+              :title="`${row.billing.quantity} ${row.billing.unit} × ${row.billing.unit_price_cents} 分 · ${row.billing.description}`"
+            >{{ yuan(row.billing.amount_cents) }} · {{ billingStatusText(row.billing.billing_status) }}</p>
+            <p v-else class="mt-1 text-[10px] text-muted-foreground">无计费记录</p>
           </td>
           <td class="py-3 pr-4 align-top">
             <template v-if="row.image_requested_count > 0">
@@ -268,6 +283,7 @@ import { formatLogDuration } from '@/api/logs'
 import { userCenterAdminApi } from '@/api/userCenterAdmin'
 import type {
   AdminPortalUser,
+  AdminUserBillingStats,
   AdminUserLogDetail,
   AdminUserLogItem,
   AdminUserLogsResponse,
@@ -306,6 +322,8 @@ const hasMore = ref(false)
 const nextOffset = ref(0)
 const facets = ref<FacetState>(emptyFacets())
 const stats = ref<StatsState>(emptyStats())
+const billingStats = ref<AdminUserBillingStats>(emptyBillingStats())
+const todayBillingStats = ref<AdminUserBillingStats>(emptyBillingStats())
 const loading = ref(false)
 const loadingMore = ref(false)
 const applying = ref(false)
@@ -368,6 +386,54 @@ const metricItems = computed(() => {
       valueClass: 'text-foreground',
     },
   ]
+})
+
+function emptyBillingStats(): AdminUserBillingStats {
+  return {
+    billing_rows: 0, billing_users: 0, billed_calls: 0, free_calls: 0, refund_events: 0,
+    gross_consumption_cents: 0, refund_cents: 0, net_revenue_cents: 0, recharge_paid_cents: 0,
+    cost_cents: null, gross_profit_cents: null,
+  }
+}
+function normalizeBillingStats(raw?: Partial<AdminUserBillingStats> | null): AdminUserBillingStats {
+  const source = raw ?? {}
+  return {
+    billing_rows: Number(source.billing_rows) || 0,
+    billing_users: Number(source.billing_users) || 0,
+    billed_calls: Number(source.billed_calls) || 0,
+    free_calls: Number(source.free_calls) || 0,
+    refund_events: Number(source.refund_events) || 0,
+    gross_consumption_cents: Number(source.gross_consumption_cents) || 0,
+    refund_cents: Number(source.refund_cents) || 0,
+    net_revenue_cents: Number(source.net_revenue_cents) || 0,
+    recharge_paid_cents: Number(source.recharge_paid_cents) || 0,
+    cost_cents: source.cost_cents === null || source.cost_cents === undefined ? null : Number(source.cost_cents) || 0,
+    gross_profit_cents: source.gross_profit_cents === null || source.gross_profit_cents === undefined ? null : Number(source.gross_profit_cents) || 0,
+  }
+}
+function yuan(cents: number): string {
+  return `¥${(Number(cents || 0) / 100).toFixed(2)}`
+}
+function billingStatusText(status: string): string {
+  if (status === 'charged') return '已扣费'
+  if (status === 'free') return '免费'
+  if (status === 'refunded') return '已退款'
+  return status || '未知'
+}
+const todayMetricItems = computed(() => {
+  const s = todayBillingStats.value
+  return [
+    { key: 'today-spend', label: '当日用户消费', value: yuan(s.gross_consumption_cents), meta: `${s.billed_calls} 笔计费调用`, valueClass: 'text-foreground' },
+    { key: 'today-refund', label: '当日退款', value: yuan(s.refund_cents), meta: `${s.refund_events} 笔`, valueClass: 'text-amber-600' },
+    { key: 'today-net', label: '当日净收入', value: yuan(s.net_revenue_cents), meta: '消费 − 退款', valueClass: 'text-emerald-600' },
+    { key: 'today-recharge', label: '当日已支付充值', value: yuan(s.recharge_paid_cents), meta: 'paid 订单', valueClass: 'text-cyan-600' },
+    { key: 'today-users', label: '当日计费用户', value: s.billing_users, meta: `${s.billing_rows} 行计费`, valueClass: 'text-foreground' },
+    { key: 'today-profit', label: '当日毛利', value: '—', meta: s.cost_cents === null ? '上游成本未采集' : `成本 ${yuan(s.cost_cents)}`, valueClass: 'text-muted-foreground' },
+  ]
+})
+const rangeBillingText = computed(() => {
+  const s = billingStats.value
+  return `当前筛选范围：消费 ${yuan(s.gross_consumption_cents)} · 退款 ${yuan(s.refund_cents)} · 净收入 ${yuan(s.net_revenue_cents)} · 已支付充值 ${yuan(s.recharge_paid_cents)}`
 })
 
 function emptyFacets(): FacetState {
@@ -491,6 +557,8 @@ async function loadLogs(reset: boolean): Promise<void> {
     nextOffset.value = 0
     facets.value = emptyFacets()
     stats.value = emptyStats()
+    billingStats.value = emptyBillingStats()
+    todayBillingStats.value = emptyBillingStats()
     expandedId.value = ''
     detailLoadingId.value = ''
     for (const key of Object.keys(detailErrors)) delete detailErrors[key]
@@ -528,6 +596,8 @@ async function loadLogs(reset: boolean): Promise<void> {
       : nextOffset.value < total.value
     if (response.facets) facets.value = normalizeFacets(response.facets)
     if (response.stats) stats.value = normalizeStats(response.stats)
+    if (response.billing_stats) billingStats.value = normalizeBillingStats(response.billing_stats)
+    if (response.today_billing_stats) todayBillingStats.value = normalizeBillingStats(response.today_billing_stats)
   } catch (err) {
     if (seq !== loadSeq) return
     const message = logErrorMessage(err, reset ? '用户日志加载失败' : '加载更多失败')

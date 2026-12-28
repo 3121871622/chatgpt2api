@@ -111,6 +111,7 @@ from services.dashboard_view import build_dashboard_view
 from services.image_storage_service import ImageStorageError, image_storage_service
 from services.image_tags_service import set_tags
 from services.log_service import log_service
+from services.user_call_log_service import attach_billing, billing_summary, today_billing_summary
 from services.model_catalog_service import get_model_catalog
 from services.monitor_view import (
     build_monitor_list_view,
@@ -1460,6 +1461,86 @@ def create_router(app_version: str) -> APIRouter:
             allow_nan=False,
         )
         return Response(content=body, media_type="application/json")
+
+    @router.get("/api/admin/user-call-logs")
+    async def get_user_call_logs(
+        type: str = "",
+        start_date: str = "",
+        end_date: str = "",
+        status: CallLogStatus = "",
+        endpoint: str = "",
+        model: str = "",
+        account: str = "",
+        conversation_id: str = "",
+        search: str = "",
+        user_id: str = "",
+        limit: int = Query(default=50, ge=1, le=20000),
+        offset: int = Query(default=0, ge=0),
+        include_facets: bool = True,
+        facet_limit: int = Query(default=200, ge=0, le=20000),
+        authorization: str | None = Header(default=None),
+    ):
+        """Admin user-call logs joined to durable billing rows by call_id.
+
+        Adds ``billing`` per item plus range/day (Beijing-local) financial
+        totals.  The existing ``/api/logs`` and ``/api/admin/user-logs`` stay
+        unchanged.  Upstream cost is not captured yet, so cost/profit are null.
+        """
+        require_admin(authorization)
+        args = dict(
+            type=type.strip(),
+            start_date=start_date.strip(),
+            end_date=end_date.strip(),
+            status=status.strip(),
+            endpoint=endpoint.strip(),
+            model=model.strip(),
+            account=account.strip(),
+            conversation_id=conversation_id.strip(),
+            search=search.strip(),
+            limit=limit,
+            offset=offset,
+            include_facets=include_facets,
+            facet_limit=facet_limit,
+            caller_scope="user",
+            owner_user_id=user_id.strip(),
+            with_user_identity=True,
+        )
+        payload = await run_in_threadpool(log_service.list_page, **args)
+        items = await run_in_threadpool(attach_billing, payload.get("items") or [])
+        summary = await run_in_threadpool(
+            billing_summary,
+            start_date=start_date.strip(),
+            end_date=end_date.strip(),
+            user_id=user_id.strip(),
+            model=model.strip(),
+            endpoint=endpoint.strip(),
+        )
+        today = await run_in_threadpool(
+            today_billing_summary,
+            user_id=user_id.strip(),
+            model=model.strip(),
+            endpoint=endpoint.strip(),
+        )
+        return {**payload, "items": items, "billing_stats": summary, "today_billing_stats": today}
+
+    @router.get("/api/admin/user-call-stats")
+    async def get_user_call_stats(
+        start_date: str = "",
+        end_date: str = "",
+        user_id: str = "",
+        model: str = "",
+        endpoint: str = "",
+        authorization: str | None = Header(default=None),
+    ):
+        require_admin(authorization)
+        return await run_in_threadpool(
+            billing_summary,
+            start_date=start_date.strip(),
+            end_date=end_date.strip(),
+            user_id=user_id.strip(),
+            model=model.strip(),
+            endpoint=endpoint.strip(),
+        )
 
     @router.get(
         "/api/monitor/realtime",

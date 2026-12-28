@@ -535,6 +535,32 @@ export interface AdminAuditLog {
 export type AdminUserLogItem = CallSummary & {
   user_id?: string
   user_email?: string
+  billing?: AdminUserBilling | null
+}
+
+export type AdminUserBilling = {
+  amount_cents: number
+  net_amount_cents: number
+  unit: string
+  quantity: number
+  unit_price_cents: number
+  billing_status: string
+  description: string
+  created_at: string
+}
+
+export type AdminUserBillingStats = {
+  billing_rows: number
+  billing_users: number
+  billed_calls: number
+  free_calls: number
+  refund_events: number
+  gross_consumption_cents: number
+  refund_cents: number
+  net_revenue_cents: number
+  recharge_paid_cents: number
+  cost_cents: number | null
+  gross_profit_cents: number | null
 }
 
 export type AdminUserLogDetail = CallDetail & {
@@ -544,6 +570,8 @@ export type AdminUserLogDetail = CallDetail & {
 
 export type AdminUserLogsResponse = Omit<SystemLogsResponse, 'items'> & {
   items: AdminUserLogItem[]
+  billing_stats?: AdminUserBillingStats
+  today_billing_stats?: AdminUserBillingStats
 }
 
 export type AdminUserLogParams = {
@@ -1165,7 +1193,7 @@ export const userCenterAdminApi = {
     if (params.offset !== undefined) clean.offset = params.offset
     if (params.include_facets !== undefined) clean.include_facets = params.include_facets
     if (params.facet_limit !== undefined) clean.facet_limit = params.facet_limit
-    return apiClient.get<never, AdminUserLogsResponse>('/api/admin/user-logs', { params: clean })
+    return apiClient.get<never, AdminUserLogsResponse>('/api/admin/user-call-logs', { params: clean })
   },
 
   getUserLogDetail(id: string): Promise<AdminUserLogDetail> {

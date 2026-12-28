@@ -48,7 +48,7 @@ import UserCenterWorkshopPanel from '@/views/user-center/UserCenterWorkshopPanel
 
 const tabs: SegmentedOption[] = [
   { value: 'users', label: '用户管理' },
-  { value: 'user-logs', label: '用户日志' },
+  { value: 'user-logs', label: '用户调用日志' },
   { value: 'groups', label: '用户分组' },
   { value: 'model-prices', label: '模型价格' },
   { value: 'model-vendors', label: '模型供应商' },

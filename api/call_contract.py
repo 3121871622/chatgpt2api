@@ -129,6 +129,8 @@ class CallSummary(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: str
+    # Internal billing call id (billing rows join on this, not the record UUID).
+    call_id: str = ""
     time: str
     type: str
     summary: str

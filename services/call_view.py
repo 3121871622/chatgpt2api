@@ -745,6 +745,7 @@ def build_call_summary(item: Mapping[str, Any], *, error_limit: int = _SUMMARY_E
     image_urls = call_image_urls(item)
     summary = {
         "id": _clean(item.get("id") or _value(item, "call_id")),
+        "call_id": _clean(_value(item, "call_id")),
         "time": _clean(item.get("time") or _value(item, "started_at")),
         "type": _clean(item.get("type") or "call"),
         "summary": _clean(item.get("summary")),
