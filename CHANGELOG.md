@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.44] 2026-12-28 22:40 — 无限画布：分组 / 解组 / 组拖动
+
+- **打组/解组**：选中 ≥2 个非组节点，点顶部「分组」或 `Ctrl/Cmd+G`，在选中节点外包一层 `group` 节点（自动 BBox；左/右/下20px、顶部56px留给组标题栏，标题“分组 N”），子节点 `metadata.groupId` 记录组 id；组节点虚线透明框、置于底层、支持独立宽高/resize。选中组节点点「解组」或 `Ctrl/Cmd+Shift+G`：移除组框、清子节点 groupId、清理连到组框的连线并选中释放的子节点。删除组节点时自动清理子节点 groupId。
+- **组移动**：拖组标题时记录成员位置并同步移动组内子节点；组节点尊重现有吸附/Alt关闭/undo/保存。组内节点照常可选中/编辑/连参考图。
+- 快捷键弹窗补上 Ctrl/Cmd+G 说明。
+- 验证：`tsc --noEmit`、`npm run build` 通过。真实浏览器：Ctrl+A选2节点→顶部「分组」→nodes 3、group `left80/top44/w780/h346`（顶部留56px标题栏不遮子节点）→Alt拖组(+47,+33)后group(127,77)、A(147,133)、B(547,163) 全同步、两者 `groupId==group.id` 并保存 → Ctrl+Shift+G解组 nodes2、无组/无groupId、子节点位置不变 → Ctrl+G再次成组；0 JS异常/0 console error。截图 `migration_20261220/verify_244_group.png`。上线 `qingmeng-gpt:2.8.44`（digest `sha256:88c287e0b52771ba78572f33466ffdaff08fe3c620607f5e2862382e1bb9c8fb`，DB快照 `/root/qingmeng_before_324.sql.gz` 136,567,470B，备份 tag `qingmeng/qingmeng-gpt:2.8.44-pre-210-20261228-142822`）。
+
 ## [2.8.43] 2026-12-28 22:20 — 无限画布 B1 交互补齐：小地图视口拖动 / 拖动吸附参考线 / 快捷键弹窗 / Ctrl+A
 
 - **小地图**：新增当前视口框（minimapViewport）；点击/按住拖动小地图可定位画布视口（centerMinimapAt/startMinimapPan，pointer capture+pointerup释放）。minimapBounds 现在包含视口与全部节点，点击后能到画布任意位置。

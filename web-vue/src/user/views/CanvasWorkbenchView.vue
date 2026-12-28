@@ -88,6 +88,8 @@
             class="up-btn up-btn--sm up-btn--primary"
             @click="openSelectedGenerator"
           >{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button v-if="canGroupSelection" type="button" class="up-btn up-btn--sm" title="打组 (Ctrl+G)" @click="groupSelected">分组</button>
+          <button v-if="selectedGroups.length" type="button" class="up-btn up-btn--sm" title="解组 (Ctrl+Shift+G)" @click="ungroupSelected">解组</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
@@ -155,7 +157,8 @@
               <span v-if="node.metadata.status === 'loading'" class="up-cwork__nodestatus">生成中…</span>
               <span class="up-cwork__nodebadge">{{ nodeLabel(node.type) }}</span>
             </header>
-            <div v-if="node.type === 'text'" class="up-cwork__nodebody">
+            <div v-if="node.type === 'group'" class="up-cwork__groupbody" />
+            <div v-else-if="node.type === 'text'" class="up-cwork__nodebody">
               <textarea
                 class="up-cwork__text"
                 :value="String(node.metadata.content || '')"
@@ -361,6 +364,7 @@
         <div class="up-cwork__shortcutgrid">
           <span><kbd>Ctrl/Cmd</kbd> + <kbd>C</kbd> / <kbd>V</kbd></span><span>复制 / 粘贴选中节点与连线（V 优先粘贴剪贴板图片）</span>
           <span><kbd>Ctrl/Cmd</kbd> + <kbd>A</kbd></span><span>全选所有节点</span>
+          <span><kbd>Ctrl/Cmd</kbd> + <kbd>G</kbd></span><span>分组选中节点（加 Shift 解组）</span>
           <span><kbd>Ctrl/Cmd</kbd> + <kbd>Z</kbd></span><span>撤销（加 Shift 为重做）</span>
           <span><kbd>Ctrl/Cmd</kbd> + <kbd>Y</kbd></span><span>重做</span>
           <span><kbd>Delete</kbd> / <kbd>Backspace</kbd></span><span>删除选中节点或连线</span>
@@ -408,6 +412,7 @@ interface DragState {
   originX: number
   originY: number
   moved: boolean
+  memberOrigins?: Record<string, { x: number; y: number }>
 }
 interface PanState {
   pointerId: number
@@ -527,6 +532,13 @@ const backgroundLabel = computed(() => doc.value?.backgroundMode === 'lines' ? '
 const selectedActionNode = computed(() => selectedIds.value.length === 1
   ? doc.value?.nodes.find((node) => node.id === selectedIds.value[0]) || null
   : null)
+const selectedNodes = computed(() => {
+  const ids = new Set(selectedIds.value)
+  return (doc.value?.nodes || []).filter((node) => ids.has(node.id))
+})
+const selectedGroups = computed(() => selectedNodes.value.filter((node) => node.type === 'group'))
+const canGroupSelection = computed(() =>
+  selectedNodes.value.length >= 2 && selectedNodes.value.every((node) => node.type !== 'group'))
 const selectedImageUrl = computed(() => selectedActionNode.value ? primaryImage(selectedActionNode.value) : '')
 const selectedImageDownloadName = computed(() => {
   const node = selectedActionNode.value
@@ -855,6 +867,13 @@ function onNodePointerDown(event: PointerEvent, node: CanvasNodeData): void {
 function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   selectNode(node, event)
+  const memberOrigins = node.type === 'group' && doc.value
+    ? Object.fromEntries(
+        doc.value.nodes
+          .filter((item) => item.id !== node.id && item.metadata.groupId === node.id)
+          .map((item) => [item.id, { x: item.position.x, y: item.position.y }]),
+      )
+    : undefined
   dragState = {
     id: node.id,
     pointerId: event.pointerId,
@@ -863,6 +882,7 @@ function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void 
     originX: node.position.x,
     originY: node.position.y,
     moved: false,
+    memberOrigins,
   }
   try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
 }
@@ -990,15 +1010,27 @@ function onPointerMove(event: PointerEvent): void {
     const k = current.viewport.k || 1
     const reachX = dragState.originX + (event.clientX - dragState.startX) / k
     const reachY = dragState.originY + (event.clientY - dragState.startY) / k
-    if (event.altKey) {
-      snapGuides.value = []
-      node.position.x = reachX
-      node.position.y = reachY
-    } else {
+    let nextX = reachX
+    let nextY = reachY
+    if (!event.altKey) {
       const snapped = snapNodePosition(node, reachX, reachY)
-      node.position.x = snapped.x
-      node.position.y = snapped.y
+      nextX = snapped.x
+      nextY = snapped.y
       snapGuides.value = snapped.guides
+    } else {
+      snapGuides.value = []
+    }
+    node.position.x = nextX
+    node.position.y = nextY
+    if (dragState.memberOrigins) {
+      const dx = nextX - dragState.originX
+      const dy = nextY - dragState.originY
+      for (const [id, origin] of Object.entries(dragState.memberOrigins)) {
+        const member = current.nodes.find((item) => item.id === id)
+        if (!member) continue
+        member.position.x = origin.x + dx
+        member.position.y = origin.y + dy
+      }
     }
     return
   }
@@ -1443,6 +1475,49 @@ function selectEdge(edge: { id: string }): void {
   selectedIds.value = []
   selectedEdgeId.value = selectedEdgeId.value === edge.id ? '' : edge.id
 }
+function groupSelected(): void {
+  const current = doc.value
+  if (!current) return
+  if (!canGroupSelection.value) {
+    toastError('请先选择至少 2 个非分组节点')
+    return
+  }
+  const nodes = selectedNodes.value.filter((node) => node.type !== 'group')
+  const minX = Math.min(...nodes.map((node) => node.position.x))
+  const minY = Math.min(...nodes.map((node) => node.position.y))
+  const maxX = Math.max(...nodes.map((node) => node.position.x + node.width))
+  const maxY = Math.max(...nodes.map((node) => node.position.y + node.height))
+  // Leave enough room above the first child for the group's own title bar.
+  const group = createCanvasNode('group', minX - 20, minY - 56)
+  group.title = `分组 ${current.nodes.filter((node) => node.type === 'group').length + 1}`
+  group.width = maxX - minX + 40
+  group.height = maxY - minY + 76
+  remember()
+  for (const node of nodes) node.metadata.groupId = group.id
+  current.nodes.unshift(group)
+  selectedIds.value = [group.id]
+  selectedEdgeId.value = ''
+  toastSuccess(`已分组 ${nodes.length} 个节点`)
+}
+function ungroupSelected(): void {
+  const current = doc.value
+  if (!current) return
+  const groups = selectedGroups.value
+  if (!groups.length) return
+  const groupIds = new Set(groups.map((group) => group.id))
+  const released = current.nodes
+    .filter((node) => node.metadata.groupId && groupIds.has(node.metadata.groupId))
+    .map((node) => node.id)
+  remember()
+  for (const node of current.nodes) {
+    if (node.metadata.groupId && groupIds.has(node.metadata.groupId)) delete node.metadata.groupId
+  }
+  current.nodes = current.nodes.filter((node) => !groupIds.has(node.id))
+  current.connections = current.connections.filter((edge) => !groupIds.has(edge.fromNodeId) && !groupIds.has(edge.toNodeId))
+  selectedIds.value = released
+  selectedEdgeId.value = ''
+  toastSuccess(`已解组 ${groups.length} 个分组`)
+}
 function deleteSelection(): void {
   const current = doc.value
   if (!current) return
@@ -1455,7 +1530,11 @@ function deleteSelection(): void {
   const ids = new Set(selectedIds.value)
   if (!ids.size) return
   remember()
+  const removedGroupIds = new Set(current.nodes.filter((node) => node.type === 'group' && ids.has(node.id)).map((node) => node.id))
   current.nodes = current.nodes.filter((node) => !ids.has(node.id))
+  for (const node of current.nodes) {
+    if (node.metadata.groupId && removedGroupIds.has(node.metadata.groupId)) delete node.metadata.groupId
+  }
   current.connections = current.connections.filter((edge) => !ids.has(edge.fromNodeId) && !ids.has(edge.toNodeId))
   selectedIds.value = []
 }
@@ -1776,6 +1855,12 @@ function onKeyDown(event: KeyboardEvent): void {
     selectedEdgeId.value = ''
     return
   }
+  if (mod && event.key.toLowerCase() === 'g') {
+    event.preventDefault()
+    if (event.shiftKey) ungroupSelected()
+    else groupSelected()
+    return
+  }
   if (mod && event.key.toLowerCase() === 'z') {
     event.preventDefault()
     if (event.shiftKey) redo(); else undo()
@@ -1917,6 +2002,11 @@ onMounted(() => {
 .up-cwork__edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
 .up-cwork__node { position: absolute; display: flex; flex-direction: column; min-width: 120px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card)); box-shadow: 0 7px 22px hsl(var(--foreground) / .08); pointer-events: auto; }
 .up-cwork__node.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .17), 0 10px 30px hsl(var(--primary) / .13); }
+.up-cwork__node.is-group { z-index: 0; border-style: dashed; border-color: hsl(var(--primary) / .38); background: hsl(var(--primary) / .035); box-shadow: none; pointer-events: none; }
+.up-cwork__node.is-group.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 1px hsl(var(--primary) / .25); }
+.up-cwork__node.is-group > .up-cwork__nodehead { pointer-events: auto; border-bottom-style: dashed; background: hsl(var(--primary) / .06); }
+.up-cwork__node.is-group > .up-cwork__resize, .up-cwork__node.is-group > .up-cwork__port { pointer-events: auto; }
+.up-cwork__groupbody { flex: 1; min-height: 0; pointer-events: none; }
 .up-cwork__nodehead { display: flex; align-items: center; gap: 7px; flex: none; min-height: 42px; padding: 6px 9px; border-bottom: 1px solid hsl(var(--border)); cursor: grab; }
 .up-cwork__nodehead:active { cursor: grabbing; }
 .up-cwork__nodetype { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; border-radius: 5px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); font-size: 10px; font-weight: 700; }
