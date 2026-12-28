@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.45] 2026-12-28 23:40 — GenBox B1：变体 Variant
+
+- GenBox 对比结果图新增「变体」入口；AppDialog 显示参考原图、原提示词（可编辑）；模型从 `image.edit` 目录选择，可选变体数量1–4、质量；显示所选模型价格，明确当前账号余额计费、失败不扣费。
+- 调用 `workshopApi.editByUrl`（现有 `/api/user/workshop/edit` 计费/审核链不变），成功后结果图网格展示、自动 `addGenBoxLibrary({source:'edit'})` 入媒体库，并追加到原对比结果组；重复图由媒体库去重；变体弹窗与超分弹窗互斥（关闭方式各自独立）。
+- 复用 `useCreativeCatalog('image.edit', variantModel)`，选原模型若可编辑否则默认首个可用编辑模型。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_user_workshop.py tests/test_image_upscale.py` 24 passed。真实浏览器：结果卡出现「变体」→弹窗7个 `image.edit` 模型、原prompt/参考原图/数量1默认正确；对话设置数量2后XHR body为`n:2` → 返回2张变体、结果图加载完成、`run.images`1→3、媒体库出现edit来源记录、toast“已生成2张变体，已存入媒体库2张”；0 JS异常/0 console error。截图 `migration_20261220/verify_245_variant.png`。上线 `qingmeng-gpt:2.8.45`（digest `sha256:e682153576cad95690c5f9c77a8190bbb8d98d4145e6964b97c13c93d7cbec8b`，DB快照 `/root/qingmeng_before_325.sql.gz` 133,578,737B，备份 tag `qingmeng/qingmeng-gpt:2.8.45-pre-210-20261228-151846`）。
+
 ## [2.8.44] 2026-12-28 22:40 — 无限画布：分组 / 解组 / 组拖动
 
 - **打组/解组**：选中 ≥2 个非组节点，点顶部「分组」或 `Ctrl/Cmd+G`，在选中节点外包一层 `group` 节点（自动 BBox；左/右/下20px、顶部56px留给组标题栏，标题“分组 N”），子节点 `metadata.groupId` 记录组 id；组节点虚线透明框、置于底层、支持独立宽高/resize。选中组节点点「解组」或 `Ctrl/Cmd+Shift+G`：移除组框、清子节点 groupId、清理连到组框的连线并选中释放的子节点。删除组节点时自动清理子节点 groupId。

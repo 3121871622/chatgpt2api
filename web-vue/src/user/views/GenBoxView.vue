@@ -106,7 +106,7 @@
           <div v-if="run.status === 'running'" class="up-genboxcard__wait"><UiIcon name="loader" :size="20" /><span>生成中…</span></div>
           <div v-else-if="run.status === 'error'" class="up-genboxcard__error">{{ run.error }}</div>
           <div v-else class="up-genboxcard__images">
-            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a><RouterLink :to="{ path: '/genbox/edit', query: { from: url } }" class="up-link">去改图</RouterLink><button type="button" class="up-link" @click="openUpscale(url)">超分</button></figcaption></figure>
+            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a><RouterLink :to="{ path: '/genbox/edit', query: { from: url } }" class="up-link">去改图</RouterLink><button type="button" class="up-link" @click="openVariant(run, url)">变体</button><button type="button" class="up-link" @click="openUpscale(url)">超分</button></figcaption></figure>
           </div>
           <footer class="up-genboxcard__foot">
             <span class="up-field__hint">{{ run.status === 'done' ? `用时 ${(run.ms / 1000).toFixed(1)}s` : run.status === 'running' ? '等待结果' : '本次失败' }}</span>
@@ -140,6 +140,52 @@
         <button type="button" class="up-btn" :disabled="upscaleBusy" @click="closeUpscale">取消</button>
         <button type="button" class="up-btn up-btn--primary" :disabled="upscaleBusy || !upscaleSource" @click="runUpscale">
           <UiIcon :name="upscaleBusy ? 'loader' : 'sparkles'" :size="15" />{{ upscaleBusy ? '正在超分…' : '开始超分' }}
+        </button>
+      </template>
+    </AppDialog>
+
+    <AppDialog :open="variantOpen" title="生成变体" eyebrow="GENBOX · VARIANTS" width="720px" :closable="!variantBusy" @close="closeVariant">
+      <div class="up-genbox__variant">
+        <div v-if="variantSource" class="up-genbox__variantsource">
+          <img :src="variantSource" alt="变体参考图" />
+          <div>
+            <strong>参考原图</strong>
+            <small>{{ variantSourceModel || '原模型未知' }} · 变体使用当前账号余额计费，失败不扣费。</small>
+          </div>
+        </div>
+        <p v-if="variantModelsLoading && !variantModels.length" class="up-field__hint">正在读取支持改图的模型…</p>
+        <p v-else-if="!variantModels.length" class="up-field__hint">{{ variantModelsError || variantModelsEmptyMessage }}</p>
+        <template v-else>
+          <label for="genbox-variant-prompt" class="up-label">变体提示词</label>
+          <textarea id="genbox-variant-prompt" v-model="variantPrompt" class="up-textarea" rows="3" maxlength="50000" placeholder="描述希望变化的方向；默认沿用原模型结果提示词"></textarea>
+          <div class="up-genbox__variantgrid">
+            <label>模型
+              <select v-model="variantModel" class="up-input">
+                <option v-for="m in variantModels" :key="m.model" :value="m.model">{{ m.display_name || m.model }} · {{ priceText(m) }}</option>
+              </select>
+            </label>
+            <label>变体数量
+              <select v-model.number="variantCount" class="up-input"><option v-for="n in 4" :key="n" :value="n">{{ n }} 张</option></select>
+            </label>
+            <label>质量
+              <select v-model="variantQuality" class="up-input"><option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option></select>
+            </label>
+          </div>
+          <p class="up-field__hint">当前：{{ variantPriceText }}。基于参考原图生成新变体；可改提示词，失败不扣费。</p>
+          <div v-if="variantError" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ variantError }}</div></div>
+          <div v-if="variantResults.length" class="up-genbox__variantresults">
+            <figure v-for="(item, index) in variantResults" :key="item.url">
+              <img :src="item.url" :alt="`变体结果 ${index + 1}`" loading="lazy" />
+              <figcaption><a :href="item.url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a></figcaption>
+            </figure>
+          </div>
+          <p v-if="variantResults.length" class="up-field__hint">已生成 {{ variantResults.length }} 张变体，已存入媒体库并加到本结果组。</p>
+        </template>
+      </div>
+      <template #footer>
+        <button type="button" class="up-btn" :disabled="variantBusy" @click="closeVariant">取消</button>
+        <button type="button" class="up-btn up-btn--primary" :disabled="variantBusy || !variantModels.length || !variantModel || !variantPrompt.trim()" @click="runVariant">
+          <UiIcon :name="variantBusy ? 'loader' : 'sparkles'" :size="15" />{{ variantBusy ? '正在生成变体…' : '生成变体' }}
         </button>
       </template>
     </AppDialog>
@@ -181,6 +227,17 @@ const upscaleFactor = ref<2 | 4>(2)
 const upscaleBusy = ref(false)
 const upscaleError = ref('')
 const upscaleResult = ref<{ url: string; width: number; height: number } | null>(null)
+const variantOpen = ref(false)
+const variantSource = ref('')
+const variantSourceModel = ref('')
+const variantPrompt = ref('')
+const variantModel = ref('')
+const variantCount = ref(1)
+const variantQuality = ref('auto')
+const variantBusy = ref(false)
+const variantError = ref('')
+const variantResults = ref<Array<{ url: string; prompt: string; model: string }>>([])
+const variantRun = ref<CompareRun | null>(null)
 const auth = useUserAuthStore()
 const running = computed(() => runs.value.some((run) => run.status === 'running'))
 const {
@@ -199,8 +256,18 @@ const {
   emptyMessage: chatModelsEmptyMessage,
   reload: reloadChatModels,
 } = useCreativeCatalog('chat.complete', chatModel)
+const {
+  items: variantModels,
+  loading: variantModelsLoading,
+  error: variantModelsError,
+  emptyMessage: variantModelsEmptyMessage,
+} = useCreativeCatalog('image.edit', variantModel)
 const { sizeOptions, countOptions } = useModelCapabilities(imageModels, selected, size, count)
 const modelsError = computed(() => imageModelsError.value || chatModelsError.value || '')
+const variantPriceText = computed(() => {
+  const selectedModel = variantModels.value.find((item) => item.model === variantModel.value)
+  return selectedModel ? priceText(selectedModel) : '按所选模型价格计费'
+})
 const chatModelAvailable = computed(
   () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
 )
@@ -216,6 +283,15 @@ watch(
     if (!selected.value.length && list.length) {
       selected.value = list.slice(0, Math.min(2, list.length)).map((item) => item.model)
     }
+  },
+  { immediate: true },
+)
+watch(
+  variantModels,
+  (list) => {
+    if (!variantOpen.value) return
+    if (variantModel.value && list.some((item) => item.model === variantModel.value)) return
+    variantModel.value = (list.find((item) => item.model === variantSourceModel.value) || list[0])?.model || ''
   },
   { immediate: true },
 )
@@ -407,8 +483,65 @@ async function enhancePrompt(): Promise<void> {
   finally { assistBusy.value = false }
 }
 
+function openVariant(run: CompareRun, url: string): void {
+  if (!url) return
+  upscaleOpen.value = false
+  variantRun.value = run
+  variantSource.value = url
+  variantSourceModel.value = run.model || ''
+  variantPrompt.value = run.prompt || ''
+  variantCount.value = Math.min(4, Math.max(1, run.images.length || 1))
+  variantQuality.value = 'auto'
+  variantError.value = ''
+  variantResults.value = []
+  variantModel.value = variantModels.value.find((m) => m.model === run.model)?.model || variantModels.value[0]?.model || ''
+  variantOpen.value = true
+}
+function closeVariant(): void {
+  if (!variantBusy.value) variantOpen.value = false
+}
+function variantSourceUrl(): string {
+  try { return new URL(variantSource.value, window.location.origin).href } catch { return variantSource.value }
+}
+async function runVariant(): Promise<void> {
+  if (variantBusy.value) return
+  const message = variantPrompt.value.trim()
+  if (!message) { variantError.value = '请输入变体提示词'; return }
+  if (!variantModel.value) { variantError.value = '当前没有可用改图模型'; return }
+  if (!variantSource.value) { variantError.value = '缺少参考原图'; return }
+  variantBusy.value = true
+  variantError.value = ''
+  variantResults.value = []
+  try {
+    const result = await workshopApi.editByUrl({
+      prompt: message,
+      model: variantModel.value,
+      n: variantCount.value,
+      size: null,
+      quality: variantQuality.value,
+      image_url: variantSourceUrl(),
+    })
+    const urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!urls.length) throw new Error(result.message || '生成完成，但没有返回变体图片')
+    variantResults.value = urls.map((url) => ({ url, prompt: message, model: variantModel.value }))
+    let added = 0
+    for (const url of urls) {
+      if (addGenBoxLibrary({ url, prompt: message, model: variantModel.value, source: 'edit' }) === 'added') added += 1
+    }
+    if (variantRun.value) {
+      variantRun.value.images = [...new Set([...variantRun.value.images, ...urls])]
+    }
+    toastSuccess(`已生成 ${urls.length} 张变体${added ? `，已存入媒体库 ${added} 张` : ''}`)
+  } catch (err) {
+    variantError.value = errorMessage(err, '变体生成失败，请稍后重试')
+  } finally {
+    variantBusy.value = false
+  }
+}
+
 function openUpscale(url: string): void {
   if (!url) return
+  variantOpen.value = false
   upscaleSource.value = url
   upscaleFactor.value = 2
   upscaleError.value = ''
@@ -517,7 +650,19 @@ onBeforeUnmount(() => { cancelWorkshopTaskPolls() })
 .up-genbox__upscalefield label { display: flex; align-items: center; gap: 5px; font-size: 12px; }
 .up-genbox__upscaleresult { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); }
 .up-genbox__upscaleresult img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; border-radius: 5px; }
+.up-genbox__variant { display: flex; flex-direction: column; gap: 10px; }
+.up-genbox__variantsource { display: flex; align-items: center; gap: 10px; padding: 7px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); }
+.up-genbox__variantsource img { display: block; flex: none; width: 82px; height: 64px; object-fit: contain; border-radius: 5px; background: hsl(var(--muted) / .5); }
+.up-genbox__variantsource div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.up-genbox__variantsource strong { font-size: 12px; }
+.up-genbox__variantsource small { color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.45; }
+.up-genbox__variantgrid { display: grid; grid-template-columns: 1.5fr 0.7fr 0.8fr; gap: 8px; }
+.up-genbox__variantgrid label { display: flex; flex-direction: column; gap: 4px; min-width: 0; color: hsl(var(--muted-foreground)); font-size: 12px; }
+.up-genbox__variantresults { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.up-genbox__variantresults figure { margin: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card)); }
+.up-genbox__variantresults img { display: block; width: 100%; aspect-ratio: 1 / 1; object-fit: contain; background: hsl(var(--muted) / .35); }
+.up-genbox__variantresults figcaption { padding: 5px 7px; font-size: 11px; text-align: right; }
 .up-genboxcard__images figcaption .up-link { margin-left: 6px; }
 .up-genboxcard__images figcaption button.up-link { border: 0; background: transparent; padding: 0; font: inherit; cursor: pointer; }
-@media (max-width: 640px) { .up-genbox__advgrid { grid-template-columns: 1fr; } .up-genbox__foot { align-items: flex-start; flex-direction: column; } }
+@media (max-width: 640px) { .up-genbox__advgrid { grid-template-columns: 1fr; } .up-genbox__variantgrid { grid-template-columns: 1fr; } .up-genbox__foot { align-items: flex-start; flex-direction: column; } }
 </style>
