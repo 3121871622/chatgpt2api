@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.43] 2026-12-28 22:20 — 无限画布 B1 交互补齐：小地图视口拖动 / 拖动吸附参考线 / 快捷键弹窗 / Ctrl+A
+
+- **小地图**：新增当前视口框（minimapViewport）；点击/按住拖动小地图可定位画布视口（centerMinimapAt/startMinimapPan，pointer capture+pointerup释放）。minimapBounds 现在包含视口与全部节点，点击后能到画布任意位置。
+- **对齐吸附**：拖动节点时对其它节点的左/中/右、上/中/下 6 条边计算吸附（阈值8屏幕px）；显示贯穿画布的垂直/水平参考线（snapGuides）；按住 Alt 临时关闭吸附；松手清空参考线。resize 时清空残留 guide。
+- **快捷键**：新增「快捷键」按钮打开 AppDialog 展示完整键位说明；`Ctrl/Cmd+A` 全选所有节点；dialog 打开时屏蔽画布键位以免误删。
+- 验证：`tsc --noEmit`、`npm run build` 通过。真实浏览器：2节点文档中minimap与viewport框存在；pointerdown/drag/pointerup小地图后world transform `translate3d(0,0,0)`→`translate3d(63.504px,101.088px,0)`，保存state viewport x63.504/y101.088；拖动B从x500到x100（与A左对齐）时出现`.up-cwork__snapguide.is-x` `left:100px`，保存位置a{x100} b{x100}，松手guide=0；再按住Alt拖5px得B.x=105且guide=0（吸附不生效）；按钮打开“画布快捷键”AppDialog全文完整、关闭后Ctrl+A使2/2节点选中；0 JS异常/0 console error。截图 `migration_20261220/verify_243_shortcuts.png`、`verify_243_canvas_b1.png`。上线 `qingmeng-gpt:2.8.43`（digest `sha256:d789c043cd4bf91c3cd664ad9c57fc153665b2ac905f2f257c9d0fc8872824a2`，DB快照 `/root/qingmeng_before_323.sql.gz` 137,058,022B，备份 tag `qingmeng/qingmeng-gpt:2.8.43-pre-210-20261228-140145`）。
+
 ## [2.8.42] 2026-12-28 21:30 — 无限画布用户反馈修复：复制粘贴/上传参考图编辑/多图与全图预览
 
 - **复制粘贴**：选中节点按 `Ctrl/Cmd+C` 复制（含选中节点之间的连线，节点/图片ID重映射）；`Ctrl+V` 优先粘贴系统剪贴板图片（自动上传为图片节点），否则粘贴内部节点副本（连续粘贴逐次错位）。dock 增加可见的「复制」「粘贴」按钮。

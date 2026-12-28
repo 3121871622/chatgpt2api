@@ -128,6 +128,14 @@
             </template>
             <path v-if="connectionDraftPath" class="up-cwork__edge is-draft" :d="connectionDraftPath" />
           </svg>
+          <div
+            v-for="(guide, index) in snapGuides"
+            :key="`${guide.axis}-${index}`"
+            class="up-cwork__snapguide"
+            :class="guide.axis === 'x' ? 'is-x' : 'is-y'"
+            :style="guide.axis === 'x' ? { left: `${guide.value}px` } : { top: `${guide.value}px` }"
+            aria-hidden="true"
+          />
           <article
             v-for="node in doc.nodes"
             :key="node.id"
@@ -231,14 +239,16 @@
           <span class="up-cwork__zoomnum">{{ Math.round((doc.viewport.k || 1) * 100) }}%</span>
           <button type="button" class="up-btn up-btn--sm" aria-label="放大" @click="zoomBy(1.18)">＋</button>
           <button type="button" class="up-btn up-btn--sm" :aria-pressed="showMinimap" @click="showMinimap = !showMinimap">小地图</button>
+          <button type="button" class="up-btn up-btn--sm" @click="shortcutsOpen = true">快捷键</button>
         </div>
 
-        <div v-if="showMinimap && doc.nodes.length" class="up-cwork__minimap" aria-label="画布缩略图">
+        <div v-if="showMinimap && doc.nodes.length" ref="minimapRef" class="up-cwork__minimap" aria-label="画布缩略图（点击或拖动定位）" @pointerdown.stop="startMinimapPan">
           <i
             v-for="box in minimapBoxes"
             :key="box.id"
             :style="{ left: box.left, top: box.top, width: box.width, height: box.height }"
           />
+          <div v-if="minimapViewport" class="up-cwork__minimapviewport" :style="minimapViewport" aria-hidden="true" />
         </div>
 
         <div v-if="generatorNode" class="up-cwork__gen" aria-label="节点生成面板">
@@ -345,6 +355,23 @@
       <p>没有找到这张画布。</p>
       <RouterLink :to="{ name: 'canvas-library' }" class="up-btn">返回画布库</RouterLink>
     </div>
+    <AppDialog :open="shortcutsOpen" title="画布快捷键" eyebrow="CANVAS SHORTCUTS" width="580px" @close="shortcutsOpen = false">
+      <div class="up-cwork__shortcuts">
+        <p>画布获得焦点时生效；在输入框/文本域内不会触发。拖动节点时按住 <kbd>Alt</kbd> 可临时关闭吸附。</p>
+        <div class="up-cwork__shortcutgrid">
+          <span><kbd>Ctrl/Cmd</kbd> + <kbd>C</kbd> / <kbd>V</kbd></span><span>复制 / 粘贴选中节点与连线（V 优先粘贴剪贴板图片）</span>
+          <span><kbd>Ctrl/Cmd</kbd> + <kbd>A</kbd></span><span>全选所有节点</span>
+          <span><kbd>Ctrl/Cmd</kbd> + <kbd>Z</kbd></span><span>撤销（加 Shift 为重做）</span>
+          <span><kbd>Ctrl/Cmd</kbd> + <kbd>Y</kbd></span><span>重做</span>
+          <span><kbd>Delete</kbd> / <kbd>Backspace</kbd></span><span>删除选中节点或连线</span>
+          <span><kbd>Esc</kbd></span><span>取消选择 / 退出当前连接或框选</span>
+          <span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + 拖动空白</span><span>框选节点（可追加）</span>
+          <span>滚轮</span><span>以指针位置为中心缩放画布</span>
+          <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
+          <span>双击空白</span><span>在指针位置添加文本节点</span>
+        </div>
+      </div>
+    </AppDialog>
   </div>
 </template>
 
@@ -352,6 +379,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
+import AppDialog from '../components/AppDialog.vue'
 import { assetsApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
@@ -421,11 +449,15 @@ type ResizeHandle = (typeof RESIZE_HANDLES)[number]
 const route = useRoute()
 const router = useRouter()
 const surfaceRef = ref<HTMLDivElement | null>(null)
+const minimapRef = ref<HTMLDivElement | null>(null)
 const doc = ref<CanvasDocument | null>(null)
 const loading = ref(true)
 const nodeQuery = ref('')
 const sidebarOpen = ref(false)
 const showMinimap = ref(true)
+const shortcutsOpen = ref(false)
+const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
+let minimapPointerId: number | null = null
 const selectedIds = ref<string[]>([])
 const selectedEdgeId = ref('')
 const undoStack = ref<string[]>([])
@@ -534,22 +566,57 @@ const renderedEdges = computed(() => {
     return [{ id: edge.id, path: `M ${x1} ${y1} C ${x1 + c} ${y1}, ${x2 - c} ${y2}, ${x2} ${y2}` }]
   })
 })
+const minimapGeometry = computed(() => {
+  const current = doc.value
+  if (!current || !current.nodes.length) return null
+  const k = current.viewport.k || 1
+  const rect = surfaceRef.value?.getBoundingClientRect()
+  const screenWidth = rect?.width || 800
+  const screenHeight = rect?.height || 600
+  const viewLeft = -current.viewport.x / k
+  const viewTop = -current.viewport.y / k
+  const viewRight = viewLeft + screenWidth / k
+  const viewBottom = viewTop + screenHeight / k
+  let minX = Math.min(viewLeft, ...current.nodes.map((node) => node.position.x))
+  let minY = Math.min(viewTop, ...current.nodes.map((node) => node.position.y))
+  let maxX = Math.max(viewRight, ...current.nodes.map((node) => node.position.x + node.width))
+  let maxY = Math.max(viewBottom, ...current.nodes.map((node) => node.position.y + node.height))
+  const padX = Math.max(20, (maxX - minX) * 0.04)
+  const padY = Math.max(20, (maxY - minY) * 0.04)
+  minX -= padX
+  minY -= padY
+  maxX += padX
+  maxY += padY
+  return { minX, minY, maxX, maxY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) }
+})
 const minimapBoxes = computed(() => {
   const current = doc.value
-  if (!current || !current.nodes.length) return []
-  const minX = Math.min(...current.nodes.map((node) => node.position.x))
-  const minY = Math.min(...current.nodes.map((node) => node.position.y))
-  const maxX = Math.max(...current.nodes.map((node) => node.position.x + node.width))
-  const maxY = Math.max(...current.nodes.map((node) => node.position.y + node.height))
-  const w = Math.max(1, maxX - minX)
-  const h = Math.max(1, maxY - minY)
+  const geometry = minimapGeometry.value
+  if (!current || !geometry) return []
   return current.nodes.map((node) => ({
     id: node.id,
-    left: `${((node.position.x - minX) / w) * 100}%`,
-    top: `${((node.position.y - minY) / h) * 100}%`,
-    width: `${Math.max(4, (node.width / w) * 100)}%`,
-    height: `${Math.max(4, (node.height / h) * 100)}%`,
+    left: `${((node.position.x - geometry.minX) / geometry.w) * 100}%`,
+    top: `${((node.position.y - geometry.minY) / geometry.h) * 100}%`,
+    width: `${Math.max(2, (node.width / geometry.w) * 100)}%`,
+    height: `${Math.max(2, (node.height / geometry.h) * 100)}%`,
   }))
+})
+const minimapViewport = computed(() => {
+  const current = doc.value
+  const geometry = minimapGeometry.value
+  if (!current || !geometry) return null
+  const k = current.viewport.k || 1
+  const rect = surfaceRef.value?.getBoundingClientRect()
+  const worldWidth = (rect?.width || 800) / k
+  const worldHeight = (rect?.height || 600) / k
+  const left = -current.viewport.x / k
+  const top = -current.viewport.y / k
+  return {
+    left: `${Math.max(0, ((left - geometry.minX) / geometry.w) * 100)}%`,
+    top: `${Math.max(0, ((top - geometry.minY) / geometry.h) * 100)}%`,
+    width: `${Math.min(100, Math.max(4, (worldWidth / geometry.w) * 100))}%`,
+    height: `${Math.min(100, Math.max(4, (worldHeight / geometry.h) * 100))}%`,
+  }
 })
 
 const connectionDraftPath = computed(() => {
@@ -716,6 +783,46 @@ function promptForNode(node: CanvasNodeData): string {
   }
   return String(node.metadata.prompt || '')
 }
+function snapNodePosition(node: CanvasNodeData, x: number, y: number): { x: number; y: number; guides: Array<{ axis: 'x' | 'y'; value: number }> } {
+  const current = doc.value
+  const guides: Array<{ axis: 'x' | 'y'; value: number }> = []
+  if (!current) return { x, y, guides }
+  const threshold = 8 / (current.viewport.k || 1)
+  const others = current.nodes.filter((item) => item.id !== node.id)
+  const xTargets: number[] = []
+  const yTargets: number[] = []
+  for (const other of others) {
+    xTargets.push(other.position.x, other.position.x + other.width / 2, other.position.x + other.width)
+    yTargets.push(other.position.y, other.position.y + other.height / 2, other.position.y + other.height)
+  }
+  let bestX: { diff: number; value: number } | null = null
+  for (const offset of [0, node.width / 2, node.width]) {
+    for (const target of xTargets) {
+      const diff = target - (x + offset)
+      if (Math.abs(diff) <= threshold && (!bestX || Math.abs(diff) < Math.abs(bestX.diff))) {
+        bestX = { diff, value: target }
+      }
+    }
+  }
+  if (bestX) {
+    x += bestX.diff
+    guides.push({ axis: 'x', value: bestX.value })
+  }
+  let bestY: { diff: number; value: number } | null = null
+  for (const offset of [0, node.height / 2, node.height]) {
+    for (const target of yTargets) {
+      const diff = target - (y + offset)
+      if (Math.abs(diff) <= threshold && (!bestY || Math.abs(diff) < Math.abs(bestY.diff))) {
+        bestY = { diff, value: target }
+      }
+    }
+  }
+  if (bestY) {
+    y += bestY.diff
+    guides.push({ axis: 'y', value: bestY.value })
+  }
+  return { x, y, guides }
+}
 
 function takeSnapshot(): string {
   return doc.value ? JSON.stringify(doc.value) : ''
@@ -828,7 +935,12 @@ function onSurfacePointerDown(event: PointerEvent): void {
 function onPointerMove(event: PointerEvent): void {
   const current = doc.value
   if (!current) return
+  if (minimapPointerId === event.pointerId) {
+    centerMinimapAt(event.clientX, event.clientY)
+    return
+  }
   if (resizeState && resizeState.pointerId === event.pointerId) {
+    snapGuides.value = []
     if (!resizeState.moved && Math.hypot(event.clientX - resizeState.startX, event.clientY - resizeState.startY) < 2) return
     if (!resizeState.moved) {
       resizeState.moved = true
@@ -876,8 +988,18 @@ function onPointerMove(event: PointerEvent): void {
     const node = current.nodes.find((item) => item.id === dragState?.id)
     if (!node) return
     const k = current.viewport.k || 1
-    node.position.x = dragState.originX + (event.clientX - dragState.startX) / k
-    node.position.y = dragState.originY + (event.clientY - dragState.startY) / k
+    const reachX = dragState.originX + (event.clientX - dragState.startX) / k
+    const reachY = dragState.originY + (event.clientY - dragState.startY) / k
+    if (event.altKey) {
+      snapGuides.value = []
+      node.position.x = reachX
+      node.position.y = reachY
+    } else {
+      const snapped = snapNodePosition(node, reachX, reachY)
+      node.position.x = snapped.x
+      node.position.y = snapped.y
+      snapGuides.value = snapped.guides
+    }
     return
   }
   if (panState && panState.pointerId === event.pointerId) {
@@ -886,6 +1008,12 @@ function onPointerMove(event: PointerEvent): void {
   }
 }
 function onPointerEnd(event: PointerEvent): void {
+  snapGuides.value = []
+  if (minimapPointerId !== null && minimapPointerId === event.pointerId) {
+    minimapPointerId = null
+    try { minimapRef.value?.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+    return
+  }
   if (resizeState && resizeState.pointerId === event.pointerId) resizeState = null
   if (connectState.value && connectState.value.pointerId === event.pointerId) finishConnection(event)
   if (marqueeState.value && marqueeState.value.pointerId === event.pointerId) {
@@ -945,6 +1073,28 @@ function resetView(): void {
   current.viewport = fitNodesViewport(current.nodes, rect.width, rect.height, 80)
   selectedIds.value = []
   selectedEdgeId.value = ''
+}
+function centerMinimapAt(clientX: number, clientY: number): void {
+  const current = doc.value
+  const geometry = minimapGeometry.value
+  const minimap = minimapRef.value
+  const surface = surfaceRef.value
+  if (!current || !geometry || !minimap || !surface) return
+  const rect = minimap.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  const worldX = geometry.minX + ((clientX - rect.left) / rect.width) * geometry.w
+  const worldY = geometry.minY + ((clientY - rect.top) / rect.height) * geometry.h
+  const surfaceRect = surface.getBoundingClientRect()
+  current.viewport.x = surfaceRect.width / 2 - worldX * current.viewport.k
+  current.viewport.y = surfaceRect.height / 2 - worldY * current.viewport.k
+}
+function startMinimapPan(event: PointerEvent): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  if (!doc.value) return
+  event.preventDefault()
+  minimapPointerId = event.pointerId
+  try { minimapRef.value?.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+  centerMinimapAt(event.clientX, event.clientY)
 }
 function addNode(type: 'text' | 'image', world?: { x: number; y: number }): CanvasNodeData | null {
   const current = doc.value
@@ -1618,7 +1768,14 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+  if (shortcutsOpen.value) return
   const mod = event.ctrlKey || event.metaKey
+  if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
+    event.preventDefault()
+    selectedIds.value = doc.value.nodes.map((node) => node.id)
+    selectedEdgeId.value = ''
+    return
+  }
   if (mod && event.key.toLowerCase() === 'z') {
     event.preventDefault()
     if (event.shiftKey) redo(); else undo()
@@ -1805,8 +1962,12 @@ onMounted(() => {
 .up-cwork__zoom { position: absolute; top: 72px; right: 16px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .07); backdrop-filter: blur(10px); }
 .up-cwork__zoom input[type="range"] { width: 110px; accent-color: hsl(var(--primary)); }
 .up-cwork__zoomnum { width: 38px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
-.up-cwork__minimap { position: absolute; right: 16px; bottom: 76px; z-index: 3; width: 170px; height: 112px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .88); box-shadow: 0 4px 18px hsl(var(--foreground) / .08); }
-.up-cwork__minimap i { position: absolute; display: block; min-width: 4px; min-height: 4px; border: 1px solid hsl(var(--primary) / .35); border-radius: 2px; background: hsl(var(--primary) / .18); }
+.up-cwork__minimap { position: absolute; right: 16px; bottom: 76px; z-index: 3; width: 170px; height: 112px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .88); box-shadow: 0 4px 18px hsl(var(--foreground) / .08); cursor: pointer; touch-action: none; }
+.up-cwork__minimap i { position: absolute; display: block; min-width: 4px; min-height: 4px; border: 1px solid hsl(var(--primary) / .35); border-radius: 2px; background: hsl(var(--primary) / .18); pointer-events: none; }
+.up-cwork__minimapviewport { position: absolute; z-index: 2; min-width: 6px; min-height: 6px; box-sizing: border-box; border: 1.5px solid hsl(var(--primary)); border-radius: 2px; background: hsl(var(--primary) / .14); pointer-events: none; }
+.up-cwork__world > .up-cwork__snapguide { position: absolute; z-index: 7; display: block; background: hsl(var(--primary) / .9); box-shadow: 0 0 0 1px hsl(var(--primary) / .2); pointer-events: none; }
+.up-cwork__snapguide.is-x { top: -100000px; width: 1px; height: 200000px; }
+.up-cwork__snapguide.is-y { left: -100000px; width: 200000px; height: 1px; }
 .up-cwork__gen { position: absolute; right: 16px; top: 130px; z-index: 6; display: flex; flex-direction: column; gap: 8px; width: min(330px, calc(100% - 32px)); max-height: calc(100% - 220px); overflow: auto; box-sizing: border-box; padding: 11px; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card) / .97); box-shadow: 0 12px 36px hsl(var(--foreground) / .14); backdrop-filter: blur(12px); }
 .up-cwork__genhead { display: flex; align-items: center; gap: 7px; }
 .up-cwork__genhead strong { font-size: 13px; }
@@ -1845,6 +2006,12 @@ onMounted(() => {
 .up-cwork__file { display: none; }
 .up-cwork__state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: hsl(var(--muted-foreground)); }
 .up-cwork__scrim { display: none; }
+.up-cwork__shortcuts { display: flex; flex-direction: column; gap: 12px; }
+.up-cwork__shortcuts > p { margin: 0; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.6; }
+.up-cwork__shortcutgrid { display: grid; grid-template-columns: minmax(170px, auto) 1fr; gap: 8px 14px; align-items: start; font-size: 12px; line-height: 1.5; }
+.up-cwork__shortcutgrid > span:nth-child(odd) { color: hsl(var(--foreground)); font-weight: 600; }
+.up-cwork__shortcutgrid > span:nth-child(even) { color: hsl(var(--muted-foreground)); }
+.up-cwork__shortcuts kbd { display: inline-block; padding: 1px 5px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: hsl(var(--muted) / .5); box-shadow: 0 1px 0 hsl(var(--foreground) / .08); font-family: inherit; font-size: 11px; font-weight: 500; }
 @media (max-width: 900px) {
   .up-cwork { height: calc(100dvh - 64px); min-height: 0; }
   .up-cwork__side { position: absolute; inset: 0 auto 0 0; width: min(84vw, 300px); transform: translateX(-102%); transition: transform .18s ease; }
@@ -1863,5 +2030,7 @@ onMounted(() => {
   .up-cwork__dock .up-btn, .up-cwork__zoom .up-btn { min-height: 40px; }
   .up-cwork__doctitle { max-width: 130px; }
   .up-cwork__top-left { flex: 1; min-width: 0; }
+  .up-cwork__shortcutgrid { grid-template-columns: 1fr; gap: 2px 0; }
+  .up-cwork__shortcutgrid > span:nth-child(even) { margin-bottom: 7px; }
 }
 </style>
