@@ -8,6 +8,14 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.37] 2026-12-28 13:00 — 无限画布 B2 第一批：节点内生成
+
+- 节点标题栏新增「✦ 生成」按钮；打开节点生成面板（模型/尺寸/张数/质量/提示词）。模型来自 `ensureCreativeCatalog('image.generate')`，能力用 `normalizeModelCapabilities` 限制；生成走现有 `workshopApi.generate`（owner/CSRF/审核/计费不变），UI 明示“按次计费；失败不扣费”。
+- 图片节点：生成到当前节点，images/primaryImageId/status 写回节点，结果直接显示；失败写 errorDetails。
+- 文本节点：生成成功后自动在右侧创建图片节点并连文本→图片边，选中新节点并切换生成面板；原文本节点保留。
+- 节点生成状态「生成中…」、失败详情、按钮禁用防重复提交；生成前记 undo 快照，600ms自动保存/刷新仍保留。
+- 验证：`tsc --noEmit`、`npm run build` 通过。线上真实浏览器：文本节点打开生成面板→加载7个图像模型（含尺寸/张数/质量共4个select）；提交后显示“生成中…”→成功生成1张图并自动新建 `生成图片` 节点 + 文本→图片连线（2节点/1边/1张图），保存 rev3 且两节点 status=success；0 JS异常/0 console error（截图 `migration_20261220/verify_237_b2_generated.png`）。上线 `qingmeng-gpt:2.8.37`（digest `sha256:fe7b01073bc182954cfb2c88dff0339cb19194e42c73692fc40760aaddef73e9`，DB快照 `/root/qingmeng_before_317.sql.gz` 96,160,097B，备份 tag `qingmeng/qingmeng-gpt:2.8.37-pre-210-20261228-054156`）。
+
 ## [2.8.36] 2026-12-28 13:00 — 无限画布 B1：连接点拖线 / 四角 resize / 框选
 
 - 节点右侧新增连接点：从圆点 **pointerdown→window move→up** 拖到另一节点即在 world 坐标创建 `CanvasConnection`；拖线中显示贝塞尔虚线预览；禁止自连和重复边；新边自动选中、可 Delete 删除、可撤销。
