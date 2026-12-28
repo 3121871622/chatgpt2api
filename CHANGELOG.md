@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.42] 2026-12-28 21:30 — 无限画布用户反馈修复：复制粘贴/上传参考图编辑/多图与全图预览
+
+- **复制粘贴**：选中节点按 `Ctrl/Cmd+C` 复制（含选中节点之间的连线，节点/图片ID重映射）；`Ctrl+V` 优先粘贴系统剪贴板图片（自动上传为图片节点），否则粘贴内部节点副本（连续粘贴逐次错位）。dock 增加可见的「复制」「粘贴」按钮。
+- **上传参考图/图片编辑**：新 `POST /api/user/workshop/upload`（owner+CSRF，multipart 单张文件，验证PNG/JPG/WebP/GIF magic+Pillow尺寸，≤50MB；保存 `image_storage_service` 并加入用户资产 source=canvas_upload）；dock 的「上传图片」和拖入文件都会上传为新图片节点并自动打开生成面板。`image` 节点或带上游图片的文本节点打开生成面板时切到 `image.edit` 目录并用 `workshopApi.editByUrl`（`image_url=绝对同源URL`，现有 `/api/user/workshop/edit` 计费/失败不扣费边界不变）；面板显示参考图与说明；编辑结果追加到图片节点旧图后（可在缩略图切回）或文本节点新建图片节点；metadata 记 generationType=edit/references。
+- **多张只显示一张**：图片节点新增缩略图条，展示 `metadata.images` 全部图片，点缩略图切换 `primaryImageId`（可撤销/保存）；生成结果追加时 `primaryImageId` 指向新第一张。
+- **预览被截/需下滑**：图片 `object-fit: cover` 改为 `contain` 全图显示；prompt 从绝对定位覆盖层改为图片下方固定区域，不再遮挡；新增 `imageview` flex 容器让图片完整适配节点。
+- **连线参考图 + 文本**：关联改为无向遍历（不要求 image→text 方向）；文本节点自动读取连接的图片节点作参考图走 edit，图片节点自动读取连接的文本节点作提示词并把自己+其它连线图片作参考图（`image_url` 支持单字符串/多图数组）；连接图片节点的 `metadata.images` 全部结果都参与参考。面板提示参考图张数与来源。metadata 记 `references`。
+- **最多10张参考图**：`referenceUrlsForNode` 无向遍历取全部连线图片，上限10；参考图区可继续上传额外参考图（每张仍走 owner+CSRF `/api/user/workshop/upload`；保存 `metadata.referenceUrls`，可单个移除），连线4张+上传6张=10可生成，第11张被拒绝；超出10张时只取前10并在面板提示；`/workshop/edit` 请求 `image_url` 为数组支持多图编辑。
+- **顶部操作栏**：顶部选中节点工具条统一放「✦ 生成 / ✦ 编辑」「扩图」「下载」「复制」「查看原图」「删除」；节点内重复的生成按钮移除。扩图跳 `/genbox/expand?from=<同源URL>`，GenBoxExpandView 支持从画布带入底图并自动生成扩图预览；下载/查看原图取当前主图。
+- **保存失败修复**：画布云保存改为最多3次尝试：网络/408/429/5xx 退避重试；409 revision冲突时用当前画布做一次显式 last-write-wins 重试；失败 toast 显示真实错误（不再只显示泛化“画布保存失败…”）；`creativeStateApi` get/put timeout 从默认45s延长到120s，避免慢响应误判失败。修复保存期间继续编辑被 `lastSaved` 误标已保存的数据丢失（`lastSaved=序列化已保存副本`，仍有新改动则自动 scheduleSave）。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_user_workshop.py tests/test_image_upscale.py` 24 passed。真实浏览器：① 上传图片→图片节点+编辑面板（参考1/10, 目录image.edit），生成后缩略图2张、`objectFit:contain`、图片bottom583<提示词top628（不遮挡）、图片节点 append edit结果（state rev5 images2/type=edit/refs1）；点缩略图primary切换成功；② Ctrl+C Ctrl+V节点1→2，剪贴板图片paste总节点3；③ 文本节点无向连一个含2图的图片节点→面板「参考图 2/10」；请求 `/api/user/workshop/edit` body `image_url` 是2项数组，生成新图片节点成功（nodes4→5, genType=edit, refs2）；④ 4个连线图片→参考4/10；面板上传6张→10/10、+按钮消失；第7张上传被“最多支持10张”拒绝，metadata.referenceUrls=6；⑤ 同页测revision冲突：外部把rev23改掉，页面添加节点收到409后自动last-write-wins重试成功（state rev24 nodes7、本地标题保留、最终标签“已保存”）；⑥ 顶部选中条显示「✦编辑/扩图/下载/复制/查看原图/删除」，下载/查看原图同主图URL且download名正确，点扩图跳`/genbox/expand`并带入canvas-image.png及扩展预览；全程0 JS异常/0 console error。截图 `migration_20261220/verify_242_canvas_fixes.png`、`verify_242_10refs.png`、`verify_242_expand_src.png`。上线 `qingmeng-gpt:2.8.42`（digest `sha256:a69a37de937cd73eea22f7f83dbf1b04baf6b53c24161c410b24499330fe96f7`，DB快照 `/root/qingmeng_before_322.sql.gz` 139,013,386B，备份 tag `qingmeng/qingmeng-gpt:2.8.42-pre-210-20261228-130728`）。
+
 ## [2.8.41] 2026-12-28 19:30 — GenBox B1 第一批：本地 2×/4× 超分
 
 - 新增公开 `image_upscale_service.upscale_to_factor(image_data, factor)`：显式 2×/4×，仅 PNG/JPG/WebP，输出长边上限 8192；复用 sharp→Pillow 回退与 `_UPSCALE_SLOTS` 并发限流；失败抛 `ImageUpscaleError`，**不再静默返回1×原图**。旧 `upscale_image_if_needed` 语义未动。

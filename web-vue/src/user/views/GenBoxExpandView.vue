@@ -99,7 +99,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import ToneBadge from '../components/ToneBadge.vue'
@@ -121,6 +122,7 @@ import type { Tone } from '../types'
 import { toastSuccess } from '../toast'
 
 const model = ref('')
+const route = useRoute()
 const quality = ref('auto')
 const direction = ref<'all' | 'horizontal' | 'vertical'>('all')
 const percent = ref(20)
@@ -492,11 +494,7 @@ async function refreshExpanded(): Promise<void> {
   invalidateResultCheck()
 }
 
-async function pickFile(event: Event): Promise<void> {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
+async function applySourceFile(file: File): Promise<void> {
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
@@ -512,6 +510,31 @@ async function pickFile(event: Event): Promise<void> {
   sourceHeight.value = image.naturalHeight
   await refreshExpanded()
 }
+async function pickFile(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  await applySourceFile(file)
+}
+async function loadSourceFromRoute(): Promise<void> {
+  const raw = String(route.query.from || '').trim()
+  if (!raw) return
+  try {
+    const resolved = new URL(raw, window.location.origin)
+    if (resolved.origin !== window.location.origin) throw new Error('仅支持从本站画布带入图片')
+    const response = await fetch(resolved.href, { credentials: 'include' })
+    if (!response.ok) throw new Error('无法读取画布图片')
+    const blob = await response.blob()
+    if (!blob.type.startsWith('image/')) throw new Error('画布图片格式不是图片')
+    if (blob.size > 50 * 1024 * 1024) throw new Error('图片不能超过 50MB')
+    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg')
+    await applySourceFile(new File([blob], `canvas-image.${ext}`, { type: blob.type }))
+  } catch (err) {
+    error.value = errorMessage(err, '无法从画布读取图片')
+  }
+}
+onMounted(() => { void loadSourceFromRoute() })
 
 watch([direction, percent], () => { void refreshExpanded() })
 

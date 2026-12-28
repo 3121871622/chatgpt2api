@@ -27,6 +27,8 @@ export interface CanvasNodeMetadata {
   images?: CanvasImageResult[]
   primaryImageId?: string
   references?: CanvasReference[]
+  /** Extra reference images uploaded from the generator panel (max total refs=10). */
+  referenceUrls?: string[]
   generationType?: 'generation' | 'edit'
   imageEditMode?: 'mask' | 'angle' | 'source'
   groupId?: string

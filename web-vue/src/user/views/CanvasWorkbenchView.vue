@@ -81,6 +81,19 @@
           <RouterLink :to="{ name: 'canvas-library' }" class="up-btn up-btn--sm">← 画布库</RouterLink>
           <input class="up-cwork__doctitle" :value="doc.title" aria-label="画布名称" @change="onTitleChange" />
         </div>
+        <div v-if="selectedIds.length" class="up-cwork__selectedbar" role="toolbar" aria-label="选中节点操作">
+          <button
+            v-if="selectedActionNode && (selectedActionNode.type === 'text' || selectedActionNode.type === 'image')"
+            type="button"
+            class="up-btn up-btn--sm up-btn--primary"
+            @click="openSelectedGenerator"
+          >{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
+          <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
+          <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
+          <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer">查看原图</a>
+          <button type="button" class="up-btn up-btn--sm" @click="deleteSelection">删除</button>
+        </div>
         <div class="up-cwork__top-right">
           <button type="button" class="up-cwork__save" :class="`is-${canvasDocumentsStatus}`" @click="retrySave">{{ saveLabel }}</button>
           <button type="button" class="up-btn up-btn--sm" @click="resetView">重置视图</button>
@@ -95,6 +108,8 @@
         @pointerdown="onSurfacePointerDown"
         @wheel="onWheel"
         @dblclick="onSurfaceDblClick"
+        @dragover.prevent
+        @drop.prevent="onDropFiles"
       >
         <div class="up-cwork__world" :style="worldStyle">
           <svg class="up-cwork__edges" aria-hidden="true">
@@ -131,7 +146,6 @@
               <strong>{{ node.title }}</strong>
               <span v-if="node.metadata.status === 'loading'" class="up-cwork__nodestatus">生成中…</span>
               <span class="up-cwork__nodebadge">{{ nodeLabel(node.type) }}</span>
-              <button type="button" class="up-cwork__genbtn" title="为此节点生成图片" @pointerdown.stop @click.stop="openGenerator(node)">✦ 生成</button>
             </header>
             <div v-if="node.type === 'text'" class="up-cwork__nodebody">
               <textarea
@@ -145,13 +159,29 @@
               />
             </div>
             <div v-else-if="node.type === 'image'" class="up-cwork__nodebody up-cwork__imagebody">
-              <img v-if="primaryImage(node)" :src="primaryImage(node)" alt="节点图片" draggable="false" @pointerdown.stop />
-              <div v-else class="up-cwork__imageplaceholder">
-                <span>▧</span>
-                <p>{{ node.metadata.status === 'loading' ? '正在生成…' : node.metadata.status === 'error' ? '生成失败' : '图片节点' }}</p>
-                <small v-if="node.metadata.status === 'error'">{{ node.metadata.errorDetails || '请调整后重试' }}</small>
-                <small v-else-if="node.metadata.status !== 'loading'">点「生成」为本节点生成图片；上传下一批接入</small>
-                <button v-if="node.metadata.status !== 'loading'" type="button" class="up-btn up-btn--sm" @pointerdown.stop @click.stop="openGenerator(node)">生成图片</button>
+              <div class="up-cwork__imageview">
+                <img v-if="primaryImage(node)" :src="primaryImage(node)" alt="节点图片" draggable="false" @pointerdown.stop />
+                <div v-else class="up-cwork__imageplaceholder">
+                  <span>▧</span>
+                  <p>{{ node.metadata.status === 'loading' ? '正在生成…' : node.metadata.status === 'error' ? '生成失败' : '图片节点' }}</p>
+                  <small v-if="node.metadata.status === 'error'">{{ node.metadata.errorDetails || '请调整后重试' }}</small>
+                  <small v-else-if="node.metadata.status !== 'loading'">选中节点后，用顶部操作栏「生成 / 编辑」开始；也可先点「上传图片」</small>
+                </div>
+              </div>
+              <div v-if="nodeImages(node).length > 1" class="up-cwork__imagethumbs" role="group" aria-label="图片结果列表">
+                <button
+                  v-for="(image, index) in nodeImages(node)"
+                  :key="image.id"
+                  type="button"
+                  class="up-cwork__imagethumb"
+                  :class="{ 'is-active': image.id === activeImageId(node) }"
+                  :aria-label="`查看第 ${index + 1} 张图片`"
+                  @pointerdown.stop
+                  @click.stop="setPrimaryImage(node, image.id)"
+                >
+                  <img :src="image.url" alt="" loading="lazy" />
+                  <span>{{ index + 1 }}</span>
+                </button>
               </div>
               <p v-if="node.metadata.prompt" class="up-cwork__prompt">{{ node.metadata.prompt }}</p>
             </div>
@@ -213,13 +243,29 @@
 
         <div v-if="generatorNode" class="up-cwork__gen" aria-label="节点生成面板">
           <div class="up-cwork__genhead">
-            <strong>生成图片</strong>
+            <strong>{{ generatorReferenceUrl ? '编辑图片' : '生成图片' }}</strong>
             <span>{{ generatorNode.title }}</span>
             <button type="button" class="up-iconbtn" aria-label="关闭生成面板" @pointerdown.stop @click="closeGenerator">×</button>
           </div>
-          <textarea v-model="genPrompt" class="up-cwork__genprompt" rows="4" placeholder="描述你想生成的画面…" aria-label="生成提示词"></textarea>
+          <div class="up-cwork__genrefs">
+            <div class="up-cwork__genrefshead">
+              <strong>参考图 {{ generatorReferenceUrls.length }}/10</strong>
+              <small>{{ generatorReferenceHint }}</small>
+            </div>
+            <div class="up-cwork__genrefgrid">
+              <span v-for="(url, index) in generatorReferenceUrls" :key="`${url}-${index}`" class="up-cwork__genrefthumb">
+                <img :src="url" :alt="`参考图 ${index + 1}`" />
+                <button v-if="isUploadedReference(url)" type="button" aria-label="移除上传的参考图" @pointerdown.stop @click="removeGeneratorReference(url)">×</button>
+              </span>
+              <button v-if="generatorReferenceUrls.length < 10" type="button" class="up-cwork__genrefadd" :disabled="uploadingReference" @pointerdown.stop @click="openGenRefPicker">
+                <span>＋</span><small>{{ uploadingReference ? '上传中…' : '添加参考图' }}</small>
+              </button>
+            </div>
+            <input ref="genRefInput" class="up-cwork__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple @change="onGenRefPick" />
+          </div>
+          <textarea v-model="genPrompt" class="up-cwork__genprompt" rows="4" :placeholder="generatorReferenceUrl ? '描述你想怎样修改参考图…' : '描述你想生成的画面…'" aria-label="生成提示词"></textarea>
           <p v-if="genLoadingModels" class="up-cwork__genhint">正在读取图像模型…</p>
-          <p v-else-if="!genModels.length" class="up-cwork__genhint">{{ genError || creativeCatalogEmptyMessage('image.generate') }}</p>
+          <p v-else-if="!genModels.length" class="up-cwork__genhint">{{ genError || creativeCatalogEmptyMessage(genOperation) }}</p>
           <template v-else>
             <label class="up-cwork__genfield">模型
               <select v-model="genModel">
@@ -246,7 +292,7 @@
             <p v-if="genError" class="up-cwork__generror">{{ genError }}</p>
             <div class="up-cwork__genactions">
               <small>使用当前账号余额，按次计费；失败不扣费。</small>
-              <button type="button" class="up-btn up-btn--primary" :disabled="genBusy" @click="generateForNode">{{ genBusy ? '生成中…' : '生成图片' }}</button>
+              <button type="button" class="up-btn up-btn--primary" :disabled="genBusy" @click="generateForNode">{{ genBusy ? '处理中…' : generatorReferenceUrl ? '开始编辑' : '生成图片' }}</button>
             </div>
           </template>
         </div>
@@ -280,7 +326,11 @@
         <div class="up-cwork__dock" role="toolbar" aria-label="画布工具">
           <button type="button" class="up-btn up-btn--sm" @click="addNode('text')">＋ 文本</button>
           <button type="button" class="up-btn up-btn--sm" @click="addNode('image')">＋ 图片</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="uploadingImage" @click="openImagePicker">{{ uploadingImage ? '上传中…' : '上传图片' }}</button>
+          <input ref="uploadInput" class="up-cwork__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple @change="onUploadPick" />
           <span class="up-cwork__docksep" aria-hidden="true"></span>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" title="复制选中节点 (Ctrl+C)" @click="copySelected">复制</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!clipboardNodeCount" title="粘贴节点 (Ctrl+V)" @click="pasteCopied">粘贴</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!undoStack.length" @click="undo">↶ 撤销</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!redoStack.length" @click="redo">↷ 重做</button>
           <button type="button" class="up-btn up-btn--sm" @click="cycleBackground">外观：{{ backgroundLabel }}</button>
@@ -300,7 +350,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { onBeforeRouteLeave, useRoute } from 'vue-router'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import { assetsApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
@@ -314,11 +364,12 @@ import {
 import { fitNodesViewport, screenToWorld, wheelZoomScale, zoomViewportAt } from '../canvas/viewport'
 import {
   canvasDocuments,
+  canvasDocumentsError,
   canvasDocumentsStatus,
   ensureCanvasDocumentsLoaded,
   saveCanvasDocuments,
 } from '../canvas/store'
-import type { CanvasDocument, CanvasNodeData } from '../canvas/types'
+import type { CanvasConnection, CanvasDocument, CanvasNodeData } from '../canvas/types'
 import type { CreativeCatalogItem, UserAsset, WorkshopItem } from '../types'
 
 interface DragState {
@@ -368,6 +419,7 @@ const RESIZE_HANDLES = ['nw', 'ne', 'sw', 'se'] as const
 type ResizeHandle = (typeof RESIZE_HANDLES)[number]
 
 const route = useRoute()
+const router = useRouter()
 const surfaceRef = ref<HTMLDivElement | null>(null)
 const doc = ref<CanvasDocument | null>(null)
 const loading = ref(true)
@@ -384,6 +436,9 @@ let resizeState: ResizeState | null = null
 const connectState = ref<ConnectState | null>(null)
 const marqueeState = ref<MarqueeState | null>(null)
 const generatorNodeId = ref('')
+const generatorReferenceUrl = ref('')
+const generatorReferenceUrls = ref<string[]>([])
+const genOperation = ref<'image.generate' | 'image.edit'>('image.generate')
 const genPrompt = ref('')
 const genModel = ref('')
 const genSize = ref('')
@@ -410,6 +465,12 @@ const assistantModels = ref<CreativeCatalogItem[]>([])
 const assistantModel = ref('')
 const assistantLoadingModels = ref(false)
 const assistantHistory = ref<Array<{ role: 'user' | 'assistant'; content: string }>>([])
+const uploadInput = ref<HTMLInputElement | null>(null)
+const genRefInput = ref<HTMLInputElement | null>(null)
+const uploadingImage = ref(false)
+const uploadingReference = ref(false)
+const clipboardNodeCount = ref(0)
+let canvasClipboard: { nodes: CanvasNodeData[]; edges: CanvasConnection[]; pasteCount: number } | null = null
 let saveTimer: number | null = null
 let ready = false
 let lastSaved = ''
@@ -431,6 +492,17 @@ const filteredPrompts = computed(() => {
   return promptItems.value.filter((item) => !q || `${item.title}\n${item.description || ''}\n${item.category || ''}\n${(item.tags || []).join(' ')}`.toLowerCase().includes(q))
 })
 const backgroundLabel = computed(() => doc.value?.backgroundMode === 'lines' ? '网格' : doc.value?.backgroundMode === 'blank' ? '空白' : '点阵')
+const selectedActionNode = computed(() => selectedIds.value.length === 1
+  ? doc.value?.nodes.find((node) => node.id === selectedIds.value[0]) || null
+  : null)
+const selectedImageUrl = computed(() => selectedActionNode.value ? primaryImage(selectedActionNode.value) : '')
+const selectedImageDownloadName = computed(() => {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url) return 'canvas-image.png'
+  const match = url.split('?')[0].match(/\.([a-z0-9]+)$/i)
+  return `${(node.title || 'canvas-image').replace(/[\\/:*?"<>|]/g, '_')}.${match?.[1] || 'png'}`
+})
 const saveLabel = computed(() => {
   if (canvasDocumentsStatus.value === 'saving') return '正在保存…'
   if (canvasDocumentsStatus.value === 'error' || canvasDocumentsStatus.value === 'conflict') return '保存失败，点击重试'
@@ -509,6 +581,16 @@ const marqueeBox = computed<Record<string, string> | null>(() => {
   }
 })
 const generatorNode = computed(() => doc.value?.nodes.find((node) => node.id === generatorNodeId.value) || null)
+const generatorReferenceHint = computed(() => {
+  const node = generatorNode.value
+  if (!node) return ''
+  const count = generatorReferenceUrls.value.length
+  if (!count) return '可选：连接图片节点，或点「添加参考图」；最多 10 张'
+  const cap = count >= 10 ? '（已达上限，超出 10 张的部分不会使用）' : ''
+  return node.type === 'image'
+    ? `将使用当前图片${count > 1 ? `及 ${count - 1} 张连线参考图` : ''}编辑；结果会追加到本节点${cap}`
+    : `已找到 ${count} 张连线/上传参考图；生成结果会新建图片节点并连线${cap}`
+})
 const genCapabilities = computed(() => normalizeModelCapabilities(genModels.value.find((item) => item.model === genModel.value)?.capabilities))
 const genSizeOptions = computed(() => genCapabilities.value.size_options)
 const genCountOptions = computed(() => Array.from({ length: genCapabilities.value.max_n }, (_, index) => index + 1))
@@ -565,6 +647,74 @@ function primaryImage(node: CanvasNodeData): string {
   const images = node.metadata.images || []
   const primary = images.find((image) => image.id === node.metadata.primaryImageId) || images[0]
   return primary?.url || ''
+}
+function nodeImages(node: CanvasNodeData): Array<{ id: string; url: string; status?: string }> {
+  return (node.metadata.images || []).filter((image) => typeof image.url === 'string' && image.url)
+}
+function activeImageId(node: CanvasNodeData): string {
+  const images = nodeImages(node)
+  const primary = images.find((image) => image.id === node.metadata.primaryImageId) || images[0]
+  return primary?.id || ''
+}
+function setPrimaryImage(node: CanvasNodeData, imageId: string): void {
+  if (!doc.value || !nodeImages(node).some((image) => image.id === imageId)) return
+  remember()
+  node.metadata.primaryImageId = imageId
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+}
+function absoluteImageUrl(url: string): string {
+  try { return new URL(url, window.location.origin).href } catch { return url }
+}
+function referenceUrlsForNode(node: CanvasNodeData): string[] {
+  const current = doc.value
+  if (!current) return []
+  const urls: string[] = []
+  const add = (value: unknown) => {
+    const url = String(value || '').trim()
+    if (url && !urls.includes(url) && urls.length < 10) urls.push(url)
+  }
+  if (node.type === 'image') add(primaryImage(node))
+  const seen = new Set([node.id])
+  const queue = [node.id]
+  while (queue.length && urls.length < 10) {
+    const id = queue.shift() as string
+    for (const edge of current.connections) {
+      const otherId = edge.fromNodeId === id ? edge.toNodeId : edge.toNodeId === id ? edge.fromNodeId : ''
+      if (!otherId || seen.has(otherId)) continue
+      seen.add(otherId)
+      const other = current.nodes.find((item) => item.id === otherId)
+      if (!other) continue
+      if (other.type === 'image') {
+        for (const image of nodeImages(other)) add(image.url)
+      }
+      queue.push(other.id)
+      if (urls.length >= 10) break
+    }
+  }
+  for (const url of node.metadata.referenceUrls || []) add(url)
+  return urls
+}
+function promptForNode(node: CanvasNodeData): string {
+  if (node.type === 'text') return String(node.metadata.content || '')
+  const current = doc.value
+  if (current) {
+    const seen = new Set([node.id])
+    const queue = [node.id]
+    while (queue.length) {
+      const id = queue.shift() as string
+      for (const edge of current.connections) {
+        const otherId = edge.fromNodeId === id ? edge.toNodeId : edge.toNodeId === id ? edge.fromNodeId : ''
+        if (!otherId || seen.has(otherId)) continue
+        seen.add(otherId)
+        const other = current.nodes.find((item) => item.id === otherId)
+        if (!other) continue
+        if (other.type === 'text' && String(other.metadata.content || '').trim()) return String(other.metadata.content)
+        queue.push(other.id)
+      }
+    }
+  }
+  return String(node.metadata.prompt || '')
 }
 
 function takeSnapshot(): string {
@@ -796,10 +946,10 @@ function resetView(): void {
   selectedIds.value = []
   selectedEdgeId.value = ''
 }
-function addNode(type: 'text' | 'image', world?: { x: number; y: number }): void {
+function addNode(type: 'text' | 'image', world?: { x: number; y: number }): CanvasNodeData | null {
   const current = doc.value
   const surface = surfaceRef.value
-  if (!current) return
+  if (!current) return null
   remember()
   let point = world
   if (!point) {
@@ -823,6 +973,222 @@ function addNode(type: 'text' | 'image', world?: { x: number; y: number }): void
   selectedIds.value = [node.id]
   selectedEdgeId.value = ''
   sidebarOpen.value = false
+  return node
+}
+function openImagePicker(): void {
+  uploadInput.value?.click()
+}
+async function uploadOneImage(file: File, point?: { x: number; y: number }): Promise<CanvasNodeData | null> {
+  if (!file) return null
+  if (!/^image\//i.test(file.type) && !/\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
+    throw new Error('只支持 PNG、JPG、WebP、GIF 图片')
+  }
+  if (file.size > 50 * 1024 * 1024) throw new Error('图片超过 50MB 大小限制')
+  const form = new FormData()
+  form.append('image', file, file.name || 'upload.png')
+  const uploaded = await workshopApi.uploadImage(form)
+  if (!uploaded?.url) throw new Error('上传完成但没有返回图片地址')
+  const node = addNode('image', point)
+  if (!node) return null
+  const title = (file.name || '参考图').replace(/\.[^.]+$/, '').trim().slice(0, 24) || '参考图'
+  node.title = title
+  node.metadata.status = 'success'
+  node.metadata.images = [{
+    id: makeCanvasId('img'),
+    url: uploaded.url,
+    naturalWidth: Number(uploaded.width) || undefined,
+    naturalHeight: Number(uploaded.height) || undefined,
+  }]
+  node.metadata.primaryImageId = node.metadata.images[0].id
+  node.metadata.source = 'upload'
+  node.metadata.sourceName = file.name || ''
+  return node
+}
+async function uploadFiles(files: File[], point?: { x: number; y: number }): Promise<void> {
+  if (!files.length || uploadingImage.value) return
+  uploadingImage.value = true
+  let last: CanvasNodeData | null = null
+  let uploaded = 0
+  let failure = ''
+  for (const file of files.slice(0, 8)) {
+    try {
+      const node = await uploadOneImage(file, point)
+      if (node) { last = node; uploaded += 1 }
+    } catch (err) {
+      failure = errorMessage(err, '图片上传失败，请稍后重试')
+    }
+  }
+  uploadingImage.value = false
+  if (uploaded) {
+    toastSuccess(`已上传 ${uploaded} 张图片${uploaded > 1 ? '，可点节点上的「生成」继续编辑' : ''}`)
+    if (last) await openGenerator(last)
+  } else if (failure) {
+    toastError(failure)
+  }
+}
+function openGenRefPicker(): void {
+  genRefInput.value?.click()
+}
+async function uploadReferenceFile(file: File): Promise<string> {
+  const form = new FormData()
+  form.append('image', file, file.name || 'reference.png')
+  const uploaded = await workshopApi.uploadImage(form)
+  if (!uploaded?.url) throw new Error('参考图上传后没有返回图片地址')
+  return uploaded.url
+}
+async function addGeneratorReferences(files: File[]): Promise<void> {
+  const node = generatorNode.value
+  if (!node || !files.length || uploadingReference.value) return
+  const remaining = 10 - generatorReferenceUrls.value.length
+  if (remaining <= 0) {
+    toastError('最多支持 10 张参考图，请断开或移除多余参考图')
+    return
+  }
+  uploadingReference.value = true
+  let added = 0
+  let failure = ''
+  for (const file of files.slice(0, remaining)) {
+    try {
+      const url = await uploadReferenceFile(file)
+      remember()
+      node.metadata.referenceUrls = [...(node.metadata.referenceUrls || []), url]
+      added += 1
+    } catch (err) {
+      failure = errorMessage(err, '参考图上传失败，请稍后重试')
+    }
+  }
+  uploadingReference.value = false
+  if (files.length > remaining) toastError(`最多支持 10 张参考图，本次只添加前 ${remaining} 张`)
+  if (added) {
+    const draft = genPrompt.value
+    await openGenerator(node)
+    genPrompt.value = draft
+    toastSuccess(`已添加 ${added} 张参考图（${generatorReferenceUrls.value.length}/10）`)
+  } else if (failure) {
+    toastError(failure)
+  }
+}
+function onGenRefPick(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  void addGeneratorReferences(files)
+}
+function isUploadedReference(url: string): boolean {
+  return !!generatorNode.value?.metadata.referenceUrls?.includes(url)
+}
+function removeGeneratorReference(url: string): void {
+  const node = generatorNode.value
+  const refs = node?.metadata.referenceUrls || []
+  if (!node || !refs.includes(url)) return
+  remember()
+  node.metadata.referenceUrls = refs.filter((item) => item !== url)
+  const draft = genPrompt.value
+  void openGenerator(node).then(() => { genPrompt.value = draft })
+  toastSuccess('已移除上传的参考图')
+}
+function onUploadPick(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const files = Array.from(input.files || [])
+  input.value = ''
+  void uploadFiles(files)
+}
+function onDropFiles(event: DragEvent): void {
+  const files = Array.from(event.dataTransfer?.files || []).filter((file) => file.type.startsWith('image/'))
+  if (!files.length) return
+  const current = doc.value
+  const surface = surfaceRef.value
+  let point: { x: number; y: number } | undefined
+  if (current && surface) {
+    point = screenToWorld(event.clientX, event.clientY, surface.getBoundingClientRect(), current.viewport)
+  }
+  void uploadFiles(files, point)
+}
+function clipboardImageFiles(data: DataTransfer | null): File[] {
+  if (!data) return []
+  const files: File[] = []
+  for (const item of Array.from(data.items || [])) {
+    if (item.kind !== 'file') continue
+    const file = item.getAsFile()
+    if (file && file.type.startsWith('image/')) files.push(file)
+  }
+  if (!files.length) {
+    for (const file of Array.from(data.files || [])) {
+      if (file.type.startsWith('image/')) files.push(file)
+    }
+  }
+  return files
+}
+let lastPasteEventAt = 0
+function onPaste(event: ClipboardEvent): void {
+  lastPasteEventAt = Date.now()
+  const target = event.target as HTMLElement | null
+  if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
+  const files = clipboardImageFiles(event.clipboardData)
+  if (files.length) {
+    event.preventDefault()
+    void uploadFiles(files)
+    return
+  }
+  if (canvasClipboard?.nodes.length) {
+    event.preventDefault()
+    pasteCopied()
+  }
+}
+function copySelected(): void {
+  const current = doc.value
+  if (!current) return
+  const ids = new Set(selectedIds.value)
+  const nodes = current.nodes.filter((node) => ids.has(node.id))
+  if (!nodes.length) return
+  canvasClipboard = {
+    nodes: JSON.parse(JSON.stringify(nodes)) as CanvasNodeData[],
+    edges: current.connections
+      .filter((edge) => ids.has(edge.fromNodeId) && ids.has(edge.toNodeId))
+      .map((edge) => ({ ...edge })),
+    pasteCount: 0,
+  }
+  clipboardNodeCount.value = nodes.length
+  toastSuccess(`已复制 ${nodes.length} 个节点，按 Ctrl+V 粘贴`)
+}
+function pasteCopied(): void {
+  const current = doc.value
+  const clipboard = canvasClipboard
+  if (!current || !clipboard?.nodes.length) return
+  remember()
+  clipboard.pasteCount += 1
+  const offset = 36 * clipboard.pasteCount
+  const idMap = new Map<string, string>()
+  const nodes = clipboard.nodes.map((source) => {
+    const node = JSON.parse(JSON.stringify(source)) as CanvasNodeData
+    const nextId = makeCanvasId('node')
+    idMap.set(source.id, nextId)
+    node.id = nextId
+    node.position.x += offset
+    node.position.y += offset
+    if (node.metadata.images?.length) {
+      const imageMap = new Map<string, string>()
+      node.metadata.images = node.metadata.images.map((image) => {
+        const nextImageId = makeCanvasId('img')
+        imageMap.set(image.id, nextImageId)
+        return { ...image, id: nextImageId }
+      })
+      if (node.metadata.primaryImageId) {
+        node.metadata.primaryImageId = imageMap.get(node.metadata.primaryImageId) || node.metadata.images[0]?.id
+      }
+    }
+    return node
+  })
+  const edges = clipboard.edges.flatMap((edge) => {
+    const fromNodeId = idMap.get(edge.fromNodeId)
+    const toNodeId = idMap.get(edge.toNodeId)
+    return fromNodeId && toNodeId ? [{ id: makeCanvasId('edge'), fromNodeId, toNodeId }] : []
+  })
+  current.nodes.push(...nodes)
+  current.connections.push(...edges)
+  selectedIds.value = nodes.map((node) => node.id)
+  selectedEdgeId.value = ''
+  toastSuccess(`已粘贴 ${nodes.length} 个节点${edges.length ? ` + ${edges.length} 条连线` : ''}`)
 }
 function setSideTab(tab: 'nodes' | 'assets' | 'prompts'): void {
   sideTab.value = tab
@@ -974,20 +1340,34 @@ function focusNode(node: CanvasNodeData): void {
 
 function closeGenerator(): void {
   generatorNodeId.value = ''
+  generatorReferenceUrl.value = ''
+  generatorReferenceUrls.value = []
   genError.value = ''
+}
+async function openSelectedGenerator(): Promise<void> {
+  const node = selectedActionNode.value
+  if (node) await openGenerator(node)
+}
+function openSelectedExpand(): void {
+  const url = selectedImageUrl.value
+  if (!url) return
+  void router.push({ path: '/genbox/expand', query: { from: absoluteImageUrl(url) } })
 }
 async function openGenerator(node: CanvasNodeData): Promise<void> {
   assistantOpen.value = false
   generatorNodeId.value = node.id
   genError.value = ''
-  genPrompt.value = String(node.metadata.prompt || (node.type === 'text' ? node.metadata.content : '') || '')
+  generatorReferenceUrls.value = referenceUrlsForNode(node)
+  generatorReferenceUrl.value = generatorReferenceUrls.value[0] || ''
+  genOperation.value = generatorReferenceUrls.value.length ? 'image.edit' : 'image.generate'
+  genPrompt.value = promptForNode(node)
   genModels.value = []
   genLoadingModels.value = true
   try {
-    const items = await ensureCreativeCatalog('image.generate')
+    const items = await ensureCreativeCatalog(genOperation.value)
     genModels.value = items
     if (!items.length) {
-      genError.value = creativeCatalogEmptyMessage('image.generate')
+      genError.value = creativeCatalogEmptyMessage(genOperation.value)
       return
     }
     const selected = items.find((item) => item.model === node.metadata.model) || items[0]
@@ -1023,21 +1403,37 @@ async function generateForNode(): Promise<void> {
   genBusy.value = true
   genError.value = ''
   remember()
+  const referenceUrls = [...generatorReferenceUrls.value]
+  const referenceUrl = referenceUrls[0] || ''
+  const isEdit = referenceUrls.length > 0
   node.metadata.prompt = prompt
   node.metadata.model = genModel.value
   node.metadata.size = genSize.value
   node.metadata.quality = genQuality.value
   node.metadata.count = genCount.value
+  node.metadata.generationType = isEdit ? 'edit' : 'generation'
+  if (isEdit) node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
   node.metadata.status = 'loading'
   node.metadata.errorDetails = ''
   try {
-    const result = await workshopApi.generate({
-      prompt,
-      model: genModel.value,
-      n: genCount.value,
-      size: genSize.value || null,
-      quality: genQuality.value,
-    })
+    const result = isEdit
+      ? await workshopApi.editByUrl({
+          prompt,
+          model: genModel.value,
+          n: genCount.value,
+          size: genSize.value || null,
+          quality: genQuality.value,
+          image_url: referenceUrls.length > 1
+            ? referenceUrls.map(absoluteImageUrl)
+            : absoluteImageUrl(referenceUrl),
+        })
+      : await workshopApi.generate({
+          prompt,
+          model: genModel.value,
+          n: genCount.value,
+          size: genSize.value || null,
+          quality: genQuality.value,
+        })
     const urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!urls.length) throw new Error(result.message || '生成完成，但没有返回图片')
     const images = urls.map((url) => ({ id: makeCanvasId('img'), url }))
@@ -1050,6 +1446,8 @@ async function generateForNode(): Promise<void> {
         size: genSize.value,
         quality: genQuality.value,
         count: genCount.value,
+        generationType: isEdit ? 'edit' : 'generation',
+        references: isEdit ? referenceUrls.map((url) => ({ kind: 'image' as const, url })) : [],
         status: 'success',
         images,
         primaryImageId: images[0].id,
@@ -1061,11 +1459,22 @@ async function generateForNode(): Promise<void> {
       generatorNodeId.value = imageNode.id
       genPrompt.value = prompt
       toastSuccess(`已生成 ${images.length} 张图片并创建图片节点`)
+      void openGenerator(imageNode)
     } else {
-      node.metadata.images = images
+      if (isEdit) {
+        const previous = nodeImages(node).slice(-12)
+        node.metadata.images = [...previous, ...images]
+      } else {
+        node.metadata.images = images
+      }
       node.metadata.primaryImageId = images[0].id
       node.metadata.status = 'success'
-      toastSuccess(`已生成 ${images.length} 张图片`)
+      if (isEdit) {
+        const nextReferences = referenceUrlsForNode(node)
+        generatorReferenceUrls.value = nextReferences
+        generatorReferenceUrl.value = nextReferences[0] || images[0].url
+      }
+      toastSuccess(`已生成 ${images.length} 张图片${isEdit ? '，可在缩略图切换' : ''}`)
     }
   } catch (err) {
     node.metadata.status = 'error'
@@ -1192,9 +1601,10 @@ async function persist(): Promise<void> {
     const ok = await saveCanvasDocuments(next)
     if (ok) {
       current.updatedAt = now
-      lastSaved = JSON.stringify(current)
+      lastSaved = JSON.stringify(copy)
+      if (JSON.stringify(current) !== lastSaved) scheduleSave()
     } else {
-      toastError('画布保存失败，修改仍保留在本机')
+      toastError(canvasDocumentsError.value || '画布保存失败，修改仍保留在本机')
     }
   } finally {
     saving = false
@@ -1217,6 +1627,19 @@ function onKeyDown(event: KeyboardEvent): void {
   if (mod && event.key.toLowerCase() === 'y') {
     event.preventDefault()
     redo()
+    return
+  }
+  if (mod && event.key.toLowerCase() === 'c' && selectedIds.value.length) {
+    event.preventDefault()
+    copySelected()
+    return
+  }
+  if (mod && event.key.toLowerCase() === 'v' && canvasClipboard?.nodes.length) {
+    // Let the browser paste event run first: if the system clipboard holds an
+    // image it uploads that; otherwise fall back to the internal node copy.
+    window.setTimeout(() => {
+      if (Date.now() - lastPasteEventAt > 50) pasteCopied()
+    }, 80)
     return
   }
   if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -1261,6 +1684,7 @@ function onBeforeUnmount(): void {
   window.removeEventListener('pointerup', onPointerEnd)
   window.removeEventListener('pointercancel', onPointerEnd)
   window.removeEventListener('keydown', onKeyDown)
+  window.removeEventListener('paste', onPaste)
   document.removeEventListener('visibilitychange', onVisibility)
   if (saveTimer !== null) void persist()
 }
@@ -1276,6 +1700,7 @@ onMounted(() => {
   window.addEventListener('pointerup', onPointerEnd)
   window.addEventListener('pointercancel', onPointerEnd)
   window.addEventListener('keydown', onKeyDown)
+  window.addEventListener('paste', onPaste)
   document.addEventListener('visibilitychange', onVisibility)
   void loadDoc()
 })
@@ -1315,6 +1740,7 @@ onMounted(() => {
 .up-cwork__stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .up-cwork__topbar { position: absolute; top: 12px; left: 12px; right: 12px; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
 .up-cwork__top-left, .up-cwork__top-right { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .06); pointer-events: auto; backdrop-filter: blur(10px); }
+.up-cwork__selectedbar { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 5px; overflow-x: auto; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card) / .93); box-shadow: 0 4px 18px hsl(var(--foreground) / .06); pointer-events: auto; backdrop-filter: blur(10px); }
 .up-cwork__top-left { min-width: 0; }
 .up-cwork__menubtn { display: none; width: 34px; height: 34px; }
 .up-cwork__doctitle { min-width: 80px; flex: 1; max-width: 320px; height: 32px; padding: 0 8px; border: 1px solid transparent; border-radius: 6px; background: transparent; color: hsl(var(--foreground)); font-size: 13px; font-weight: 600; }
@@ -1344,13 +1770,19 @@ onMounted(() => {
 .up-cwork__genbtn:hover { background: hsl(var(--primary) / .15); }
 .up-cwork__nodebody { flex: 1; min-height: 0; overflow: hidden; }
 .up-cwork__text { display: block; width: 100%; height: 100%; min-height: 100px; box-sizing: border-box; resize: none; padding: 12px; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 14px; line-height: 1.65; user-select: text; }
-.up-cwork__imagebody { position: relative; display: flex; align-items: center; justify-content: center; background: hsl(var(--muted) / .35); }
-.up-cwork__imagebody > img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.up-cwork__imageplaceholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: hsl(var(--muted-foreground)); text-align: center; }
+.up-cwork__imagebody { position: relative; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; background: hsl(var(--muted) / .35); }
+.up-cwork__imageview { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.up-cwork__imageview > img { display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%; object-fit: contain; }
+.up-cwork__imageplaceholder { display: flex; flex: 1; width: 100%; min-height: 0; flex-direction: column; align-items: center; justify-content: center; gap: 5px; padding: 8px; box-sizing: border-box; color: hsl(var(--muted-foreground)); text-align: center; }
 .up-cwork__imageplaceholder > span { font-size: 28px; opacity: .55; }
 .up-cwork__imageplaceholder p { margin: 0; font-size: 12px; font-weight: 600; }
 .up-cwork__imageplaceholder small { font-size: 10px; }
-.up-cwork__prompt { position: absolute; left: 0; right: 0; bottom: 0; max-height: 40%; margin: 0; overflow: hidden; padding: 6px 9px; background: hsl(var(--background) / .84); color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-cwork__prompt { flex: none; width: 100%; max-height: 38px; margin: 0; overflow: hidden; padding: 4px 9px; box-sizing: border-box; border-top: 1px solid hsl(var(--border)); background: hsl(var(--background) / .84); color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-cwork__imagethumbs { flex: none; display: flex; gap: 4px; padding: 5px 7px; overflow-x: auto; border-top: 1px solid hsl(var(--border)); background: hsl(var(--background) / .7); }
+.up-cwork__imagethumb { position: relative; flex: none; width: 34px; height: 34px; padding: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--muted)); cursor: pointer; }
+.up-cwork__imagethumb.is-active { border-color: hsl(var(--primary)); box-shadow: 0 0 0 1px hsl(var(--primary)); }
+.up-cwork__imagethumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.up-cwork__imagethumb span { position: absolute; right: 1px; bottom: 1px; min-width: 13px; padding: 0 2px; border-radius: 3px; background: hsl(0 0% 0% / .66); color: #fff; font-size: 8px; line-height: 13px; text-align: center; }
 .up-cwork__nodeplaceholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: hsl(var(--muted-foreground)); font-size: 26px; }
 .up-cwork__nodeplaceholder small { font-size: 10px; }
 .up-cwork__port { position: absolute; top: 50%; z-index: 3; width: 16px; height: 16px; box-sizing: border-box; border: 2px solid hsl(var(--primary) / .8); border-radius: 50%; background: hsl(var(--card)); opacity: 0; transform: translateY(-50%); transition: opacity .14s ease, transform .14s ease; cursor: crosshair; touch-action: none; }
@@ -1387,6 +1819,22 @@ onMounted(() => {
 .up-cwork__genactions small { color: hsl(var(--muted-foreground)); font-size: 9px; line-height: 1.4; }
 .up-cwork__genhint { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.5; }
 .up-cwork__generror { margin: 0; padding: 6px 8px; border-radius: 5px; background: hsl(var(--destructive) / .08); color: hsl(var(--destructive)); font-size: 11px; line-height: 1.4; }
+.up-cwork__genrefs { display: flex; flex-direction: column; gap: 5px; }
+.up-cwork__genrefshead { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.up-cwork__genrefshead strong { flex: none; font-size: 11px; }
+.up-cwork__genrefshead small { flex: 1; color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; text-align: right; }
+.up-cwork__genrefgrid { display: flex; flex-wrap: wrap; gap: 5px; }
+.up-cwork__genrefthumb { position: relative; width: 44px; height: 44px; flex: none; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(var(--muted)); }
+.up-cwork__genrefthumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.up-cwork__genrefthumb button { position: absolute; right: 1px; top: 1px; width: 17px; height: 17px; padding: 0; border: 0; border-radius: 50%; background: hsl(0 0% 0% / .7); color: #fff; font-size: 12px; line-height: 17px; cursor: pointer; }
+.up-cwork__genrefadd { display: flex; flex: 1; min-width: 82px; min-height: 44px; align-items: center; justify-content: center; gap: 4px; padding: 4px 7px; border: 1px dashed hsl(var(--border)); border-radius: 6px; background: hsl(var(--background)); color: hsl(var(--muted-foreground)); font: inherit; font-size: 10px; cursor: pointer; }
+.up-cwork__genrefadd span { color: hsl(var(--primary)); font-size: 16px; line-height: 1; }
+.up-cwork__genrefadd:disabled { cursor: not-allowed; opacity: .6; }
+.up-cwork__genref { display: flex; align-items: center; gap: 8px; padding: 6px; border: 1px solid hsl(var(--primary) / .25); border-radius: 7px; background: hsl(var(--primary) / .05); }
+.up-cwork__genref img { display: block; flex: none; width: 64px; height: 52px; object-fit: contain; border-radius: 4px; background: hsl(var(--muted) / .6); }
+.up-cwork__genref div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.up-cwork__genref strong { font-size: 11px; }
+.up-cwork__genref small { color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; }
 .up-cwork__assistmodel { flex: 1; min-width: 0; height: 30px; padding: 0 5px; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 11px; }
 .up-cwork__assistreply { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--muted) / .28); }
 .up-cwork__assistreply p { margin: 0; white-space: pre-wrap; color: hsl(var(--foreground)); font-size: 11px; line-height: 1.55; }
@@ -1394,6 +1842,7 @@ onMounted(() => {
 .up-cwork__assistreply .up-btn { align-self: flex-start; min-height: 30px; }
 .up-cwork__dock { position: absolute; left: 50%; bottom: 18px; z-index: 4; display: flex; align-items: center; justify-content: center; gap: 5px; max-width: calc(100% - 24px); padding: 6px; overflow-x: auto; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card) / .93); box-shadow: 0 8px 28px hsl(var(--foreground) / .11); transform: translateX(-50%); backdrop-filter: blur(12px); }
 .up-cwork__docksep { width: 1px; height: 22px; flex: none; background: hsl(var(--border)); }
+.up-cwork__file { display: none; }
 .up-cwork__state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: hsl(var(--muted-foreground)); }
 .up-cwork__scrim { display: none; }
 @media (max-width: 900px) {
@@ -1404,7 +1853,9 @@ onMounted(() => {
   .up-cwork__scrim { display: block; position: absolute; inset: 0; z-index: 3; background: hsl(0 0% 0% / .34); }
   .up-cwork__topbar { top: 8px; left: 8px; right: 8px; }
   .up-cwork__top-right { display: none; }
-  .up-cwork__zoom { top: 64px; right: 8px; max-width: calc(100% - 16px); }
+  .up-cwork__topbar { flex-wrap: wrap; }
+  .up-cwork__selectedbar { order: 3; flex-basis: 100%; max-width: 100%; }
+  .up-cwork__zoom { top: 108px; right: 8px; max-width: calc(100% - 16px); }
   .up-cwork__zoom input[type="range"] { width: 72px; }
   .up-cwork__minimap { display: none; }
   .up-cwork__gen { top: auto; right: 8px; bottom: 68px; left: 8px; width: auto; max-height: 58%; }

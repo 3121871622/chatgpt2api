@@ -29,7 +29,7 @@ from services.user_workshop_service import (
     user_workshop_service,
 )
 from utils.log import logger
-from utils.image_tokens import image_mime_type
+from utils.image_tokens import image_mime_type, image_size_from_bytes
 
 
 class WorkshopItemPayload(BaseModel):
@@ -278,6 +278,58 @@ def _run_user_upscale(
             "source_height": source_height,
             "charged": 0,
         },
+    }
+
+
+def _run_user_upload(
+    *,
+    owner_uid: str,
+    image_data: bytes,
+    filename: str,
+    base_url: str,
+) -> dict[str, Any]:
+    """Persist a canvas-uploaded image and return a local URL.
+
+    Validates the actual image bytes (not the browser MIME/extension) before
+    storage and adds the image to the owner's asset library.  Used for canvas
+    reference upload, clipboard paste, and image-edit source images.
+    """
+    magic_ok = image_data.startswith((
+        b"\x89PNG\r\n\x1a\n",
+        b"\xff\xd8\xff",
+        b"GIF87a",
+        b"GIF89a",
+    )) or (len(image_data) >= 12 and image_data[:4] == b"RIFF" and image_data[8:12] == b"WEBP")
+    if not magic_ok:
+        raise ValueError("仅支持 PNG、JPG、WebP、GIF 图片")
+    size = image_size_from_bytes(image_data)
+    if not size or size[0] <= 0 or size[1] <= 0:
+        raise ValueError("不是有效的图片文件")
+    stored = image_storage_service.save(image_data, base_url)
+    mime = image_mime_type(image_data)
+    try:
+        user_asset_service.capture_generated_result(
+            owner_uid,
+            [stored.url],
+            call_id="",
+            model="",
+            prompt=f"画布上传 · {(filename or '图片')[:160]}",
+            source="canvas_upload",
+            allowed_origins=(base_url,) if base_url else None,
+        )
+    except Exception as exc:
+        logger.warning({
+            "event": "user_upload_asset_capture_failed",
+            "owner": owner_uid,
+            "error_type": type(exc).__name__,
+            "error": str(exc)[:300],
+        })
+    return {
+        "created": 1,
+        "url": stored.url,
+        "width": size[0],
+        "height": size[1],
+        "mime_type": mime,
     }
 
 
@@ -674,6 +726,48 @@ def create_router() -> APIRouter:
                 "error": str(exc)[:300],
             })
             raise HTTPException(status_code=500, detail={"error": "超分保存失败，请稍后重试"}) from exc
+
+    @router.post("/api/user/workshop/upload")
+    async def user_workshop_upload(
+        request: Request,
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        """Upload one canvas reference image (multipart only, owner-bound).
+
+        It creates no LoggedCall and charges no wallet: the bytes are stored
+        locally and later used as the source of an explicit image edit call.
+        """
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "multipart/form-data":
+            raise HTTPException(status_code=400, detail={"error": "仅支持 multipart 图片上传"})
+        form = await request.form()
+        source = form.get("image")
+        if not isinstance(source, UploadFile):
+            raise HTTPException(status_code=400, detail={"error": "请上传一张图片文件"})
+        images = await read_image_sources([source])
+        image_data, filename, _uploaded_mime = images[0]
+        base_url = resolve_image_base_url(request)
+        try:
+            return await run_in_threadpool(
+                _run_user_upload,
+                owner_uid=uid,
+                image_data=image_data,
+                filename=filename,
+                base_url=base_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        except Exception as exc:
+            logger.warning({
+                "event": "user_upload_route_failed",
+                "owner": uid,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:300],
+            })
+            raise HTTPException(status_code=500, detail={"error": "图片上传保存失败，请稍后重试"}) from exc
 
     @router.post("/api/user/workshop/tasks")
     async def user_workshop_task_create(

@@ -370,7 +370,7 @@ export const workshopApi = {
       data,
       timeout: 240_000,
     }),
-  editByUrl: (data: { prompt: string; model: string; n: number; size?: string | null; quality: string; image_url: string }) =>
+  editByUrl: (data: { prompt: string; model: string; n: number; size?: string | null; quality: string; image_url: string | string[] }) =>
     request<WorkshopGenerateResult>({
       url: '/api/user/workshop/edit',
       method: 'POST',
@@ -384,6 +384,13 @@ export const workshopApi = {
       params: { factor },
       data,
       timeout: 240_000,
+    }),
+  uploadImage: (data: FormData) =>
+    request<{ url: string; width: number; height: number; mime_type: string }>({
+      url: '/api/user/workshop/upload',
+      method: 'POST',
+      data,
+      timeout: 120_000,
     }),
   assistant: (data: { message: string; model: string; history: { role: 'user' | 'assistant'; content: string }[] }) =>
     request<WorkshopAssistantReply>({
@@ -673,12 +680,14 @@ export const creativeStateApi = {
     request<CreativeStatePayload>({
       url: `/api/user/creative/state/${namespace}`,
       method: 'GET',
+      timeout: 120_000,
     }),
   put: (namespace: CreativeStateNamespace, state: unknown, baseRevision?: number | null) =>
     request<CreativeStateSaveResult>({
       url: `/api/user/creative/state/${namespace}`,
       method: 'PUT',
       data: baseRevision === undefined ? { state } : { state, base_revision: baseRevision },
+      timeout: 120_000,
     }),
   delete: (namespace: CreativeStateNamespace) =>
     request<CreativeStateDeleteResult>({

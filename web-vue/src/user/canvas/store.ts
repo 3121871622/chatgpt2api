@@ -1,5 +1,5 @@
 import { ref } from 'vue'
-import { creativeStateApi, errorMessage } from '../api'
+import { creativeStateApi, errorMessage, errorStatus } from '../api'
 import { readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { useUserAuthStore } from '../stores/auth'
 import { normalizeCanvasDocumentsState, migrateLegacyCanvasData } from './document'
@@ -127,17 +127,35 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
   canvasDocumentsSaving.value = true
   canvasDocumentsStatus.value = 'saving'
   canvasDocumentsMessage.value = '正在保存…'
+  let lastError: unknown = null
   try {
-    const response = await creativeStateApi.put('canvas_documents', { version: 1, projects: next }, canvasDocumentsRevision.value ?? undefined)
-    canvasDocumentsRevision.value = Number(response.revision) || canvasDocumentsRevision.value
-    canvasDocumentsStatus.value = 'saved'
-    canvasDocumentsMessage.value = '已保存'
-    canvasDocumentsError.value = ''
-    writeLocalDocs(uid, next)
-    return true
-  } catch (err) {
+    // Retry transient failures; on a 409 revision conflict retry as an
+    // explicit last-write-wins save of the user's current canvas so their
+    // in-progress edits are not stuck unsaved behind a stale revision.
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await creativeStateApi.put(
+          'canvas_documents',
+          { version: 1, projects: next },
+          attempt === 0 ? canvasDocumentsRevision.value ?? undefined : undefined,
+        )
+        canvasDocumentsRevision.value = Number(response.revision) || canvasDocumentsRevision.value
+        canvasDocumentsStatus.value = 'saved'
+        canvasDocumentsMessage.value = '已保存'
+        canvasDocumentsError.value = ''
+        writeLocalDocs(uid, next)
+        return true
+      } catch (err) {
+        lastError = err
+        const status = errorStatus(err)
+        const retryable = status === 409 || status === 0 || status === 408 || status === 429 || status >= 500
+        if (!retryable || attempt >= 2) break
+        if (status === 409) canvasDocumentsMessage.value = '云端版本已更新，正在重新保存当前画布…'
+        await new Promise((resolve) => window.setTimeout(resolve, 200 * (attempt + 1)))
+      }
+    }
     canvasDocumentsStatus.value = 'error'
-    canvasDocumentsError.value = errorMessage(err, '保存失败，本机修改已保留')
+    canvasDocumentsError.value = errorMessage(lastError, '保存失败，本机修改已保留')
     canvasDocumentsMessage.value = canvasDocumentsError.value
     writeLocalDocs(uid, next)
     return false
