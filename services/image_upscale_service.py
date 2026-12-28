@@ -44,6 +44,13 @@ _UPSTREAM_SIZES: tuple[str, ...] = (
     "1536x1024",
 )
 
+_USER_UPSCALE_FACTORS = (2, 4)
+_USER_UPSCALE_MIMES = {"image/png", "image/jpeg", "image/webp"}
+
+
+class ImageUpscaleError(ValueError):
+    """User-facing validation failure for the explicit local upscale action."""
+
 
 def _is_k_alias(value: object) -> bool:
     return str(value or "").strip().lower() in _K_ALIASES
@@ -265,3 +272,64 @@ def upscale_image_if_needed(image_data: bytes, requested_size: object) -> bytes:
                 "error": diagnostic_excerpt(exc, 500),
             })
             return image_data
+
+
+def upscale_to_factor(image_data: bytes, factor: int = 2) -> tuple[bytes, tuple[int, int]]:
+    """Explicit local 2×/4× upscale for the GenBox "超分" action.
+
+    Unlike ``upscale_image_if_needed`` this never silently returns the source
+    when a requested upscale fails.  It accepts only image bytes (the API
+    route rejects URLs before calling it) and raises a safe Chinese error for
+    bad factor / type / oversized output.  The same concurrency semaphore and
+    sharp-preferring Pillow fallback protect the generation pipeline.
+    """
+    if factor not in _USER_UPSCALE_FACTORS:
+        raise ImageUpscaleError("仅支持 2× 或 4× 超分")
+    if not image_data:
+        raise ImageUpscaleError("图片为空")
+    mime = image_mime_type(image_data)
+    if mime not in _USER_UPSCALE_MIMES:
+        raise ImageUpscaleError("仅支持 PNG、JPG、WebP 图片")
+    source = _oriented_size(image_data)
+    if not source or source[0] <= 0 or source[1] <= 0:
+        raise ImageUpscaleError("无法识别图片尺寸")
+    target = (source[0] * factor, source[1] * factor)
+    if max(target) > _MAX_TARGET_DIMENSION:
+        raise ImageUpscaleError("超分后长边超过 8192px，请选择更小倍数")
+    engine = config.image_upscale_engine
+    try:
+        with _UPSCALE_SLOTS:
+            if engine == "sharp_lanczos3":
+                try:
+                    result = _sharp_lanczos3(image_data, target, "fill")
+                except Exception as exc:
+                    logger.warning({
+                        "event": "user_upscale_sharp_fallback",
+                        "source_size": list(source),
+                        "target_size": list(target),
+                        "error": diagnostic_excerpt(exc, 500),
+                    })
+                    result = _pillow_lanczos(image_data, target, "fill")
+                    engine = "pillow_lanczos"
+            else:
+                result = _pillow_lanczos(image_data, target, "fill")
+    except Exception as exc:
+        logger.warning({
+            "event": "user_upscale_failed",
+            "source_size": list(source),
+            "target_size": list(target),
+            "error": diagnostic_excerpt(exc, 500),
+        })
+        raise ImageUpscaleError("超分失败，请稍后重试") from exc
+    actual = _oriented_size(result)
+    if actual != target:
+        raise ImageUpscaleError("超分结果尺寸与目标不一致")
+    logger.info({
+        "event": "user_upscale_done",
+        "engine": engine,
+        "source_size": list(source),
+        "target_size": list(target),
+        "source_bytes": len(image_data),
+        "result_bytes": len(result),
+    })
+    return result, target

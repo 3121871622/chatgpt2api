@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.41] 2026-12-28 19:30 — GenBox B1 第一批：本地 2×/4× 超分
+
+- 新增公开 `image_upscale_service.upscale_to_factor(image_data, factor)`：显式 2×/4×，仅 PNG/JPG/WebP，输出长边上限 8192；复用 sharp→Pillow 回退与 `_UPSCALE_SLOTS` 并发限流；失败抛 `ImageUpscaleError`，**不再静默返回1×原图**。旧 `upscale_image_if_needed` 语义未动。
+- 新增 `POST /api/user/workshop/upscale?factor=2|4`（`require_portal_user`，自动CSRF）：**只接受单张 multipart 文件上传**，拒绝 JSON/image_url/data URL/多文件（避免任意URL抓取）；本地处理，不写 LoggedCall、不扣额度/钱包；输出保存 image_storage，并 best-effort 存入用户资产（source=upscale）。
+- GenBox 对比结果图新增「超分」入口：AppDialog 2×/4× 选择、预览、错误、结果尺寸/打开原图/继续超分；明确「本地超分，不调用模型，不扣额度、不写调用/计费记录」。`workshopApi.upscale` 前端封装。
+- 验证：`tsc --noEmit`、`npm run build` 通过；`pytest tests/test_image_upscale.py` 18 passed（含新2×/4×、bad factor/GIF、>8192拒绝），`tests/test_user_workshop.py + tests/test_image_upscale.py` 24 passed。线上API：64×48 PNG→2× `200`，`data[0]=128×96`（已取回 bitmap 验证128×96）；`factor=3` 400「仅支持2×/4×」；JSON image_url 400「仅支持本地上传」；无CSRF 403；billing summary 前后余额0不变（无扣费/无LoggedCall）；资产表出现 source=upscale 的 `/images/...png`（128×96）。真实浏览器：种子对比结果卡→「超分」按钮→AppDialog 2×/4×→开始超分→`256×192 px · 已存入媒体库`，0 JS异常/0 console error，截图 `migration_20261220/verify_241_upscale_ui.png`。上线 `qingmeng-gpt:2.8.41`（digest `sha256:f624b6c3878f64d71b626547a7338213c8451be286e3b77819ba5c92967f1e9d`，DB快照 `/root/qingmeng_before_321.sql.gz` 125,579,104B，备份 tag `qingmeng/qingmeng-gpt:2.8.41-pre-210-20261228-110609`）。
+
 ## [2.8.40] 2026-12-28 18:30 — 用户调用日志 + 当日营收（总日志不变）
 
 - 新增 `services/user_call_log_service.py`：按 `call_id` 把用户域 call log 与持久化 `portal_user_billing_records` 关联，返回每条调用的 `billing{amount_cents,unit,quantity,unit_price_cents,billing_status,description}`；并汇总 `billing_users/billed_calls/free_calls/refund_events/gross_consumption_cents/refund_cents/net_revenue_cents/recharge_paid_cents`（退款按负向计费金额；充值只取 paid 单）。`cost_cents`/`gross_profit_cents` 保持 null，不把未采集成本当0。

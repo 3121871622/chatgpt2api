@@ -377,6 +377,14 @@ export const workshopApi = {
       data,
       timeout: 240_000,
     }),
+  upscale: (data: FormData, factor: 2 | 4) =>
+    request<WorkshopGenerateResult>({
+      url: '/api/user/workshop/upscale',
+      method: 'POST',
+      params: { factor },
+      data,
+      timeout: 240_000,
+    }),
   assistant: (data: { message: string; model: string; history: { role: 'user' | 'assistant'; content: string }[] }) =>
     request<WorkshopAssistantReply>({
       url: '/api/user/workshop/assistant',

@@ -106,7 +106,7 @@
           <div v-if="run.status === 'running'" class="up-genboxcard__wait"><UiIcon name="loader" :size="20" /><span>生成中…</span></div>
           <div v-else-if="run.status === 'error'" class="up-genboxcard__error">{{ run.error }}</div>
           <div v-else class="up-genboxcard__images">
-            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a><RouterLink :to="{ path: '/genbox/edit', query: { from: url } }" class="up-link">去改图</RouterLink></figcaption></figure>
+            <figure v-for="(url, index) in run.images" :key="url"><img :src="url" :alt="`${run.model} 结果 ${index + 1}`" loading="lazy" /><figcaption><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">原图</a><RouterLink :to="{ path: '/genbox/edit', query: { from: url } }" class="up-link">去改图</RouterLink><button type="button" class="up-link" @click="openUpscale(url)">超分</button></figcaption></figure>
           </div>
           <footer class="up-genboxcard__foot">
             <span class="up-field__hint">{{ run.status === 'done' ? `用时 ${(run.ms / 1000).toFixed(1)}s` : run.status === 'running' ? '等待结果' : '本次失败' }}</span>
@@ -118,11 +118,37 @@
         </article>
       </div>
     </section>
+
+    <AppDialog :open="upscaleOpen" title="图片超分" eyebrow="GENBOX · LOCAL UPSCALE" width="500px" :closable="!upscaleBusy" @close="closeUpscale">
+      <div class="up-genbox__upscale">
+        <p class="up-field__hint">本地超分，不调用模型，不扣额度、不写调用/计费记录。</p>
+        <div v-if="upscaleSource" class="up-genbox__upscaleimg"><img :src="upscaleSource" alt="超分来源图" /></div>
+        <fieldset class="up-genbox__upscalefield">
+          <legend class="up-label">放大倍数</legend>
+          <label><input v-model.number="upscaleFactor" type="radio" :value="2" :disabled="upscaleBusy" /> 2×（长边 ×2）</label>
+          <label><input v-model.number="upscaleFactor" type="radio" :value="4" :disabled="upscaleBusy" /> 4×（长边 ×4，长边上限 8192px）</label>
+        </fieldset>
+        <div v-if="upscaleError" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ upscaleError }}</div></div>
+        <div v-if="upscaleResult" class="up-genbox__upscaleresult">
+          <img :src="upscaleResult.url" alt="超分结果" />
+          <p class="up-field__hint">{{ upscaleResult.width }} × {{ upscaleResult.height }} px · 已存入媒体库</p>
+          <a :href="upscaleResult.url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a>
+          <button type="button" class="up-link" @click="useUpscaleResultAsSource">继续超分这张</button>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="up-btn" :disabled="upscaleBusy" @click="closeUpscale">取消</button>
+        <button type="button" class="up-btn up-btn--primary" :disabled="upscaleBusy || !upscaleSource" @click="runUpscale">
+          <UiIcon :name="upscaleBusy ? 'loader' : 'sparkles'" :size="15" />{{ upscaleBusy ? '正在超分…' : '开始超分' }}
+        </button>
+      </template>
+    </AppDialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import AppDialog from '../components/AppDialog.vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
 import ProviderIcon from '../components/ProviderIcon.vue'
@@ -149,6 +175,12 @@ const assistBusy = ref(false)
 const selected = ref<string[]>([])
 const error = ref('')
 const runs = ref<CompareRun[]>([])
+const upscaleOpen = ref(false)
+const upscaleSource = ref('')
+const upscaleFactor = ref<2 | 4>(2)
+const upscaleBusy = ref(false)
+const upscaleError = ref('')
+const upscaleResult = ref<{ url: string; width: number; height: number } | null>(null)
 const auth = useUserAuthStore()
 const running = computed(() => runs.value.some((run) => run.status === 'running'))
 const {
@@ -375,6 +407,52 @@ async function enhancePrompt(): Promise<void> {
   finally { assistBusy.value = false }
 }
 
+function openUpscale(url: string): void {
+  if (!url) return
+  upscaleSource.value = url
+  upscaleFactor.value = 2
+  upscaleError.value = ''
+  upscaleResult.value = null
+  upscaleOpen.value = true
+}
+function closeUpscale(): void {
+  if (!upscaleBusy.value) upscaleOpen.value = false
+}
+function useUpscaleResultAsSource(): void {
+  if (!upscaleResult.value || upscaleBusy.value) return
+  upscaleSource.value = upscaleResult.value.url
+  upscaleResult.value = null
+  upscaleError.value = ''
+}
+async function runUpscale(): Promise<void> {
+  if (upscaleBusy.value || !upscaleSource.value) return
+  upscaleBusy.value = true
+  upscaleError.value = ''
+  upscaleResult.value = null
+  try {
+    const response = await fetch(upscaleSource.value, { credentials: 'include' })
+    if (!response.ok) throw new Error('无法读取当前图片，请先在媒体库中确认该图片仍可访问')
+    const blob = await response.blob()
+    if (!blob.type.startsWith('image/')) throw new Error('当前地址不是可读取的图片文件')
+    const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : 'png'
+    const form = new FormData()
+    form.append('image', new File([blob], `genbox-upscale.${extension}`, { type: blob.type }))
+    const result = await workshopApi.upscale(form, upscaleFactor.value)
+    const item = result.data?.[0]
+    if (!item?.url) throw new Error('超分结果缺少图片地址')
+    upscaleResult.value = {
+      url: item.url,
+      width: Number(item.width) || 0,
+      height: Number(item.height) || 0,
+    }
+    toastSuccess('超分完成，已存入媒体库')
+  } catch (err) {
+    upscaleError.value = errorMessage(err, '超分失败，请稍后重试')
+  } finally {
+    upscaleBusy.value = false
+  }
+}
+
 restoreRuns()
 watch(runs, persistRuns, { deep: true, immediate: true })
 onBeforeUnmount(() => { cancelWorkshopTaskPolls() })
@@ -431,5 +509,15 @@ onBeforeUnmount(() => { cancelWorkshopTaskPolls() })
 .up-genboxcard__images figcaption { margin-top: 2px; font-size: 11px; text-align: right; }
 .up-genboxcard__foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .up-genboxcard__actions { display: flex; gap: 5px; flex-wrap: wrap; justify-content: flex-end; }
+.up-genbox__upscale { display: flex; flex-direction: column; gap: 10px; }
+.up-genbox__upscaleimg { display: flex; justify-content: center; padding: 8px; border-radius: 8px; background: hsl(var(--muted) / .4); }
+.up-genbox__upscaleimg img { display: block; width: auto; max-width: 100%; max-height: 290px; object-fit: contain; border-radius: 5px; }
+.up-genbox__upscalefield { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 0; padding: 9px 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; }
+.up-genbox__upscalefield legend { padding: 0 4px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-genbox__upscalefield label { display: flex; align-items: center; gap: 5px; font-size: 12px; }
+.up-genbox__upscaleresult { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; padding: 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); }
+.up-genbox__upscaleresult img { display: block; max-width: 100%; max-height: 260px; object-fit: contain; border-radius: 5px; }
+.up-genboxcard__images figcaption .up-link { margin-left: 6px; }
+.up-genboxcard__images figcaption button.up-link { border: 0; background: transparent; padding: 0; font: inherit; cursor: pointer; }
 @media (max-width: 640px) { .up-genbox__advgrid { grid-template-columns: 1fr; } .up-genbox__foot { align-items: flex-start; flex-direction: column; } }
 </style>

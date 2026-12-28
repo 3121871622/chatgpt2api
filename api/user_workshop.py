@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.datastructures import UploadFile
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
 from api.support import require_admin, resolve_image_base_url
@@ -18,6 +19,8 @@ from services.content_filter import check_request
 from services.creative_catalog_service import CHAT_COMPLETE, IMAGE_EDIT, IMAGE_GENERATE
 from services.creative_invocation_service import creative_invocation_service
 from services.creative_task_service import CreativeTaskError, creative_task_service
+from services.image_storage_service import image_storage_service
+from services.image_upscale_service import ImageUpscaleError, upscale_to_factor
 from services.log_service import LoggedCall
 from services.user_asset_service import user_asset_service
 from services.user_portal_service import require_portal_user
@@ -26,6 +29,7 @@ from services.user_workshop_service import (
     user_workshop_service,
 )
 from utils.log import logger
+from utils.image_tokens import image_mime_type
 
 
 class WorkshopItemPayload(BaseModel):
@@ -223,6 +227,58 @@ def _local_workshop_asset_urls(result: object, base_url: str | None) -> list[str
             seen.add(candidate)
             accepted.append(candidate)
     return accepted
+
+
+def _run_user_upscale(
+    *,
+    owner_uid: str,
+    image_data: bytes,
+    factor: int,
+    base_url: str,
+) -> dict[str, Any]:
+    """Run the explicit local upscale and persist its output as a user asset.
+
+    No LoggedCall / wallet charge is created: this is local Pillow/Sharp
+    processing, not a model call.  The source bytes are supplied by the route
+    (uploads only), so arbitrary server-side URL fetches are impossible here.
+    """
+    upscaled, target = upscale_to_factor(image_data, factor)
+    stored = image_storage_service.save(upscaled, base_url)
+    source_width = target[0] // factor
+    source_height = target[1] // factor
+    try:
+        user_asset_service.capture_generated_result(
+            owner_uid,
+            [stored.url],
+            call_id="",
+            model="",
+            prompt=f"本地 {factor}× 超分 · 原图 {source_width}×{source_height}",
+            source="upscale",
+            allowed_origins=(base_url,) if base_url else None,
+        )
+    except Exception as exc:  # asset entry must never break the upscale response
+        logger.warning({
+            "event": "user_upscale_asset_capture_failed",
+            "owner": owner_uid,
+            "error_type": type(exc).__name__,
+            "error": str(exc)[:300],
+        })
+    return {
+        "created": 1,
+        "data": [{
+            "url": stored.url,
+            "width": target[0],
+            "height": target[1],
+            "mime_type": image_mime_type(upscaled),
+        }],
+        "usage": {
+            "kind": "local_upscale",
+            "factor": factor,
+            "source_width": source_width,
+            "source_height": source_height,
+            "charged": 0,
+        },
+    }
 
 
 async def _capture_workshop_assets(
@@ -574,6 +630,50 @@ def create_router() -> APIRouter:
             prompt=prompt,
         )
         return result
+
+    @router.post("/api/user/workshop/upscale")
+    async def user_workshop_upscale(
+        request: Request,
+        factor: int = Query(default=2, ge=1, le=8),
+        user: dict[str, Any] = Depends(require_portal_user),
+    ):
+        """Local 2×/4× upscale for GenBox; never calls a model or charges wallet.
+
+        Only an uploaded image file is accepted.  JSON/image_url/base64 sources
+        are rejected so this route cannot be used as an arbitrary URL fetch.
+        """
+        uid = str(user.get("id") or "").strip()
+        if not uid:
+            raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if content_type != "multipart/form-data":
+            raise HTTPException(status_code=400, detail={"error": "超分仅支持本地上传图片文件"})
+        form = await request.form()
+        source = form.get("image") or form.get("source")
+        if not isinstance(source, UploadFile):
+            raise HTTPException(status_code=400, detail={"error": "请上传一张本地图片文件（不接受 image_url）"})
+        images = await read_image_sources([source])
+        image_data = images[0][0]
+        base_url = resolve_image_base_url(request)
+        try:
+            return await run_in_threadpool(
+                _run_user_upscale,
+                owner_uid=uid,
+                image_data=image_data,
+                factor=factor,
+                base_url=base_url,
+            )
+        except ImageUpscaleError as exc:
+            raise HTTPException(status_code=400, detail={"error": str(exc)}) from exc
+        except Exception as exc:  # storage / unexpected processing error
+            logger.warning({
+                "event": "user_upscale_route_failed",
+                "owner": uid,
+                "factor": factor,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:300],
+            })
+            raise HTTPException(status_code=500, detail={"error": "超分保存失败，请稍后重试"}) from exc
 
     @router.post("/api/user/workshop/tasks")
     async def user_workshop_task_create(

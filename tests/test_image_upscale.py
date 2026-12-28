@@ -181,3 +181,28 @@ def test_aspect_fit_tolerance() -> None:
     assert svc._aspect_fit((1672, 941), (2048, 1152)) == "fill"
     assert svc._aspect_fit((1024, 1024), (2048, 1152)) == "cover"
     assert svc._aspect_fit((1536, 1024), (2048, 2048)) == "cover"
+
+
+def test_user_upscale_to_factor_2x_and_4x(upscale_config) -> None:
+    upscale_config(enabled=False, engine="pillow_lanczos")
+    # The explicit action is independent of the auto-upscale enabled switch.
+    for factor, expected in ((2, (160, 120)), (4, (320, 240))):
+        data, target = svc.upscale_to_factor(_png(80, 60), factor)
+        assert target == expected
+        assert _size(data) == expected
+
+
+def test_user_upscale_rejects_bad_factor_and_gif(upscale_config) -> None:
+    upscale_config(enabled=True, engine="pillow_lanczos")
+    with pytest.raises(svc.ImageUpscaleError):
+        svc.upscale_to_factor(_png(80, 60), 3)
+    buffer = io.BytesIO()
+    Image.new("RGB", (16, 16)).save(buffer, format="GIF")
+    with pytest.raises(svc.ImageUpscaleError):
+        svc.upscale_to_factor(buffer.getvalue(), 2)
+
+
+def test_user_upscale_rejects_long_edge_over_8192(upscale_config) -> None:
+    upscale_config(enabled=True, engine="pillow_lanczos")
+    with pytest.raises(svc.ImageUpscaleError):
+        svc.upscale_to_factor(_png(2049, 16), 4)
