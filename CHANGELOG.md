@@ -8,6 +8,14 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.36] 2026-12-28 13:00 — 无限画布 B1：连接点拖线 / 四角 resize / 框选
+
+- 节点右侧新增连接点：从圆点 **pointerdown→window move→up** 拖到另一节点即在 world 坐标创建 `CanvasConnection`；拖线中显示贝塞尔虚线预览；禁止自连和重复边；新边自动选中、可 Delete 删除、可撤销。
+- 选中节点四角出现 resize 手柄（nw/ne/sw/se）：按当前 `viewport.k` 换算屏幕位移→world 尺寸，最小 180×100；按 Shift 保持原宽高比；改动前记 undo 快照，可 Ctrl+Z。
+- 空白处 **Shift/Ctrl/Cmd+拖动** 显示选择框，松开按 world 矩形命中节点（与已选合并）；不带修饰键仍为平移（B0行为）。
+- 键盘 Esc 同时取消拖线/缩放/框选状态；新连线/调整尺寸纳入现有600ms保存。
+- 验证：`tsc --noEmit`、`npm run build` 通过；线上浏览器1440×1000：从A右侧连接点拖到B→1条边并选中；选中B后拖SE手柄→340×240→400×280；Ctrl+Z→340×240、Ctrl+Y→400×280；Shift拖空白框选后2节点全选/8个手柄；保存后 rev2 边1/400×280，刷新后仍1条边/400×280；0 JS异常/0 console error（截图 `migration_20261220/verify_236_b1_workbench.png`）。上线 `qingmeng-gpt:2.8.36`（digest `sha256:2aa13206dba57d6827bbf0c4022bfca73fadb9c832b7dd64b74b6eb107aaaddb`，DB快照 `/root/qingmeng_before_316.sql.gz` 96,895,362B，备份 tag `qingmeng/qingmeng-gpt:2.8.36-pre-210-20261228-044100`）。
+
 ## [2.8.35] 2026-12-28 00:20 — 无限画布对齐原项目 B0：画布库 + 全屏工作台
 
 - 按原项目 basketikun/infinite-canvas (MIT, d9394509) 语义新建独立文档模型 `web-vue/src/user/canvas/{types,document,viewport,store}.ts`：`CanvasDocument{schemaVersion, nodes(type/title/position/width/height/metadata), connections, viewport{x,y,k}, backgroundMode}`；规范化丢弃坏节点/悬空边，`k`夹5–500；旧 `canvas_projects/rounds/notes` 一次迁移为 `canvas_documents`（旧数据保留不删）。

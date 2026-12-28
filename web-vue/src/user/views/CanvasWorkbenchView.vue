@@ -75,6 +75,7 @@
                 :d="edge.path"
               />
             </template>
+            <path v-if="connectionDraftPath" class="up-cwork__edge is-draft" :d="connectionDraftPath" />
           </svg>
           <article
             v-for="node in doc.nodes"
@@ -118,8 +119,22 @@
               <span>{{ nodeIcon(node.type) }}</span>
               <small>{{ nodeLabel(node.type) }}节点 · 后续批次开放</small>
             </div>
+            <span class="up-cwork__port is-out" :data-port-out="node.id" title="拖到另一个节点创建连线" @pointerdown.stop="startConnection($event, node)" />
+            <span class="up-cwork__port is-in" title="连线入口" />
+            <template v-if="selectedIds.includes(node.id)">
+              <span
+                v-for="handle in RESIZE_HANDLES"
+                :key="handle"
+                class="up-cwork__resize"
+                :class="`is-${handle}`"
+                :data-resize="handle"
+                @pointerdown.stop="startResize($event, node, handle)"
+              />
+            </template>
           </article>
         </div>
+
+        <div v-if="marqueeBox" class="up-cwork__marquee" :style="marqueeBox" aria-hidden="true" />
 
         <div v-if="!doc.nodes.length" class="up-cwork__empty">
           <div class="up-cwork__empty-mark">◇</div>
@@ -129,7 +144,7 @@
             <button type="button" class="up-btn up-btn--primary" @click="addNode('text')">添加文本</button>
             <button type="button" class="up-btn" @click="addNode('image')">添加图片</button>
           </div>
-          <small>双击空白处也可以新建节点</small>
+          <small>双击空白新建节点 · 拖动标题移动 · 四角缩放 · Shift/Ctrl 拖空白框选 · 从右侧圆点拖线</small>
         </div>
 
         <div class="up-cwork__zoom">
@@ -183,6 +198,7 @@ import { toastError, toastSuccess } from '../toast'
 import {
   cloneCanvasDocument,
   createCanvasNode,
+  makeCanvasId,
   nodeSpec,
 } from '../canvas/document'
 import { fitNodesViewport, screenToWorld, wheelZoomScale, zoomViewportAt } from '../canvas/viewport'
@@ -210,6 +226,35 @@ interface PanState {
   originX: number
   originY: number
 }
+interface ResizeState {
+  id: string
+  handle: 'nw' | 'ne' | 'sw' | 'se'
+  pointerId: number
+  startX: number
+  startY: number
+  originX: number
+  originY: number
+  originW: number
+  originH: number
+  moved: boolean
+}
+interface ConnectState {
+  fromId: string
+  pointerId: number
+  clientX: number
+  clientY: number
+}
+interface MarqueeState {
+  pointerId: number
+  startX: number
+  startY: number
+  currentX: number
+  currentY: number
+  additive: boolean
+}
+
+const RESIZE_HANDLES = ['nw', 'ne', 'sw', 'se'] as const
+type ResizeHandle = (typeof RESIZE_HANDLES)[number]
 
 const route = useRoute()
 const surfaceRef = ref<HTMLDivElement | null>(null)
@@ -224,6 +269,9 @@ const undoStack = ref<string[]>([])
 const redoStack = ref<string[]>([])
 let dragState: DragState | null = null
 let panState: PanState | null = null
+let resizeState: ResizeState | null = null
+const connectState = ref<ConnectState | null>(null)
+const marqueeState = ref<MarqueeState | null>(null)
 let saveTimer: number | null = null
 let ready = false
 let lastSaved = ''
@@ -283,6 +331,35 @@ const minimapBoxes = computed(() => {
     width: `${Math.max(4, (node.width / w) * 100)}%`,
     height: `${Math.max(4, (node.height / h) * 100)}%`,
   }))
+})
+
+const connectionDraftPath = computed(() => {
+  const current = doc.value
+  const state = connectState.value
+  const surface = surfaceRef.value
+  if (!current || !state || !surface) return ''
+  const from = current.nodes.find((node) => node.id === state.fromId)
+  if (!from) return ''
+  const world = screenToWorld(state.clientX, state.clientY, surface.getBoundingClientRect(), current.viewport)
+  const x1 = from.position.x + from.width
+  const y1 = from.position.y + from.height / 2
+  const c = Math.max(Math.abs(world.x - x1) * 0.5, 50)
+  return `M ${x1} ${y1} C ${x1 + c} ${y1}, ${world.x - c} ${world.y}, ${world.x} ${world.y}`
+})
+
+const marqueeBox = computed<Record<string, string> | null>(() => {
+  const state = marqueeState.value
+  const surface = surfaceRef.value
+  if (!state || !surface) return null
+  const rect = surface.getBoundingClientRect()
+  const left = Math.min(state.startX, state.currentX) - rect.left
+  const top = Math.min(state.startY, state.currentY) - rect.top
+  return {
+    left: `${left}px`,
+    top: `${top}px`,
+    width: `${Math.abs(state.currentX - state.startX)}px`,
+    height: `${Math.abs(state.currentY - state.startY)}px`,
+  }
 })
 
 function nodeIcon(type: string): string {
@@ -355,11 +432,61 @@ function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void 
   }
   try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
 }
+function startResize(event: PointerEvent, node: CanvasNodeData, handle: ResizeHandle): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  resizeState = {
+    id: node.id,
+    handle,
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: node.position.x,
+    originY: node.position.y,
+    originW: node.width,
+    originH: node.height,
+    moved: false,
+  }
+  try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+}
+function startConnection(event: PointerEvent, node: CanvasNodeData): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  connectState.value = { fromId: node.id, pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY }
+  try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+}
+function finishConnection(event: PointerEvent): void {
+  const current = doc.value
+  const state = connectState.value
+  connectState.value = null
+  if (!current || !state) return
+  const targetEl = document.elementFromPoint(event.clientX, event.clientY)?.closest('[data-canvas-node]') as HTMLElement | null
+  const targetId = targetEl?.dataset.canvasNode || ''
+  if (!targetId || targetId === state.fromId) return
+  if (current.connections.some((edge) => edge.fromNodeId === state.fromId && edge.toNodeId === targetId)) return
+  remember()
+  const edge = { id: makeCanvasId('edge'), fromNodeId: state.fromId, toNodeId: targetId }
+  current.connections.push(edge)
+  selectedIds.value = []
+  selectedEdgeId.value = edge.id
+}
 function onSurfacePointerDown(event: PointerEvent): void {
   const current = doc.value
   if (!current) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
   if ((event.target as HTMLElement).closest('[data-canvas-node], button, input, textarea, .up-cwork__dock, .up-cwork__zoom, .up-cwork__minimap')) return
+  if (event.shiftKey || event.ctrlKey || event.metaKey) {
+    marqueeState.value = {
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      currentX: event.clientX,
+      currentY: event.clientY,
+      additive: true,
+    }
+    try { surfaceRef.value?.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+    return
+  }
   selectedIds.value = []
   selectedEdgeId.value = ''
   panState = {
@@ -374,6 +501,45 @@ function onSurfacePointerDown(event: PointerEvent): void {
 function onPointerMove(event: PointerEvent): void {
   const current = doc.value
   if (!current) return
+  if (resizeState && resizeState.pointerId === event.pointerId) {
+    if (!resizeState.moved && Math.hypot(event.clientX - resizeState.startX, event.clientY - resizeState.startY) < 2) return
+    if (!resizeState.moved) {
+      resizeState.moved = true
+      remember()
+    }
+    const node = current.nodes.find((item) => item.id === resizeState?.id)
+    if (!node) return
+    const k = current.viewport.k || 1
+    const dx = (event.clientX - resizeState.startX) / k
+    const dy = (event.clientY - resizeState.startY) / k
+    let width = resizeState.handle === 'nw' || resizeState.handle === 'sw'
+      ? Math.max(180, resizeState.originW - dx)
+      : Math.max(180, resizeState.originW + dx)
+    let height = resizeState.handle === 'nw' || resizeState.handle === 'ne'
+      ? Math.max(100, resizeState.originH - dy)
+      : Math.max(100, resizeState.originH + dy)
+    if (event.shiftKey && resizeState.originW > 0) {
+      const ratio = resizeState.originH / resizeState.originW
+      height = Math.max(100, width * ratio)
+      if (resizeState.handle === 'nw' || resizeState.handle === 'ne') {
+        width = Math.max(180, height / ratio)
+        height = width * ratio
+      }
+    }
+    node.width = width
+    node.height = height
+    node.position.x = resizeState.handle === 'nw' || resizeState.handle === 'sw' ? resizeState.originX + resizeState.originW - width : resizeState.originX
+    node.position.y = resizeState.handle === 'nw' || resizeState.handle === 'ne' ? resizeState.originY + resizeState.originH - height : resizeState.originY
+    return
+  }
+  if (connectState.value && connectState.value.pointerId === event.pointerId) {
+    connectState.value = { ...connectState.value, clientX: event.clientX, clientY: event.clientY }
+    return
+  }
+  if (marqueeState.value && marqueeState.value.pointerId === event.pointerId) {
+    marqueeState.value = { ...marqueeState.value, currentX: event.clientX, currentY: event.clientY }
+    return
+  }
   if (dragState && dragState.pointerId === event.pointerId) {
     if (!dragState.moved && Math.hypot(event.clientX - dragState.startX, event.clientY - dragState.startY) < 2) return
     if (!dragState.moved) {
@@ -393,6 +559,26 @@ function onPointerMove(event: PointerEvent): void {
   }
 }
 function onPointerEnd(event: PointerEvent): void {
+  if (resizeState && resizeState.pointerId === event.pointerId) resizeState = null
+  if (connectState.value && connectState.value.pointerId === event.pointerId) finishConnection(event)
+  if (marqueeState.value && marqueeState.value.pointerId === event.pointerId) {
+    const state = marqueeState.value
+    marqueeState.value = null
+    const current = doc.value
+    const surface = surfaceRef.value
+    if (current && surface) {
+      const rect = surface.getBoundingClientRect()
+      const a = screenToWorld(Math.min(state.startX, state.currentX), Math.min(state.startY, state.currentY), rect, current.viewport)
+      const b = screenToWorld(Math.max(state.startX, state.currentX), Math.max(state.startY, state.currentY), rect, current.viewport)
+      const hits = current.nodes.filter((node) =>
+        node.position.x < b.x && node.position.x + node.width > a.x &&
+        node.position.y < b.y && node.position.y + node.height > a.y,
+      ).map((node) => node.id)
+      selectedIds.value = state.additive ? [...new Set([...selectedIds.value, ...hits])] : hits
+    }
+    try { surface?.releasePointerCapture(event.pointerId) } catch { /* already released */ }
+    return
+  }
   if (dragState && dragState.pointerId === event.pointerId) dragState = null
   if (panState && panState.pointerId === event.pointerId) {
     panState = null
@@ -599,6 +785,9 @@ function onKeyDown(event: KeyboardEvent): void {
     selectedIds.value = []
     selectedEdgeId.value = ''
     sidebarOpen.value = false
+    connectState.value = null
+    marqueeState.value = null
+    resizeState = null
   }
 }
 
@@ -687,6 +876,7 @@ onMounted(() => {
 .up-cwork__edges { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
 .up-cwork__edge { fill: none; stroke: hsl(var(--muted-foreground) / .4); stroke-width: 2; vector-effect: non-scaling-stroke; pointer-events: none; }
 .up-cwork__edge.is-active { stroke: hsl(var(--primary)); stroke-width: 3; }
+.up-cwork__edge.is-draft { stroke: hsl(var(--primary) / .8); stroke-width: 2; stroke-dasharray: 6 5; }
 .up-cwork__edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
 .up-cwork__node { position: absolute; display: flex; flex-direction: column; min-width: 120px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card)); box-shadow: 0 7px 22px hsl(var(--foreground) / .08); pointer-events: auto; }
 .up-cwork__node.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .17), 0 10px 30px hsl(var(--primary) / .13); }
@@ -706,6 +896,17 @@ onMounted(() => {
 .up-cwork__prompt { position: absolute; left: 0; right: 0; bottom: 0; max-height: 40%; margin: 0; overflow: hidden; padding: 6px 9px; background: hsl(var(--background) / .84); color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .up-cwork__nodeplaceholder { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 5px; color: hsl(var(--muted-foreground)); font-size: 26px; }
 .up-cwork__nodeplaceholder small { font-size: 10px; }
+.up-cwork__port { position: absolute; top: 50%; z-index: 3; width: 16px; height: 16px; box-sizing: border-box; border: 2px solid hsl(var(--primary) / .8); border-radius: 50%; background: hsl(var(--card)); opacity: 0; transform: translateY(-50%); transition: opacity .14s ease, transform .14s ease; cursor: crosshair; touch-action: none; }
+.up-cwork__node:hover .up-cwork__port, .up-cwork__node.is-selected .up-cwork__port { opacity: 1; }
+.up-cwork__port.is-out { right: 4px; }
+.up-cwork__port.is-in { left: 4px; }
+.up-cwork__port:hover { transform: translateY(-50%) scale(1.25); }
+.up-cwork__resize { position: absolute; z-index: 4; width: 13px; height: 13px; box-sizing: border-box; border: 2px solid hsl(var(--primary)); border-radius: 3px; background: hsl(var(--card)); touch-action: none; }
+.up-cwork__resize.is-nw { left: 2px; top: 2px; cursor: nwse-resize; }
+.up-cwork__resize.is-ne { right: 2px; top: 2px; cursor: nesw-resize; }
+.up-cwork__resize.is-sw { left: 2px; bottom: 2px; cursor: nesw-resize; }
+.up-cwork__resize.is-se { right: 2px; bottom: 2px; cursor: nwse-resize; }
+.up-cwork__marquee { position: absolute; z-index: 2; border: 1px solid hsl(var(--primary) / .8); border-radius: 4px; background: hsl(var(--primary) / .1); pointer-events: none; }
 .up-cwork__empty { position: absolute; left: 50%; top: 50%; z-index: 1; width: min(92%, 420px); transform: translate(-50%, -50%); padding: 28px 24px; border: 1px dashed hsl(var(--border)); border-radius: 16px; background: hsl(var(--background) / .88); text-align: center; backdrop-filter: blur(6px); }
 .up-cwork__empty-mark { color: hsl(var(--primary)); font-size: 32px; }
 .up-cwork__empty h2 { margin: 4px 0 8px; font-size: 20px; }
