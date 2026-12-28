@@ -251,6 +251,32 @@
           </template>
         </div>
 
+        <div v-if="assistantOpen" class="up-cwork__gen up-cwork__assistant" aria-label="画布助手">
+          <div class="up-cwork__genhead">
+            <strong>画布助手</strong>
+            <span>{{ assistantScopeLabel }}</span>
+            <button type="button" class="up-iconbtn" aria-label="关闭画布助手" @pointerdown.stop @click="assistantOpen = false">×</button>
+          </div>
+          <p v-if="assistantLoadingModels" class="up-cwork__genhint">正在读取文本模型…</p>
+          <p v-else-if="!assistantModels.length" class="up-cwork__genhint">{{ assistantError || '当前没有可用文本模型' }}</p>
+          <template v-else>
+            <textarea v-model="assistantInput" class="up-cwork__genprompt" rows="3" placeholder="说说想怎么改、想画什么；助手会读取选中节点和上游节点…" aria-label="画布助手输入"></textarea>
+            <p v-if="assistantError" class="up-cwork__generror">{{ assistantError }}</p>
+            <div v-if="assistantReply" class="up-cwork__assistreply">
+              <p>{{ assistantReply }}</p>
+              <pre v-if="assistantPrompt">{{ assistantPrompt }}</pre>
+              <button v-if="assistantPrompt" type="button" class="up-btn up-btn--sm" @click="insertAssistantPrompt">插入为文本节点</button>
+            </div>
+            <div class="up-cwork__genactions">
+              <select v-model="assistantModel" aria-label="文本模型" class="up-cwork__assistmodel">
+                <option v-for="item in assistantModels" :key="item.model" :value="item.model">{{ item.display_name || item.model }}</option>
+              </select>
+              <button type="button" class="up-btn up-btn--primary" :disabled="assistantBusy || !assistantInput.trim()" @click="askCanvasAssistant">{{ assistantBusy ? '思考中…' : '问助手' }}</button>
+            </div>
+            <small class="up-cwork__genhint">按文本模型 token 用量计费；助手只读取当前选区与上游节点。</small>
+          </template>
+        </div>
+
         <div class="up-cwork__dock" role="toolbar" aria-label="画布工具">
           <button type="button" class="up-btn up-btn--sm" @click="addNode('text')">＋ 文本</button>
           <button type="button" class="up-btn up-btn--sm" @click="addNode('image')">＋ 图片</button>
@@ -258,6 +284,7 @@
           <button type="button" class="up-btn up-btn--sm" :disabled="!undoStack.length" @click="undo">↶ 撤销</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!redoStack.length" @click="redo">↷ 重做</button>
           <button type="button" class="up-btn up-btn--sm" @click="cycleBackground">外观：{{ backgroundLabel }}</button>
+          <button type="button" class="up-btn up-btn--sm" :aria-pressed="assistantOpen" @click="toggleAssistant">✦ 助手</button>
           <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length && !selectedEdgeId" @click="deleteSelection">删除</button>
         </div>
       </div>
@@ -373,6 +400,16 @@ const assetLoading = ref(false)
 const promptLoading = ref(false)
 const assetError = ref('')
 const promptError = ref('')
+const assistantOpen = ref(false)
+const assistantInput = ref('')
+const assistantBusy = ref(false)
+const assistantError = ref('')
+const assistantReply = ref('')
+const assistantPrompt = ref('')
+const assistantModels = ref<CreativeCatalogItem[]>([])
+const assistantModel = ref('')
+const assistantLoadingModels = ref(false)
+const assistantHistory = ref<Array<{ role: 'user' | 'assistant'; content: string }>>([])
 let saveTimer: number | null = null
 let ready = false
 let lastSaved = ''
@@ -475,6 +512,27 @@ const generatorNode = computed(() => doc.value?.nodes.find((node) => node.id ===
 const genCapabilities = computed(() => normalizeModelCapabilities(genModels.value.find((item) => item.model === genModel.value)?.capabilities))
 const genSizeOptions = computed(() => genCapabilities.value.size_options)
 const genCountOptions = computed(() => Array.from({ length: genCapabilities.value.max_n }, (_, index) => index + 1))
+function assistantContextNodes(): CanvasNodeData[] {
+  const current = doc.value
+  if (!current) return []
+  const ids = new Set(selectedIds.value)
+  const queue = [...ids]
+  while (queue.length) {
+    const id = queue.shift() as string
+    for (const edge of current.connections) {
+      if (edge.toNodeId === id && !ids.has(edge.fromNodeId)) {
+        ids.add(edge.fromNodeId)
+        queue.push(edge.fromNodeId)
+      }
+    }
+  }
+  return current.nodes.filter((node) => ids.has(node.id))
+}
+const assistantScopeLabel = computed(() => {
+  const nodes = assistantContextNodes()
+  const upstream = nodes.length - selectedIds.value.filter((id) => nodes.some((node) => node.id === id)).length
+  return `读取 ${selectedIds.value.length} 个选区 + ${Math.max(0, upstream)} 个上游节点`
+})
 watch(genModel, () => {
   const capabilities = genCapabilities.value
   if (!capabilities.size_options.some((option) => option.value === genSize.value)) genSize.value = capabilities.size_options[0]?.value || ''
@@ -919,6 +977,7 @@ function closeGenerator(): void {
   genError.value = ''
 }
 async function openGenerator(node: CanvasNodeData): Promise<void> {
+  assistantOpen.value = false
   generatorNodeId.value = node.id
   genError.value = ''
   genPrompt.value = String(node.metadata.prompt || (node.type === 'text' ? node.metadata.content : '') || '')
@@ -1016,6 +1075,87 @@ async function generateForNode(): Promise<void> {
   } finally {
     genBusy.value = false
   }
+}
+
+function assistantContextText(): string {
+  const nodes = assistantContextNodes()
+  if (!nodes.length) return ''
+  return nodes.map((node) => {
+    const parts = [`[${nodeLabel(node.type)}] ${node.title}`]
+    if (node.metadata.content) parts.push(`内容：${String(node.metadata.content).slice(0, 1400)}`)
+    if (node.metadata.prompt) parts.push(`提示词：${String(node.metadata.prompt).slice(0, 1400)}`)
+    if (node.metadata.model) parts.push(`模型：${node.metadata.model}`)
+    const images = node.metadata.images || []
+    if (images.length) parts.push(`图片：${images.map((image) => image.url).join(', ').slice(0, 500)}`)
+    return parts.join('\n')
+  }).join('\n---\n').slice(0, 7000)
+}
+async function toggleAssistant(): Promise<void> {
+  if (assistantOpen.value) {
+    assistantOpen.value = false
+    return
+  }
+  generatorNodeId.value = ''
+  assistantOpen.value = true
+  assistantError.value = ''
+  assistantLoadingModels.value = true
+  try {
+    const items = await ensureCreativeCatalog('chat.complete')
+    assistantModels.value = items
+    if (!assistantModel.value || !items.some((item) => item.model === assistantModel.value)) assistantModel.value = items[0]?.model || ''
+    if (!items.length) assistantError.value = '当前没有可用文本模型'
+  } catch (err) {
+    assistantError.value = errorMessage(err, '文本模型目录加载失败')
+  } finally {
+    assistantLoadingModels.value = false
+  }
+}
+async function askCanvasAssistant(): Promise<void> {
+  const input = assistantInput.value.trim()
+  if (!input || assistantBusy.value) return
+  if (!assistantModel.value) {
+    assistantError.value = '当前没有可用文本模型'
+    return
+  }
+  assistantBusy.value = true
+  assistantError.value = ''
+  assistantReply.value = ''
+  assistantPrompt.value = ''
+  const context = assistantContextText()
+  const message = context ? `【当前画布选区与上游节点】\n${context}\n\n【用户请求】\n${input}` : input
+  try {
+    const result = await workshopApi.assistant({ message, model: assistantModel.value, history: assistantHistory.value.slice(-8) })
+    assistantReply.value = result.reply || ''
+    assistantPrompt.value = result.prompt || ''
+    assistantHistory.value = [
+      ...assistantHistory.value,
+      { role: 'user' as const, content: input },
+      { role: 'assistant' as const, content: `${result.reply || ''}${result.prompt ? `\n\n【提示词】\n${result.prompt}` : ''}` },
+    ].slice(-8)
+    if (!assistantReply.value && !assistantPrompt.value) assistantError.value = '助手没有返回内容，请重试'
+    else if (!assistantPrompt.value) assistantError.value = '助手这次没有给出可用的绘画提示词，可以再让它「整理成一段提示词」。'
+  } catch (err) {
+    assistantError.value = errorMessage(err, '画布助手暂时不可用，请稍后重试')
+    toastError(assistantError.value)
+  } finally {
+    assistantBusy.value = false
+  }
+}
+function insertAssistantPrompt(): void {
+  const text = assistantPrompt.value.trim()
+  if (!text) return
+  const current = doc.value
+  if (!current) return
+  const before = current.nodes.length
+  addNode('text')
+  const node = current.nodes[before]
+  if (!node) return
+  node.title = '助手提示词'
+  node.metadata.content = text
+  node.metadata.prompt = text
+  node.metadata.fontSize = 14
+  selectedIds.value = [node.id]
+  toastSuccess('助手提示词已插入文本节点')
 }
 
 function scheduleSave(): void {
@@ -1247,6 +1387,11 @@ onMounted(() => {
 .up-cwork__genactions small { color: hsl(var(--muted-foreground)); font-size: 9px; line-height: 1.4; }
 .up-cwork__genhint { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.5; }
 .up-cwork__generror { margin: 0; padding: 6px 8px; border-radius: 5px; background: hsl(var(--destructive) / .08); color: hsl(var(--destructive)); font-size: 11px; line-height: 1.4; }
+.up-cwork__assistmodel { flex: 1; min-width: 0; height: 30px; padding: 0 5px; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 11px; }
+.up-cwork__assistreply { display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--muted) / .28); }
+.up-cwork__assistreply p { margin: 0; white-space: pre-wrap; color: hsl(var(--foreground)); font-size: 11px; line-height: 1.55; }
+.up-cwork__assistreply pre { margin: 0; padding: 7px; overflow: auto; border-radius: 5px; background: hsl(var(--background)); color: hsl(var(--foreground)); font-family: inherit; font-size: 11px; line-height: 1.55; white-space: pre-wrap; }
+.up-cwork__assistreply .up-btn { align-self: flex-start; min-height: 30px; }
 .up-cwork__dock { position: absolute; left: 50%; bottom: 18px; z-index: 4; display: flex; align-items: center; justify-content: center; gap: 5px; max-width: calc(100% - 24px); padding: 6px; overflow-x: auto; border: 1px solid hsl(var(--border)); border-radius: 11px; background: hsl(var(--card) / .93); box-shadow: 0 8px 28px hsl(var(--foreground) / .11); transform: translateX(-50%); backdrop-filter: blur(12px); }
 .up-cwork__docksep { width: 1px; height: 22px; flex: none; background: hsl(var(--border)); }
 .up-cwork__state { display: flex; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: hsl(var(--muted-foreground)); }
