@@ -8,6 +8,14 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.38] 2026-12-28 14:30 — 无限画布 B2 第二批：资产 / 提示词库侧栏
+
+- 左栏新增三个 tab：**画布 / 资产 / 提示词库**；共享搜索框（节点/资产/提示词各自过滤）。
+- 资产 tab：`assetsApi.list({limit:50})`懒加载，缩略图/提示词/模型；点「插入」在当前 viewport 中心创建图片节点并写入 `metadata.images[0]`/`primaryImageId`/prompt/model，记 undo/600ms保存。
+- 提示词库 tab：`workshopApi.itemsCompact({limit:120})` 懒加载；点「插入」按需 `workshopApi.item(id)` 取 full prompt 后创建文本节点（title/content/prompt/fontSize）。
+- 不新增空 tab；加载/失败态有文字；`setSideTab` 切换清空搜索；所有插入动作沿用 owner cookie/CSRF，不计费。
+- 验证：`tsc --noEmit`、`npm run build` 通过。线上真实浏览器：侧栏显示3个 tab；资产tab懒加载1条资产（缩略图+prompt+模型），点插入→创建 image 节点且img src=`/images/...png`；提示词tab加载120条，点第一条→`workshopApi.item`取完整216字prompt→文本节点出现；0 JS异常/0 console error。重建后修新节点完全重叠：再点「文本」，新节点 left634/top516（原节点418/348），不再叠在一起（截图 `migration_20261220/verify_238_prompt_sidebar.png`）。上线 `qingmeng-gpt:2.8.38`（digest `sha256:a826779fd60b3df77523e6aed34df33e7f2a08c12375e24a19cc8e312d2d8d61`，DB快照 `/root/qingmeng_before_318.sql.gz` 95,229,542B，备份 tag `qingmeng/qingmeng-gpt:2.8.38-pre-210-20261228-061212`）。
+
 ## [2.8.37] 2026-12-28 13:00 — 无限画布 B2 第一批：节点内生成
 
 - 节点标题栏新增「✦ 生成」按钮；打开节点生成面板（模型/尺寸/张数/质量/提示词）。模型来自 `ensureCreativeCatalog('image.generate')`，能力用 `normalizeModelCapabilities` 限制；生成走现有 `workshopApi.generate`（owner/CSRF/审核/计费不变），UI 明示“按次计费；失败不扣费”。

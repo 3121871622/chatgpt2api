@@ -8,10 +8,16 @@
         </div>
         <button type="button" class="up-iconbtn up-cwork__sideclose" aria-label="收起侧栏" @click="sidebarOpen = false">×</button>
       </div>
+      <div class="up-cwork__tabs" role="tablist" aria-label="侧栏内容">
+        <button type="button" role="tab" :aria-selected="sideTab === 'nodes'" :class="{ 'is-active': sideTab === 'nodes' }" @click="setSideTab('nodes')">画布</button>
+        <button type="button" role="tab" :aria-selected="sideTab === 'assets'" :class="{ 'is-active': sideTab === 'assets' }" @click="setSideTab('assets')">资产</button>
+        <button type="button" role="tab" :aria-selected="sideTab === 'prompts'" :class="{ 'is-active': sideTab === 'prompts' }" @click="setSideTab('prompts')">提示词库</button>
+      </div>
       <label class="up-cwork__search">
         <span aria-hidden="true">⌕</span>
-        <input v-model="nodeQuery" type="search" placeholder="搜索节点…" aria-label="搜索节点" />
+        <input v-model="nodeQuery" type="search" :placeholder="sideSearchPlaceholder" :aria-label="sideSearchPlaceholder" />
       </label>
+      <template v-if="sideTab === 'nodes'">
       <div v-if="doc && filteredNodes.length" class="up-cwork__nodes">
         <button
           v-for="node in filteredNodes"
@@ -31,6 +37,36 @@
       <div v-else-if="doc" class="up-cwork__sidenote">
         {{ nodeQuery.trim() ? '没有匹配的节点' : '当前画布还没有节点。用底部工具栏添加文本或图片。' }}
       </div>
+      </template>
+      <template v-else-if="sideTab === 'assets'">
+        <div v-if="assetLoading" class="up-cwork__sidenote">正在读取资产…</div>
+        <div v-else-if="assetError" class="up-cwork__sidenote">{{ assetError }}</div>
+        <div v-else-if="filteredAssets.length" class="up-cwork__assetlist">
+          <div v-for="asset in filteredAssets" :key="asset.id" class="up-cwork__assetitem">
+            <img :src="asset.thumb_url || asset.url" :alt="asset.prompt || '资产图片'" loading="lazy" />
+            <div>
+              <strong>{{ asset.prompt || '资产图片' }}</strong>
+              <small>{{ asset.model || asset.source || '资产' }}</small>
+            </div>
+            <button type="button" class="up-btn up-btn--sm" @click="insertAsset(asset)">插入</button>
+          </div>
+        </div>
+        <div v-else class="up-cwork__sidenote">{{ nodeQuery.trim() ? '没有匹配的资产' : '还没有资产。可在图像工坊保存资产后从画布插入。' }}</div>
+      </template>
+      <template v-else>
+        <div v-if="promptLoading" class="up-cwork__sidenote">正在读取提示词库…</div>
+        <div v-else-if="promptError" class="up-cwork__sidenote">{{ promptError }}</div>
+        <div v-else-if="filteredPrompts.length" class="up-cwork__assetlist">
+          <div v-for="item in filteredPrompts" :key="item.id" class="up-cwork__assetitem up-cwork__promptitem">
+            <div>
+              <strong>{{ item.title }}</strong>
+              <small>{{ item.category || (item.tags || []).join(' · ') || '提示词' }}</small>
+            </div>
+            <button type="button" class="up-btn up-btn--sm" @click="insertPrompt(item)">插入</button>
+          </div>
+        </div>
+        <div v-else class="up-cwork__sidenote">{{ nodeQuery.trim() ? '没有匹配的提示词' : '提示词库暂无作品。' }}</div>
+      </template>
       <div class="up-cwork__sidefoot">
         <span>{{ doc ? doc.nodes.length : 0 }} 节点</span>
         <span>{{ doc ? doc.connections.length : 0 }} 连线</span>
@@ -239,7 +275,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
-import { workshopApi, errorMessage } from '../api'
+import { assetsApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
 import {
@@ -256,7 +292,7 @@ import {
   saveCanvasDocuments,
 } from '../canvas/store'
 import type { CanvasDocument, CanvasNodeData } from '../canvas/types'
-import type { CreativeCatalogItem } from '../types'
+import type { CreativeCatalogItem, UserAsset, WorkshopItem } from '../types'
 
 interface DragState {
   id: string
@@ -330,6 +366,13 @@ const genModels = ref<CreativeCatalogItem[]>([])
 const genLoadingModels = ref(false)
 const genBusy = ref(false)
 const genError = ref('')
+const sideTab = ref<'nodes' | 'assets' | 'prompts'>('nodes')
+const assetItems = ref<UserAsset[]>([])
+const promptItems = ref<WorkshopItem[]>([])
+const assetLoading = ref(false)
+const promptLoading = ref(false)
+const assetError = ref('')
+const promptError = ref('')
 let saveTimer: number | null = null
 let ready = false
 let lastSaved = ''
@@ -340,6 +383,15 @@ const workspaceId = computed(() => String(route.params.id || ''))
 const filteredNodes = computed(() => {
   const q = nodeQuery.value.trim().toLowerCase()
   return (doc.value?.nodes || []).filter((node) => !q || `${node.title}\n${node.type}`.toLowerCase().includes(q))
+})
+const sideSearchPlaceholder = computed(() => sideTab.value === 'assets' ? '搜索资产…' : sideTab.value === 'prompts' ? '搜索提示词…' : '搜索节点…')
+const filteredAssets = computed(() => {
+  const q = nodeQuery.value.trim().toLowerCase()
+  return assetItems.value.filter((asset) => !q || `${asset.prompt}\n${asset.model}\n${asset.source}`.toLowerCase().includes(q))
+})
+const filteredPrompts = computed(() => {
+  const q = nodeQuery.value.trim().toLowerCase()
+  return promptItems.value.filter((item) => !q || `${item.title}\n${item.description || ''}\n${item.category || ''}\n${(item.tags || []).join(' ')}`.toLowerCase().includes(q))
 })
 const backgroundLabel = computed(() => doc.value?.backgroundMode === 'lines' ? '网格' : doc.value?.backgroundMode === 'blank' ? '空白' : '点阵')
 const saveLabel = computed(() => {
@@ -696,11 +748,90 @@ function addNode(type: 'text' | 'image', world?: { x: number; y: number }): void
     const rect = surface?.getBoundingClientRect()
     point = screenToWorld((rect?.left || 0) + (rect?.width || 800) / 2, (rect?.top || 0) + (rect?.height || 600) / 2, rect || { left: 0, top: 0 }, current.viewport)
   }
-  const node = createCanvasNode(type, point.x - nodeSpec(type).width / 2, point.y - nodeSpec(type).height / 2)
+  const size = nodeSpec(type)
+  let x = point.x - size.width / 2
+  let y = point.y - size.height / 2
+  for (let step = 0; step < 20; step += 1) {
+    const overlaps = current.nodes.some((other) =>
+      Math.abs(other.position.x - x) < Math.min(other.width, size.width) * 0.65 &&
+      Math.abs(other.position.y - y) < Math.min(other.height, size.height) * 0.65,
+    )
+    if (!overlaps) break
+    x += 36
+    y += 28
+  }
+  const node = createCanvasNode(type, x, y)
   current.nodes.push(node)
   selectedIds.value = [node.id]
   selectedEdgeId.value = ''
   sidebarOpen.value = false
+}
+function setSideTab(tab: 'nodes' | 'assets' | 'prompts'): void {
+  sideTab.value = tab
+  nodeQuery.value = ''
+  if (tab === 'assets') void loadAssets()
+  else if (tab === 'prompts') void loadPrompts()
+}
+async function loadAssets(): Promise<void> {
+  if (assetLoading.value) return
+  assetLoading.value = true
+  assetError.value = ''
+  try {
+    const result = await assetsApi.list({ limit: 50, offset: 0 })
+    assetItems.value = result.items || []
+  } catch (err) {
+    assetError.value = errorMessage(err, '资产加载失败')
+  } finally {
+    assetLoading.value = false
+  }
+}
+async function loadPrompts(): Promise<void> {
+  if (promptLoading.value) return
+  promptLoading.value = true
+  promptError.value = ''
+  try {
+    const result = await workshopApi.itemsCompact({ limit: 120, offset: 0 })
+    promptItems.value = result.items || []
+  } catch (err) {
+    promptError.value = errorMessage(err, '提示词库加载失败')
+  } finally {
+    promptLoading.value = false
+  }
+}
+function insertAsset(asset: UserAsset): void {
+  const current = doc.value
+  if (!current) return
+  const before = current.nodes.length
+  addNode('image')
+  const node = current.nodes[before]
+  if (!node) return
+  node.title = (asset.prompt || '资产图片').slice(0, 24)
+  node.metadata.prompt = asset.prompt || ''
+  node.metadata.model = asset.model || ''
+  node.metadata.status = 'success'
+  node.metadata.images = [{ id: makeCanvasId('img'), url: asset.url }]
+  node.metadata.primaryImageId = node.metadata.images[0]?.id
+  selectedIds.value = [node.id]
+  toastSuccess('已插入资产图片节点')
+}
+async function insertPrompt(item: WorkshopItem): Promise<void> {
+  try {
+    const full = (await workshopApi.item(item.id)).item
+    const current = doc.value
+    if (!current) return
+    const before = current.nodes.length
+    addNode('text')
+    const node = current.nodes[before]
+    if (!node) return
+    node.title = item.title || '提示词节点'
+    node.metadata.content = full?.prompt || ''
+    node.metadata.prompt = full?.prompt || ''
+    node.metadata.fontSize = 14
+    selectedIds.value = [node.id]
+    toastSuccess('已插入提示词文本节点')
+  } catch (err) {
+    toastError(errorMessage(err, '提示词加载失败，请稍后重试'))
+  }
 }
 function onSurfaceDblClick(event: MouseEvent): void {
   if ((event.target as HTMLElement).closest('[data-canvas-node], button, input, textarea, .up-cwork__gen')) return
@@ -1017,6 +1148,9 @@ onMounted(() => {
 .up-cwork__sidehead strong { display: block; font-size: 14px; }
 .up-cwork__sidehead small { color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-cwork__sideclose { display: none; width: 32px; height: 32px; }
+.up-cwork__tabs { display: flex; gap: 3px; margin: 0 12px 9px; padding: 3px; border-radius: 7px; background: hsl(var(--muted) / .55); }
+.up-cwork__tabs button { flex: 1; min-height: 28px; padding: 3px 4px; border: 0; border-radius: 5px; background: transparent; color: hsl(var(--muted-foreground)); font: inherit; font-size: 11px; cursor: pointer; }
+.up-cwork__tabs button.is-active { background: hsl(var(--card)); color: hsl(var(--foreground)); box-shadow: 0 1px 4px hsl(var(--foreground) / .08); }
 .up-cwork__search { display: flex; align-items: center; gap: 6px; margin: 0 12px 10px; padding: 0 9px; border: 1px solid hsl(var(--border)); border-radius: 8px; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-cwork__search input { width: 100%; min-height: 34px; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font-size: 12px; }
 .up-cwork__nodes { flex: 1; overflow: auto; padding: 0 8px; }
@@ -1028,6 +1162,15 @@ onMounted(() => {
 .up-cwork__nodetext strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
 .up-cwork__nodetext small { display: block; margin-top: 2px; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-cwork__sidenote { padding: 20px 14px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.6; }
+.up-cwork__assetlist { flex: 1; overflow: auto; padding: 0 8px; }
+.up-cwork__assetitem { display: flex; align-items: center; gap: 7px; padding: 6px 4px; border-bottom: 1px solid hsl(var(--border) / .55); }
+.up-cwork__assetitem > img { width: 42px; height: 42px; flex: none; object-fit: cover; border-radius: 6px; background: hsl(var(--muted)); }
+.up-cwork__assetitem > div { flex: 1; min-width: 0; }
+.up-cwork__assetitem strong { display: -webkit-box; overflow: hidden; color: hsl(var(--foreground)); font-size: 11px; line-height: 1.35; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.up-cwork__assetitem small { display: block; margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: hsl(var(--muted-foreground)); font-size: 9px; }
+.up-cwork__assetitem .up-btn { flex: none; min-height: 30px; padding: 0 8px; }
+.up-cwork__promptitem { padding: 8px 5px; }
+.up-cwork__promptitem strong { -webkit-line-clamp: 2; }
 .up-cwork__sidefoot { display: flex; justify-content: space-between; padding: 10px 13px; border-top: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-cwork__stage { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 .up-cwork__topbar { position: absolute; top: 12px; left: 12px; right: 12px; z-index: 5; display: flex; align-items: center; justify-content: space-between; gap: 8px; pointer-events: none; }
