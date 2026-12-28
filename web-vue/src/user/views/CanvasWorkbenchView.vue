@@ -149,6 +149,7 @@
             :data-node-type="node.type"
             tabindex="0"
             @pointerdown="onNodePointerDown($event, node)"
+            @contextmenu.prevent.stop="onNodeContextMenu($event, node)"
             @keydown.enter="selectNode(node, $event)"
           >
             <header class="up-cwork__nodehead" title="拖动移动节点" @pointerdown.stop="onNodeHeadPointerDown($event, node)" @dblclick.stop="renameNode(node)">
@@ -252,6 +253,27 @@
             :style="{ left: box.left, top: box.top, width: box.width, height: box.height }"
           />
           <div v-if="minimapViewport" class="up-cwork__minimapviewport" :style="minimapViewport" aria-hidden="true" />
+        </div>
+
+        <div
+          v-if="contextMenu && contextNode"
+          class="up-cwork__contextmenu"
+          role="menu"
+          aria-label="节点右键菜单"
+          :style="{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }"
+          @pointerdown.stop
+          @contextmenu.prevent
+        >
+          <div class="up-cwork__contexttitle">{{ contextNode.title }}</div>
+          <button v-if="contextNode.type === 'text' || contextNode.type === 'image'" type="button" role="menuitem" @click="closeContextMenu(); openSelectedGenerator()">{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedExpand()">扩图</button>
+          <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
+          <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
+          <button type="button" role="menuitem" @click="closeContextMenu(); copySelected()">复制</button>
+          <button type="button" role="menuitem" @click="renameNode(contextNode); closeContextMenu()">重命名</button>
+          <button v-if="contextNode.type === 'group'" type="button" role="menuitem" @click="closeContextMenu(); ungroupSelected()">解组</button>
+          <button type="button" role="menuitem" @click="focusNode(contextNode); closeContextMenu()">居中显示</button>
+          <button type="button" role="menuitem" class="is-danger" @click="closeContextMenu(); deleteSelection()">删除</button>
         </div>
 
         <div v-if="generatorNode" class="up-cwork__gen" aria-label="节点生成面板">
@@ -372,6 +394,7 @@
           <span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + 拖动空白</span><span>框选节点（可追加）</span>
           <span>滚轮</span><span>以指针位置为中心缩放画布</span>
           <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
+          <span>右键节点</span><span>节点操作菜单（生成/编辑、扩图、复制、重命名、删除…）</span>
           <span>双击空白</span><span>在指针位置添加文本节点</span>
         </div>
       </div>
@@ -462,6 +485,7 @@ const sidebarOpen = ref(false)
 const showMinimap = ref(true)
 const shortcutsOpen = ref(false)
 const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
+const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null)
 let minimapPointerId: number | null = null
 const selectedIds = ref<string[]>([])
 const selectedEdgeId = ref('')
@@ -537,6 +561,9 @@ const selectedNodes = computed(() => {
   return (doc.value?.nodes || []).filter((node) => ids.has(node.id))
 })
 const selectedGroups = computed(() => selectedNodes.value.filter((node) => node.type === 'group'))
+const contextNode = computed(() => contextMenu.value
+  ? doc.value?.nodes.find((node) => node.id === contextMenu.value?.nodeId) || null
+  : null)
 const canGroupSelection = computed(() =>
   selectedNodes.value.length >= 2 && selectedNodes.value.every((node) => node.type !== 'group'))
 const selectedImageUrl = computed(() => selectedActionNode.value ? primaryImage(selectedActionNode.value) : '')
@@ -864,6 +891,22 @@ function onNodePointerDown(event: PointerEvent, node: CanvasNodeData): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   selectNode(node, event)
 }
+function closeContextMenu(): void {
+  contextMenu.value = null
+}
+function onNodeContextMenu(event: MouseEvent, node: CanvasNodeData): void {
+  if (!doc.value) return
+  selectedEdgeId.value = ''
+  selectedIds.value = [node.id]
+  const rect = surfaceRef.value?.getBoundingClientRect()
+  let x = event.clientX - (rect?.left || 0)
+  let y = event.clientY - (rect?.top || 0)
+  if (rect) {
+    x = Math.min(Math.max(8, x), Math.max(8, rect.width - 228))
+    y = Math.min(Math.max(8, y), Math.max(8, rect.height - 330))
+  }
+  contextMenu.value = { nodeId: node.id, x, y }
+}
 function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   selectNode(node, event)
@@ -927,6 +970,7 @@ function finishConnection(event: PointerEvent): void {
 function onSurfacePointerDown(event: PointerEvent): void {
   const current = doc.value
   if (!current) return
+  contextMenu.value = null
   if (event.pointerType === 'mouse' && event.button !== 0) return
   if ((event.target as HTMLElement).closest('[data-canvas-node], button, input, textarea, .up-cwork__dock, .up-cwork__zoom, .up-cwork__minimap, .up-cwork__gen')) return
   if (event.shiftKey || event.ctrlKey || event.metaKey) {
@@ -1076,6 +1120,7 @@ function onWheel(event: WheelEvent): void {
   const current = doc.value
   const surface = surfaceRef.value
   if (!current || !surface) return
+  contextMenu.value = null
   event.preventDefault()
   const rect = surface.getBoundingClientRect()
   const cx = event.clientX - rect.left
@@ -1889,6 +1934,7 @@ function onKeyDown(event: KeyboardEvent): void {
     deleteSelection()
   }
   if (event.key === 'Escape') {
+    contextMenu.value = null
     selectedIds.value = []
     selectedEdgeId.value = ''
     sidebarOpen.value = false
@@ -2049,6 +2095,11 @@ onMounted(() => {
 .up-cwork__empty p { margin: 0 0 15px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.6; }
 .up-cwork__empty-actions { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
 .up-cwork__empty small { display: block; margin-top: 12px; color: hsl(var(--muted-foreground)); font-size: 10px; }
+.up-cwork__contextmenu { position: absolute; z-index: 30; display: flex; flex-direction: column; min-width: 180px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card)); box-shadow: 0 16px 42px hsl(var(--foreground) / .18); }
+.up-cwork__contexttitle { margin: 0 0 4px; padding: 5px 8px 7px; overflow: hidden; border-bottom: 1px solid hsl(var(--border)); color: hsl(var(--muted-foreground)); font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.up-cwork__contextmenu button, .up-cwork__contextmenu a { display: block; width: 100%; box-sizing: border-box; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 12px; line-height: 1.35; text-align: left; text-decoration: none; cursor: pointer; }
+.up-cwork__contextmenu button:hover, .up-cwork__contextmenu a:hover { background: hsl(var(--muted)); }
+.up-cwork__contextmenu .is-danger { color: hsl(var(--destructive)); }
 .up-cwork__zoom { position: absolute; top: 72px; right: 16px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .07); backdrop-filter: blur(10px); }
 .up-cwork__zoom input[type="range"] { width: 110px; accent-color: hsl(var(--primary)); }
 .up-cwork__zoomnum { width: 38px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }

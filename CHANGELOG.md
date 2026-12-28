@@ -8,6 +8,12 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.46] 2026-12-29 00:50 — 无限画布：节点右键菜单
+
+- 节点右键（`contextmenu.prevent.stop`）打开节点菜单；右键同时把该节点设为唯一选中（文字/图片节点显示 ✦ 生成/编辑、扩图、查看原图、下载；所有节点有复制、重命名、居中显示、删除；group 有解组）。
+- 菜单按画布边界做 x/y 钳制（防出屏），`pointerdown.stop` 阻止画布平移/框选；点击画布空白/缩放/ Esc 关闭（onSurfacePointerDown/onWheel/onKeyDown）。快捷键弹窗补「右键节点」说明。
+- 验证：`tsc --noEmit`、`npm run build` 通过。真实浏览器：右键文本节点菜单为“✦ 生成/复制/重命名/居中显示/删除”（selected1、left160/top150）；Escape 关闭；右键图片节点菜单为“✦ 编辑/扩图/查看原图/下载/复制/重命名/居中显示/删除”；点“居中显示”菜单关闭且 world transform `translate3d(0,0,0)`→`translate3d(-82px,238px,0)`、selected1；点空白后菜单关闭且 selected0；0 JS异常/0 console error。截图 `migration_20261220/verify_246_contextmenu.png`。上线 `qingmeng-gpt:2.8.46`（digest `sha256:2a4525a6130f0a59759b40bea6845ebb7625b36fdbb2bb69c9a47e95523b1104`，DB快照 `/root/qingmeng_before_326.sql.gz` 120,686,497B，备份 tag `qingmeng/qingmeng-gpt:2.8.46-pre-210-20261228-164334`）。
+
 ## [2.8.45] 2026-12-28 23:40 — GenBox B1：变体 Variant
 
 - GenBox 对比结果图新增「变体」入口；AppDialog 显示参考原图、原提示词（可编辑）；模型从 `image.edit` 目录选择，可选变体数量1–4、质量；显示所选模型价格，明确当前账号余额计费、失败不扣费。
