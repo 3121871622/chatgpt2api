@@ -23,15 +23,33 @@
           <input id="genbox-expand-file" class="up-genboxexpand__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" @change="pickFile" />
           <span class="up-field__hint">{{ sourceName || 'PNG / JPG / WebP / GIF' }}</span>
         </div>
-        <div class="up-genboxexpand__options">
-          <label>扩展方向
-            <select v-model="direction" class="up-input"><option value="all">四周扩展</option><option value="horizontal">左右扩展</option><option value="vertical">上下扩展</option></select>
-          </label>
-          <label>扩展幅度
-            <select v-model.number="percent" class="up-input"><option :value="10">10%</option><option :value="20">20%</option><option :value="30">30%</option><option :value="40">40%</option></select>
-          </label>
+        <div class="up-genboxexpand__mode" role="group" aria-label="扩图方式">
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': expandMode === 'preset' }" :aria-pressed="expandMode === 'preset'" @click="expandMode = 'preset'">9画幅 × 1K/2K/4K 严格预设</button>
+          <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': expandMode === 'custom' }" :aria-pressed="expandMode === 'custom'" @click="expandMode = 'custom'">旧百分比（兼容）</button>
         </div>
-        <p class="up-field__hint">扩图后画布：{{ expandedWidth }} × {{ expandedHeight }} px（最多 2K 长边）</p>
+        <template v-if="expandMode === 'preset'">
+          <div class="up-genboxexpand__tiers" role="group" aria-label="扩图档位">
+            <button v-for="tier in EXPAND_PRESET_TIERS" :key="tier" type="button" :class="{ 'is-selected': presetTier === tier }" :aria-pressed="presetTier === tier" @click="presetTier = tier">{{ tier }}</button>
+          </div>
+          <div class="up-genboxexpand__presets" role="group" aria-label="扩图画幅预设">
+            <button v-for="preset in EXPAND_PRESETS" :key="preset.key" type="button" :class="{ 'is-selected': presetRatio === preset.key }" :aria-pressed="presetRatio === preset.key" @click="presetRatio = preset.key">
+              <span>{{ preset.label }}</span>
+              <strong>{{ preset.sizes[presetTier].width }} × {{ preset.sizes[presetTier].height }}</strong>
+            </button>
+          </div>
+          <p class="up-field__hint">严格按原项目 README 预设像素；不会隐式裁切适配（尺寸不符会阻止入库）。当前目标：{{ targetSize.width }} × {{ targetSize.height }} px。</p>
+        </template>
+        <template v-else>
+          <div class="up-genboxexpand__options">
+            <label>扩展方向
+              <select v-model="direction" class="up-input"><option value="all">四周扩展</option><option value="horizontal">左右扩展</option><option value="vertical">上下扩展</option></select>
+            </label>
+            <label>扩展幅度
+              <select v-model.number="percent" class="up-input"><option :value="10">10%</option><option :value="20">20%</option><option :value="30">30%</option><option :value="40">40%</option></select>
+            </label>
+          </div>
+          <p class="up-field__hint">扩图后画布：{{ expandedWidth }} × {{ expandedHeight }} px（最多 2K 长边）</p>
+        </template>
         <label for="genbox-expand-prompt" class="up-label">补全要求</label>
         <textarea id="genbox-expand-prompt" v-model="prompt" class="up-textarea" rows="3" maxlength="50000" placeholder="可补充希望新增区域出现的场景、风格"></textarea>
         <CreativeGroupSelect />
@@ -43,7 +61,7 @@
         <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <div class="up-genboxexpand__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-          <button type="button" class="up-btn up-btn--primary" :disabled="running || !expandedFile || !modelAvailable" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || fitCropBusy || !expandedFile || !modelAvailable" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
         </div>
         <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
       </section>
@@ -67,10 +85,13 @@
                 <div><dt>实际</dt><dd>{{ actualSizeLabel }}</dd></div>
               </dl>
               <p id="genbox-expand-check-detail" class="up-genboxexpand__verdict" aria-live="polite">{{ resultCheckDetail }}</p>
-              <p class="up-genboxexpand__threshold">抽检阈值：取原图中心 50% 区域，缩至 {{ CENTER_SAMPLE_EDGE }}×{{ CENTER_SAMPLE_EDGE }} 后比较 RGB 平均通道差；≤ {{ CENTER_MEAN_DIFF_THRESHOLD }}/255 视为保留，超过提示「中心画面可能被重绘」。尺寸不符一律阻止入库；跨域受限时只做尺寸校验并提示无法抽检。</p>
+              <p class="up-genboxexpand__threshold">抽检阈值：取原图中心 50% 区域，缩至 {{ CENTER_SAMPLE_EDGE }}×{{ CENTER_SAMPLE_EDGE }} 后比较 RGB 平均通道差；≤ {{ CENTER_MEAN_DIFF_THRESHOLD }}/255 视为保留，超过提示「中心画面可能被重绘」。尺寸不符一律阻止入库；跨域受限时只做尺寸校验并提示无法抽检。预设尺寸不符时可显式点「裁切适配目标尺寸（fit_crop）」，本地居中裁切/缩放后重新校验。</p>
+              <p v-if="fitCropApplied" class="up-field__hint">已显式执行 fit_crop（本地裁切适配），当前校验对象为裁切后的图片。</p>
+              <p v-if="fitCropError" class="up-genboxexpand__blockedhint" role="alert">{{ fitCropError }}</p>
               <div v-if="resultCheck.status === 'failed'" class="up-genboxexpand__checks">
                 <button type="button" class="up-btn up-btn--sm" @click="startResultCheck">重新校验</button>
-                <button type="button" class="up-btn up-btn--sm" :disabled="running" @click="generate">{{ running ? '正在重新生成…' : '重新生成' }}</button>
+                <button type="button" class="up-btn up-btn--sm" :disabled="running || fitCropBusy" @click="generate">{{ running ? '正在重新生成…' : '重新生成' }}</button>
+                <button v-if="expandMode === 'preset' && resultCheck.sizePass === false" type="button" class="up-btn up-btn--sm" :disabled="fitCropBusy || running" @click="applyFitCrop">{{ fitCropBusy ? '正在裁切适配…' : '裁切适配目标尺寸（fit_crop）' }}</button>
                 <button type="button" class="up-btn up-btn--sm up-btn--danger" :disabled="running" @click="overrideOpen = true">仍要保存…</button>
               </div>
               <div v-if="overrideOpen" class="up-alert up-alert--danger up-genboxexpand__confirm" role="alertdialog" aria-labelledby="genbox-expand-override-title">
@@ -109,6 +130,8 @@ import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
+import { EXPAND_PRESETS, EXPAND_PRESET_TIERS, expandPresetSize } from '../genboxExpandPresets'
+import type { ExpandPresetKey, ExpandPresetTier } from '../genboxExpandPresets'
 import {
   CENTER_MEAN_DIFF_THRESHOLD,
   CENTER_SAMPLE_EDGE,
@@ -124,6 +147,9 @@ import { toastSuccess } from '../toast'
 const model = ref('')
 const route = useRoute()
 const quality = ref('auto')
+const expandMode = ref<'preset' | 'custom'>('preset')
+const presetRatio = ref<ExpandPresetKey>('1:1')
+const presetTier = ref<ExpandPresetTier>('2K')
 const direction = ref<'all' | 'horizontal' | 'vertical'>('all')
 const percent = ref(20)
 const prompt = ref('')
@@ -192,11 +218,15 @@ function emptyResultCheck(): ExpandResultCheck {
 const resultCheck = ref<ExpandResultCheck>(emptyResultCheck())
 const resultExpectation = ref<ExpandExpectation | null>(null)
 const overrideOpen = ref(false)
+const fitCropBusy = ref(false)
+const fitCropApplied = ref(false)
+const fitCropError = ref('')
 let validationRun = 0
 
-const targetSize = computed(() =>
-  computeExpandedTarget({ width: sourceWidth.value, height: sourceHeight.value }, direction.value, percent.value),
-)
+const targetSize = computed(() => {
+  if (expandMode.value === 'preset') return expandPresetSize(presetRatio.value, presetTier.value)
+  return computeExpandedTarget({ width: sourceWidth.value, height: sourceHeight.value }, direction.value, percent.value)
+})
 
 const CHECK_LOAD_TIMEOUT_MS = 10000
 
@@ -273,6 +303,8 @@ function sampleCheckImage(image: HTMLImageElement, rect: PixelRect, edge: number
 function invalidateResultCheck(): void {
   validationRun += 1
   overrideOpen.value = false
+  fitCropApplied.value = false
+  fitCropError.value = ''
   resultCheck.value = emptyResultCheck()
 }
 
@@ -365,6 +397,52 @@ async function runResultCheck(url: string, expectation: ExpandExpectation, token
     center,
     meanDiff,
     detail: centerNote,
+  }
+}
+
+/**
+ * Explicit fit_crop permission: crop/scale the model result (cover, centred)
+ * to the exact preset pixels, then revalidate. This never runs unless the
+ * user clicks the button exposed on a size-mismatch failure.
+ */
+async function applyFitCrop(): Promise<void> {
+  if (fitCropBusy.value || !resultUrl.value || !resultExpectation.value) return
+  if (resultCheck.value.sizePass !== false) return
+  fitCropBusy.value = true
+  fitCropError.value = ''
+  try {
+    const target = resultExpectation.value
+    const loaded = await loadCheckImageForPixels(resultUrl.value)
+    if (!loaded || !loaded.readable) throw new Error('当前结果图跨域受限，无法本地裁切适配')
+    const image = loaded.image
+    const canvas = document.createElement('canvas')
+    canvas.width = target.width
+    canvas.height = target.height
+    const ctx = canvas.getContext('2d')
+    if (!ctx) throw new Error('无法创建裁切画布')
+    const cover = Math.max(target.width / image.naturalWidth, target.height / image.naturalHeight)
+    const sw = target.width / cover
+    const sh = target.height / cover
+    const sx = (image.naturalWidth - sw) / 2
+    const sy = (image.naturalHeight - sh) / 2
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'high'
+    ctx.drawImage(image, sx, sy, sw, sh, 0, 0, target.width, target.height)
+    const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'))
+    if (!blob) throw new Error('裁切适配没有生成图片')
+    const form = new FormData()
+    form.append('image', new File([blob], 'genbox-expand-fit-crop.png', { type: 'image/png' }))
+    const uploaded = await workshopApi.uploadImage(form)
+    if (!uploaded?.url) throw new Error('裁切适配已生成，但上传保存失败')
+    resultUrl.value = uploaded.url
+    fitCropApplied.value = true
+    overrideOpen.value = false
+    toastSuccess(`已按 fit_crop 裁切适配为 ${target.width} × ${target.height}`)
+    startResultCheck()
+  } catch (err) {
+    fitCropError.value = errorMessage(err, '裁切适配失败，请稍后重试')
+  } finally {
+    fitCropBusy.value = false
   }
 }
 
@@ -536,10 +614,10 @@ async function loadSourceFromRoute(): Promise<void> {
 }
 onMounted(() => { void loadSourceFromRoute() })
 
-watch([direction, percent], () => { void refreshExpanded() })
+watch([expandMode, presetRatio, presetTier, direction, percent], () => { void refreshExpanded() })
 
 async function generate(): Promise<void> {
-  if (running.value || !expandedFile.value) return
+  if (running.value || fitCropBusy.value || !expandedFile.value) return
   if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
   // The request can outlive a direction/percent change, so remember the exact
   // geometry the result must satisfy (and the source that was sent) up front.
@@ -559,6 +637,7 @@ async function generate(): Promise<void> {
     form.append('prompt', `${prompt.value.trim() || '自然补全扩展区域'}\n\n请只把新增的扩展区域自然补全，保持原始图像区域的主体、构图和细节不变；不得出现边框、白边或重复画面。`)
     form.append('model', model.value)
     form.append('n', '1')
+    if (expandMode.value === 'preset') form.append('size', `${targetSize.value.width}x${targetSize.value.height}`)
     form.append('quality', quality.value)
     form.append('response_format', 'url')
     form.append('images', expandedFile.value, expandedFile.value.name)
@@ -600,6 +679,16 @@ onBeforeUnmount(() => {
 .up-genboxexpand__pick { cursor: pointer; }
 .up-genboxexpand__options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .up-genboxexpand__options label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
+.up-genboxexpand__mode { display: flex; flex-wrap: wrap; gap: 6px; }
+.up-genboxexpand__tiers { display: flex; gap: 6px; }
+.up-genboxexpand__tiers button { flex: 1; padding: 5px 10px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: transparent; color: hsl(var(--muted-foreground)); font: inherit; font-size: 12px; cursor: pointer; }
+.up-genboxexpand__tiers button.is-selected { border-color: hsl(var(--primary)); background: hsl(var(--primary) / .08); color: hsl(var(--foreground)); font-weight: 600; }
+.up-genboxexpand__presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.up-genboxexpand__presets button { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 11px; text-align: left; cursor: pointer; }
+.up-genboxexpand__presets button span { color: hsl(var(--muted-foreground)); }
+.up-genboxexpand__presets button strong { font-family: var(--font-mono); font-size: 10px; font-weight: 500; }
+.up-genboxexpand__presets button.is-selected { border-color: hsl(var(--primary)); background: hsl(var(--primary) / .07); }
+.up-genboxexpand__presets button.is-selected span { color: hsl(var(--primary)); }
 .up-genboxexpand__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .up-genboxexpand__canvas { border: 1px solid hsl(var(--border)); border-radius: 8px; overflow: hidden; background: hsl(var(--muted)); }
 .up-genboxexpand__canvas img { width: 100%; max-height: 600px; object-fit: contain; display: block; }
@@ -626,4 +715,5 @@ onBeforeUnmount(() => {
 .up-genboxexpand__blockedhint { color: hsl(var(--tone-error-strong)); font-size: 12px; font-weight: 600; }
 .up-genboxexpand__empty { display: flex; flex-direction: column; align-items: center; gap: 7px; text-align: center; color: hsl(var(--muted-foreground)); font-size: 12px; padding: 50px 14px; }
 @media (max-width: 1000px) { .up-genboxexpand__grid { grid-template-columns: 1fr; } }
+@media (max-width: 430px) { .up-genboxexpand__presets { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>

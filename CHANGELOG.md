@@ -8,6 +8,13 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.48] 2026-12-29 11:40 — GenBox B1：严格扩图 9画幅×1K/2K/4K 预设
+
+- 新模块 `web-vue/src/user/genboxExpandPresets.ts`：按 GenBox README（commit `1ff26be…`）逐项录入9画幅（1:1/16:9/9:16/4:3/3:4/3:2/2:3/21:9/9:21）×1K/2K/4K的精确像素（共27组；例如1:1=1024/2048/2880、16:9=1168×656/2048×1152/3840×2160等）。
+- `/genbox/expand` 默认改为「9画幅×1K/2K/4K严格预设」：档位按钮1K/2K/4K、9个画幅卡片（显示当前档位精确W×H）；切档/切画幅/切回旧百分比都会重建本地扩展画布并清空旧结果/校验；仍保留「旧百分比（兼容）」10–40%≤2K路径。
+- 严格预设的 `targetSize` 直接来自预设表，生成请求（`/api/user/workshop/edit` FormData）显式带 `size=<targetW>x<targetH>`；沿用尺寸一致性硬校验（尺寸不符阻止入库）。`fit_crop` 仅在尺寸校验失败后显示按钮「裁切适配目标尺寸（fit_crop）」，由用户点击显式授权：本地以 cover 方式居中裁切/缩放到目标像素 → `workshopApi.uploadImage` 保存 → 自动重新校验（仍会校验中心区）；不隐式执行、不调用模型、不扣费。未做 Provider 能力授权表（当前模型仅声明 1024x1024/1024x1536/1536x1024，仍可试用预设）。
+- 验证：`tsc --noEmit` 通过；直接导入预设模块断言9个×3组尺寸全部与README一致。线上浏览器：默认 strict 预设=1:1 2K→预览2048×2048、9张画幅卡；切1K→1024×1024；切4:3→1024×768；切旧百分比→恢复4个选择控件并预览90×67；切回预设1:1 1K、选模型 → 请求体确含 `size=1024x1024`；模型返回1254×1254（`gpt-image-2` 未按请求尺寸）→ strict 检查 is-failed、中心区抽检11.0通过→点击 fit_crop → 结果1024×1024、`已显式执行 fit_crop`、is-passed（尺寸一致、中心区10.5通过）；0 JS异常/0 console error。截图 `migration_20261220/verify_248_expand.png`。上线 `qingmeng-gpt:2.8.48`（digest `sha256:8401930a2438040891ab9f68d95664d7fe51d36f288df03ecd11ef73a5542375`，DB快照 `/root/qingmeng_before_328.sql.gz` 142,747,302B，备份 tag `qingmeng/qingmeng-gpt:2.8.48-pre-210-20261229-033118`）。
+
 ## [2.8.47] 2026-12-29 11:45 — 无限画布 MCP：外部 Agent 读写 Canvas
 
 - 新增 `POST /api/user/canvas/mcp`（Streamable HTTP、无状态 JSON-RPC 2.0）：实现 `initialize`（serverInfo=`qingmeng-canvas`，协议版本回显，tools 能力）、`ping`、`notifications/initialized`（202 空响应）、`tools/list`、`tools/call`；解析错误 -32700、非法请求 -32600、未知方法 -32601、非法参数 -32602；支持 JSON-RPC batch。
