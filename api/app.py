@@ -25,6 +25,7 @@ from api import (
     user_admin_billing,
     user_assets,
     user_billing,
+    user_canvas_mcp,
     user_creative,
     user_creative_state,
     user_growth,
@@ -438,6 +439,7 @@ def create_app() -> FastAPI:
     app.include_router(user_creative.create_router())
     app.include_router(user_assets.create_router())
     app.include_router(user_creative_state.create_router())
+    app.include_router(user_canvas_mcp.create_router())
 
     @app.middleware("http")
     async def guard_large_admin_uploads(request: Request, call_next):

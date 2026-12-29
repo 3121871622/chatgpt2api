@@ -8,6 +8,16 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.47] 2026-12-29 11:45 — 无限画布 MCP：外部 Agent 读写 Canvas
+
+- 新增 `POST /api/user/canvas/mcp`（Streamable HTTP、无状态 JSON-RPC 2.0）：实现 `initialize`（serverInfo=`qingmeng-canvas`，协议版本回显，tools 能力）、`ping`、`notifications/initialized`（202 空响应）、`tools/list`、`tools/call`；解析错误 -32700、非法请求 -32600、未知方法 -32601、非法参数 -32602；支持 JSON-RPC batch。
+- 认证：复用 `require_identity` 验 Bearer，但**只接受 owner_user_id 非空的 role=user 用户端 API 密钥**且 owner active；拒绝 admin、无 owner legacy key；沿用 allowed_ips/过期/停用校验。每用户120次/分钟（`QINGMENG_CANVAS_MCP_RATE_LIMIT` 可调，429+Retry-After）。
+- 8 个工具：`list_canvases`、`read_canvas`、`create_canvas`、`create_node`（text/image）、`update_node`（title/content/prompt/x/y/w/h、image_url 追加主图、reference_url 最多10张）、`connect_nodes`（幂等、禁止自连）、`delete_node`（清连线/组group子引用）、`upload_reference`（base64/DataURL ≤50MB，走现有 `_run_user_upload` 的 magic/尺寸校验并写用户资产；不调用模型、不扣费）。
+- 只读写 `canvas_documents` 现有 state；写入带 base_revision 乐观锁，冲突返回 `state_conflict` 并提示重新 read_canvas。image_url/reference_url 只接受本站 `/images/` 地址（相对或本站绝对），拒绝任意外链 fetch。每次 `tools/call` 写用户审计 `user.canvas_mcp.<tool>`（tool/canvas/node/ok/error，无提示词正文）。
+- 文档 `docs/canvas-mcp.md`（连接/mcpServers 配置/curl/工具表/冲突/安全边界/当前范围）。未接生成计费、group、视频/音频、删除画布/改名/视口。
+- 测试：新增 `tests/test_user_canvas_mcp.py` 4组（认证隔离、工具 round-trip、upload mock+冲突、JSON-RPC错误+限流）；连同 creative_state/portal_auth/workshop/upscale 回归 **58 passed**。
+- 线上真实验收（2026-12-29 11:01 CST）：页面登录创建用户 API 密钥200 → 无 auth 401、admin Bearer `tang1314` 403 → initialize 200 `serverInfo={name:qingmeng-canvas,version:2.8.47}` protocol 2025-03-26 回显、notifications/initialized 202 空响应、tools/list 8个 → create_canvas rev1 → create_node text rev2 → upload_reference 64×48 PNG（返回本站 /images/...）→ create_node image rev3 → update_node 文本 rev4 → reference_url attach 1 张 → connect_nodes edge（rev6）→ read_canvas 2节点1连线、list_canvases node_count2/connection_count1 → 打开 `#/canvas/<id>` 页面 2节点1连线、文本为“MCP 更新后的文本”、标题正确；0 JS异常/0 console error。截图 `migration_20261220/verify_247_canvas_mcp.png`。上线 `qingmeng-gpt:2.8.47`（digest `sha256:bbe4176a318df4c72a502c784032b5cb647256bd7ab4b9dcbb19d7a078f6a7f2`，DB快照 `/root/qingmeng_before_327.sql.gz` 141,110,798B，备份 tag `qingmeng/qingmeng-gpt:2.8.47-pre-210-20261229-030025`）。
+
 ## [2.8.46] 2026-12-29 00:50 — 无限画布：节点右键菜单
 
 - 节点右键（`contextmenu.prevent.stop`）打开节点菜单；右键同时把该节点设为唯一选中（文字/图片节点显示 ✦ 生成/编辑、扩图、查看原图、下载；所有节点有复制、重命名、居中显示、删除；group 有解组）。
