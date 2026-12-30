@@ -338,7 +338,65 @@
             </div>
             <input ref="genRefInput" class="up-cwork__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple @change="onGenRefPick" />
           </div>
-          <textarea v-model="genPrompt" class="up-cwork__genprompt" rows="4" :placeholder="generatorReferenceUrl ? '描述你想怎样修改参考图…' : '描述你想生成的画面…'" aria-label="生成提示词"></textarea>
+          <div class="up-cwork__genpromptwrap">
+            <div class="up-cwork__genprompttools">
+              <button
+                type="button"
+                class="up-cwork__mentiontrigger"
+                :aria-expanded="mentionOpen"
+                aria-haspopup="listbox"
+                aria-controls="canvas-gen-mention-list"
+                title="引用当前画布的其他文本或图片节点"
+                @mousedown.prevent
+                @click="openMentionPickerFromButton"
+              >@ 引用节点</button>
+              <small>输入 @ 可直接过滤节点</small>
+            </div>
+            <textarea
+              ref="genPromptInput"
+              v-model="genPrompt"
+              class="up-cwork__genprompt"
+              rows="4"
+              :placeholder="generatorReferenceUrl ? '描述你想怎样修改参考图…' : '描述你想生成的画面…'"
+              aria-label="生成提示词"
+              aria-autocomplete="list"
+              aria-haspopup="listbox"
+              aria-controls="canvas-gen-mention-list"
+              :aria-activedescendant="mentionActiveOptionId"
+              @input="onGenPromptInput"
+              @click="onGenPromptClick"
+              @keyup="onGenPromptKeyup"
+              @keydown="onGenPromptKeydown"
+              @compositionstart="onGenPromptCompositionStart"
+              @compositionend="onGenPromptCompositionEnd"
+              @blur="onGenPromptBlur"
+            ></textarea>
+            <div v-if="mentionOpen" id="canvas-gen-mention-list" ref="mentionListRef" class="up-cwork__mentionlist" role="listbox" aria-label="引用画布节点">
+              <p v-if="!mentionCandidates.length" class="up-cwork__mentionempty">没有匹配的文本或图片节点</p>
+              <button
+                v-for="(candidate, index) in mentionCandidates"
+                :id="`canvas-gen-mention-option-${index}`"
+                :key="candidate.id"
+                type="button"
+                role="option"
+                class="up-cwork__mentionoption"
+                :class="{ 'is-active': index === mentionActiveIndex }"
+                :aria-selected="index === mentionActiveIndex"
+                :data-mention-index="index"
+                @mousedown.prevent
+                @mouseenter="mentionIndex = index"
+                @click="pickMentionCandidate(candidate)"
+              >
+                <span class="up-cwork__mentionicon" aria-hidden="true">{{ candidate.type === 'image' ? '▧' : 'T' }}</span>
+                <span class="up-cwork__mentiontext">
+                  <strong>@{{ candidate.title }}</strong>
+                  <small>{{ candidate.excerpt }}</small>
+                </span>
+                <span class="up-cwork__mentionkind">{{ candidate.type === 'image' ? '参考图' : '文本' }}</span>
+              </button>
+            </div>
+            <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。</p>
+          </div>
           <p v-if="genLoadingModels" class="up-cwork__genhint">正在读取图像模型…</p>
           <p v-else-if="!genModels.length" class="up-cwork__genhint">{{ genError || creativeCatalogEmptyMessage(genOperation) }}</p>
           <template v-else>
@@ -446,7 +504,7 @@
 
     <AppDialog :open="mcpGuideOpen" title="MCP 接入：让外部 Agent 读写画布" eyebrow="CANVAS MCP" width="680px" @close="mcpGuideOpen = false">
       <div class="up-cwork__mcpguide">
-        <p>在支持 <strong>Streamable HTTP</strong> 的 MCP 客户端（如 Claude Code / Codex 等）中配置下面的服务器，即可让 Agent 查看画布、添加文本/图片节点、连线、上传参考图。</p>
+        <p>在支持 <strong>Streamable HTTP</strong> 的 MCP 客户端（如 Claude Code / Codex 等）中配置下面的服务器，即可让 Agent 查看画布、添加文本/图片节点、连线、上传参考图，并在用户明确确认后按账号钱包生成图片。</p>
         <ol>
           <li>打开 <RouterLink :to="{ name: 'keys' }" class="up-link" @click="mcpGuideOpen = false">用户端 → API 密钥</RouterLink>，新建一条专用密钥（必须是绑定你账号的用户 key；管理员/旧无 owner key 会被拒绝）。</li>
           <li>在 MCP 客户端里使用以下 URL，并把 <code>Authorization: Bearer &lt;用户端 API 密钥&gt;</code> 放进请求头。</li>
@@ -462,8 +520,8 @@
           <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
         </div>
         <pre>{{ mcpConfigText }}</pre>
-        <p><strong>可用工具（11 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes。</p>
-        <p class="up-field__hint">安全边界：只读写你自己画布的 canvas_documents；写入带 revision 冲突保护（update_canvas 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）；不调用生图模型、不扣费；每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+        <p><strong>可用工具（14 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）。</p>
+        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格，仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，任务终态后再次调用 generate_image 会新计费，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
       </div>
     </AppDialog>
 
@@ -512,6 +570,17 @@ import {
 } from '../canvas/document'
 import { fitNodesViewport, screenToWorld, wheelZoomScale, zoomViewportAt } from '../canvas/viewport'
 import { minimapBoxPixels, minimapNodeBox, minimapViewportBox, minimapWorldPoint } from '../canvas/minimap'
+import {
+  CANVAS_MENTION_MAX_IMAGES,
+  CANVAS_MENTION_PER_REFERENCE_LIMIT,
+  CANVAS_MENTION_TOTAL_LIMIT,
+  appendMentionReferenceUrls,
+  canvasMentionCandidates,
+  insertMentionToken,
+  mentionTokenAt,
+  resolveMentionPrompt,
+  type CanvasMentionCandidate,
+} from '../canvas/mentions'
 import {
   canvasDocuments,
   canvasDocumentsError,
@@ -618,6 +687,16 @@ const generatorReferenceUrl = ref('')
 const generatorReferenceUrls = ref<string[]>([])
 const genOperation = ref<'image.generate' | 'image.edit'>('image.generate')
 const genPrompt = ref('')
+const genPromptInput = ref<HTMLTextAreaElement | null>(null)
+const mentionListRef = ref<HTMLDivElement | null>(null)
+const mentionOpen = ref(false)
+const mentionQuery = ref('')
+const mentionStart = ref(0)
+const mentionEnd = ref(0)
+const mentionIndex = ref(0)
+let mentionComposing = false
+let mentionDismissed = false
+let mentionBlurTimer: number | null = null
 const genModel = ref('')
 const genSize = ref('')
 const genCount = ref(1)
@@ -705,7 +784,8 @@ const selectedImageDownloadName = computed(() => {
 })
 const saveLabel = computed(() => {
   if (canvasDocumentsStatus.value === 'saving') return '正在保存…'
-  if (canvasDocumentsStatus.value === 'error' || canvasDocumentsStatus.value === 'conflict') return '保存失败，点击重试'
+  if (canvasDocumentsStatus.value === 'error') return '保存失败，点击重试'
+  if (canvasDocumentsStatus.value === 'conflict') return '云端已更新，请刷新'
   return '已保存'
 })
 const surfaceStyle = computed(() => ({
@@ -849,6 +929,241 @@ const generatorReferenceHint = computed(() => {
 const genCapabilities = computed(() => normalizeModelCapabilities(genModels.value.find((item) => item.model === genModel.value)?.capabilities))
 const genSizeOptions = computed(() => genCapabilities.value.size_options)
 const genCountOptions = computed(() => Array.from({ length: genCapabilities.value.max_n }, (_, index) => index + 1))
+const mentionCandidates = computed(() => canvasMentionCandidates(doc.value?.nodes || [], {
+  excludeId: generatorNodeId.value,
+  query: mentionQuery.value,
+}))
+const mentionActiveIndex = computed(() => {
+  const total = mentionCandidates.value.length
+  return total ? Math.min(Math.max(mentionIndex.value, 0), total - 1) : 0
+})
+const mentionActiveOptionId = computed(() => mentionOpen.value && mentionCandidates.value.length
+  ? `canvas-gen-mention-option-${mentionActiveIndex.value}`
+  : undefined)
+function closeMentionList(): void {
+  mentionOpen.value = false
+  mentionQuery.value = ''
+  mentionIndex.value = 0
+}
+function resetMentionState(): void {
+  closeMentionList()
+  mentionStart.value = 0
+  mentionEnd.value = 0
+  mentionComposing = false
+  mentionDismissed = false
+  if (mentionBlurTimer !== null) {
+    window.clearTimeout(mentionBlurTimer)
+    mentionBlurTimer = null
+  }
+}
+function revealMentionOption(index: number): void {
+  void nextTick(() => {
+    const option = mentionListRef.value?.querySelector<HTMLElement>(`[data-mention-index="${index}"]`)
+    option?.scrollIntoView({ block: 'nearest' })
+  })
+}
+/**
+ * Recompute the mention token from the real textarea value/caret rather than
+ * genPrompt: v-model updates arrive in the same input event and reading the
+ * element keeps the two in lockstep during IME composition and pastes.
+ */
+function refreshMentionFromTextarea(input: HTMLTextAreaElement | null): void {
+  if (!input || !generatorNode.value || mentionDismissed) {
+    if (mentionOpen.value) closeMentionList()
+    return
+  }
+  if (input.selectionStart !== input.selectionEnd) {
+    if (mentionOpen.value) closeMentionList()
+    return
+  }
+  const token = mentionTokenAt(input.value, input.selectionStart)
+  if (!token) {
+    if (mentionOpen.value) closeMentionList()
+    return
+  }
+  const changed = !mentionOpen.value || token.query !== mentionQuery.value || token.start !== mentionStart.value
+  mentionStart.value = token.start
+  mentionEnd.value = token.end
+  mentionQuery.value = token.query
+  mentionOpen.value = true
+  if (changed) mentionIndex.value = 0
+}
+function onGenPromptInput(event: Event): void {
+  // IME composition text is provisional: do not filter on pinyin and never
+  // intercept Enter/arrow keys until compositionend delivers the final text.
+  if (mentionComposing || (event as InputEvent).isComposing) return
+  mentionDismissed = false
+  refreshMentionFromTextarea(event.target as HTMLTextAreaElement)
+}
+function onGenPromptClick(event: MouseEvent): void {
+  if (mentionComposing) return
+  mentionDismissed = false
+  refreshMentionFromTextarea(event.target as HTMLTextAreaElement)
+}
+function onGenPromptKeyup(event: KeyboardEvent): void {
+  if (mentionComposing || event.isComposing) return
+  if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return
+  refreshMentionFromTextarea(event.target as HTMLTextAreaElement)
+}
+function onGenPromptCompositionStart(): void {
+  mentionComposing = true
+}
+function onGenPromptCompositionEnd(event: CompositionEvent): void {
+  mentionComposing = false
+  mentionDismissed = false
+  const input = event.target as HTMLTextAreaElement
+  void nextTick(() => refreshMentionFromTextarea(input))
+}
+function onGenPromptBlur(): void {
+  if (!mentionOpen.value) return
+  if (mentionBlurTimer !== null) window.clearTimeout(mentionBlurTimer)
+  mentionBlurTimer = window.setTimeout(() => {
+    mentionBlurTimer = null
+    const active = document.activeElement as HTMLElement | null
+    if (active === genPromptInput.value || (active && mentionListRef.value?.contains(active))) return
+    closeMentionList()
+  }, 0)
+}
+function onGenPromptKeydown(event: KeyboardEvent): void {
+  if (mentionComposing || event.isComposing || event.keyCode === 229) return
+  if (!mentionOpen.value) return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    mentionDismissed = true
+    closeMentionList()
+    return
+  }
+  const total = mentionCandidates.value.length
+  if (!total) return
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    const delta = event.key === 'ArrowDown' ? 1 : -1
+    mentionIndex.value = (mentionActiveIndex.value + delta + total) % total
+    revealMentionOption(mentionIndex.value)
+    return
+  }
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    const candidate = mentionCandidates.value[mentionActiveIndex.value]
+    if (candidate) pickMentionCandidate(candidate)
+  }
+}
+function openMentionPickerFromButton(): void {
+  const input = genPromptInput.value
+  if (!input || !generatorNode.value) return
+  const value = genPrompt.value
+  // The trigger uses mousedown.prevent so an unfocused textarea keeps its
+  // stale caret at 0; append at the end in that case instead of the start.
+  const focused = document.activeElement === input
+  const selectionStart = focused ? Math.max(0, Math.min(value.length, input.selectionStart ?? value.length)) : value.length
+  const selectionEnd = focused ? Math.max(selectionStart, Math.min(value.length, input.selectionEnd ?? selectionStart)) : value.length
+  let start = selectionStart
+  let end = selectionEnd
+  let query = ''
+  if (start === end) {
+    const token = mentionTokenAt(value, start)
+    if (token) {
+      start = token.start
+      end = token.end
+      query = token.query
+    }
+  }
+  mentionStart.value = start
+  mentionEnd.value = end
+  mentionQuery.value = query.trim()
+  mentionIndex.value = 0
+  mentionDismissed = false
+  mentionOpen.value = true
+  void nextTick(() => {
+    input.focus()
+    revealMentionOption(0)
+  })
+}
+/**
+ * The image node's primary image joins the existing reference list without
+ * reordering uploaded references. A text node contributes its `@标题` token
+ * only; its content is expanded at send time.
+ */
+function pickMentionCandidate(candidate: CanvasMentionCandidate): void {
+  const node = generatorNode.value
+  if (!node) return
+  const value = genPrompt.value
+  const start = Math.max(0, Math.min(value.length, mentionStart.value))
+  const end = Math.max(start, Math.min(value.length, mentionEnd.value))
+  if (candidate.type === 'image') {
+    if (!candidate.previewUrl) {
+      toastError(`「${candidate.title}」还没有可用的图片，未添加参考图`)
+      return
+    }
+    const currentRefs = generatorReferenceUrls.value
+    const nextRefs = appendMentionReferenceUrls(currentRefs, [candidate.previewUrl], CANVAS_MENTION_MAX_IMAGES)
+    const added = nextRefs.length > currentRefs.length
+    if (!added && !currentRefs.includes(candidate.previewUrl)) {
+      toastError('最多支持 10 张参考图，请先移除部分参考图再引用该图片节点')
+      return
+    }
+    if (added) {
+      remember()
+      const storedRefs = node.metadata.referenceUrls || []
+      node.metadata.referenceUrls = storedRefs.includes(candidate.previewUrl)
+        ? storedRefs
+        : [...storedRefs, candidate.previewUrl]
+      generatorReferenceUrls.value = nextRefs
+      generatorReferenceUrl.value = nextRefs[0] || candidate.previewUrl
+      genError.value = ''
+    }
+    if (generatorReferenceUrls.value.length && genOperation.value !== 'image.edit') {
+      genOperation.value = 'image.edit'
+      void reloadModelsAfterMentionEdit()
+    }
+  }
+  const insertion = insertMentionToken(value, start, end, candidate.title)
+  genPrompt.value = insertion.value
+  mentionDismissed = true
+  closeMentionList()
+  mentionStart.value = 0
+  mentionEnd.value = 0
+  void nextTick(() => {
+    const input = genPromptInput.value
+    if (!input) return
+    input.focus()
+    try { input.setSelectionRange(insertion.caret, insertion.caret) } catch { /* selection API may be unavailable */ }
+  })
+}
+/** An added reference turns a plain generation into image.edit: reload that catalog. */
+async function reloadModelsAfterMentionEdit(): Promise<void> {
+  const node = generatorNode.value
+  if (!node || genOperation.value !== 'image.edit') return
+  const run = ++generatorOpenRun
+  const nodeId = node.id
+  genLoadingModels.value = true
+  genError.value = ''
+  genModels.value = []
+  try {
+    const items = await ensureCreativeCatalog('image.edit')
+    if (run !== generatorOpenRun || generatorNodeId.value !== nodeId) return
+    genModels.value = items
+    if (!items.length) {
+      genError.value = creativeCatalogEmptyMessage('image.edit')
+      return
+    }
+    const selected = items.find((item) => item.model === genModel.value)
+      || items.find((item) => item.model === node.metadata.model)
+      || items[0]
+    genModel.value = selected.model
+    const capabilities = normalizeModelCapabilities(selected.capabilities)
+    if (!capabilities.size_options.some((option) => option.value === genSize.value)) {
+      genSize.value = capabilities.size_options[0]?.value || ''
+    }
+    if (genCount.value > capabilities.max_n) genCount.value = capabilities.max_n
+  } catch (err) {
+    if (run !== generatorOpenRun || generatorNodeId.value !== nodeId) return
+    genError.value = errorMessage(err, '图像模型目录加载失败')
+  } finally {
+    if (run === generatorOpenRun && generatorNodeId.value === nodeId) genLoadingModels.value = false
+  }
+}
 function assistantContextNodes(): CanvasNodeData[] {
   const current = doc.value
   if (!current) return []
@@ -1832,6 +2147,7 @@ function closeGenerator(): void {
   generatorReferenceUrls.value = []
   genError.value = ''
   genLoadingModels.value = false
+  resetMentionState()
 }
 async function openSelectedGenerator(): Promise<void> {
   const node = selectedActionNode.value
@@ -1852,6 +2168,7 @@ async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } 
   const retry = options.retry === true
   const run = ++generatorOpenRun
   assistantOpen.value = false
+  resetMentionState()
   generatorNodeId.value = node.id
   genError.value = ''
   generatorReferenceUrls.value = retry ? retryReferenceUrlsForNode(node) : referenceUrlsForNode(node)
@@ -1915,12 +2232,13 @@ async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } 
     }
   }
 }
-async function generateForNode(): Promise<void> {
+async function generateForNode(expectedNodeId = ''): Promise<void> {
   const current = doc.value
   const node = generatorNode.value
   if (!current || !node || genBusy.value) return
-  const prompt = genPrompt.value.trim()
-  if (!prompt) { genError.value = '请先输入提示词'; return }
+  if (expectedNodeId && node.id !== expectedNodeId) return
+  const visiblePrompt = genPrompt.value.trim()
+  if (!visiblePrompt) { genError.value = '请先输入提示词'; return }
   if (!genModel.value) { genError.value = '当前没有可用的图像模型'; return }
   if (!genModels.value.some((item) => item.model === genModel.value)) {
     genError.value = '当前模型不可用，请重新选择模型'
@@ -1935,6 +2253,15 @@ async function generateForNode(): Promise<void> {
     genError.value = '当前张数超过所选模型的支持上限，请重新选择'
     return
   }
+  // Keep `@标题` visible while editing; a text-node token becomes its content
+  // only in the request payload. Image tokens stay in the prompt because the
+  // image itself was already added to the reference list.
+  const prompt = resolveMentionPrompt(visiblePrompt, current.nodes, {
+    excludeId: node.id,
+    perReferenceLimit: CANVAS_MENTION_PER_REFERENCE_LIMIT,
+    totalLimit: CANVAS_MENTION_TOTAL_LIMIT,
+  }).text
+  closeMentionList()
   genBusy.value = true
   genError.value = ''
   remember()
@@ -1948,7 +2275,7 @@ async function generateForNode(): Promise<void> {
   const requestSize = genSize.value
   const requestQuality = genQuality.value
   const requestCount = genCount.value
-  node.metadata.prompt = prompt
+  node.metadata.prompt = visiblePrompt
   node.metadata.model = requestModel
   node.metadata.size = requestSize
   node.metadata.quality = requestQuality
@@ -1984,7 +2311,7 @@ async function generateForNode(): Promise<void> {
       const imageNode = createCanvasNode('image', node.position.x + node.width + 80, node.position.y)
       imageNode.title = '生成图片'
       imageNode.metadata = {
-        prompt,
+        prompt: visiblePrompt,
         model: requestModel,
         size: requestSize,
         quality: requestQuality,
@@ -2002,7 +2329,7 @@ async function generateForNode(): Promise<void> {
       if (generatorNodeId.value === node.id) {
         selectedIds.value = [imageNode.id]
         generatorNodeId.value = imageNode.id
-        genPrompt.value = prompt
+        genPrompt.value = visiblePrompt
         void openGenerator(imageNode)
       }
       toastSuccess(`已生成 ${images.length} 张图片并创建图片节点`)
@@ -2057,10 +2384,13 @@ async function retryGenerationForNode(node: CanvasNodeData): Promise<void> {
       selectedEdgeId.value = ''
       selectedIds.value = [node.id]
       await openGenerator(node, { retry: true })
+      // openGenerator may have been superseded by another node selection while
+      // it awaited the catalog. Never let A's retry become a paid request on B.
+      if (generatorNodeId.value !== node.id || selectedActionNode.value?.id !== node.id) return
       // Missing model/catalog errors stay visible in the panel; no request is sent.
       if (genError.value) return
     }
-    await generateForNode()
+    await generateForNode(node.id)
   } finally {
     if (retryingNodeId.value === node.id) retryingNodeId.value = ''
   }
@@ -2079,6 +2409,11 @@ watch(
     else closeGenerator()
   },
 )
+watch(generatorNodeId, (id) => {
+  // toggleAssistant clears the generator id directly; never leave a mention
+  // popup (or its pending blur timer) behind when the panel closes.
+  if (!id) resetMentionState()
+})
 
 function assistantContextText(): string {
   const nodes = assistantContextNodes()
@@ -2238,7 +2573,8 @@ function scheduleSave(): void {
   saveTimer = window.setTimeout(() => { void persist() }, 600)
 }
 function retrySave(): void {
-  if (canvasDocumentsStatus.value === 'error' || canvasDocumentsStatus.value === 'conflict') void persist()
+  if (canvasDocumentsStatus.value === 'error') void persist()
+  else if (canvasDocumentsStatus.value === 'conflict') toastError('云端画布已更新；本次修改未覆盖云端，请刷新页面合并后再保存')
 }
 async function persist(): Promise<void> {
   if (saveTimer !== null) {
@@ -2421,13 +2757,15 @@ async function settleStaleLoading(current: CanvasDocument): Promise<void> {
       recoverNodeFromUsage(current, node, match.preview_image_url, String(match.call_id))
       recovered += 1
       changed = true
-    } else if (!usageFailed && now - startedAt < STALE_RECOVERY_GRACE_MS && now - startedAt >= 0) {
+    } else if (now - startedAt < STALE_RECOVERY_GRACE_MS && now - startedAt >= 0) {
       needsRetry = true
     } else {
       node.metadata.status = 'error'
       node.metadata.errorDetails = candidates.length > 1
         ? '页面刷新后有多条可能匹配的调用，无法确认属于这个节点；已停止「生成中」，请到调用日志确认后重新生成。'
-        : '页面刷新或切换后没有收到生成结果，已停止「生成中」。如果调用日志已显示成功，请重新编辑或以该结果图继续。'
+        : usageFailed
+          ? '调用日志暂时读取失败，已停止「生成中」；稍后可重试或在调用日志确认成功图。'
+          : '页面刷新或切换后没有收到生成结果，已停止「生成中」。如果调用日志已显示成功，请重新编辑或以该结果图继续。'
       delete node.metadata.generationStartedAt
       changed = true
     }
@@ -2446,6 +2784,10 @@ async function loadDoc(): Promise<void> {
   if (staleLoadingTimer !== null) {
     window.clearTimeout(staleLoadingTimer)
     staleLoadingTimer = null
+  }
+  if (mentionBlurTimer !== null) {
+    window.clearTimeout(mentionBlurTimer)
+    mentionBlurTimer = null
   }
   loading.value = true
   ready = false
@@ -2474,6 +2816,10 @@ function onBeforeUnmount(): void {
   if (staleLoadingTimer !== null) {
     window.clearTimeout(staleLoadingTimer)
     staleLoadingTimer = null
+  }
+  if (mentionBlurTimer !== null) {
+    window.clearTimeout(mentionBlurTimer)
+    mentionBlurTimer = null
   }
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerup', onPointerEnd)
@@ -2641,6 +2987,22 @@ onMounted(() => {
 .up-cwork__genhead strong { font-size: 13px; }
 .up-cwork__genhead span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-cwork__genprompt { width: 100%; min-height: 84px; box-sizing: border-box; resize: vertical; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 12px; line-height: 1.5; }
+.up-cwork__genpromptwrap { display: flex; flex-direction: column; gap: 5px; }
+.up-cwork__genprompttools { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.up-cwork__mentiontrigger { flex: none; min-height: 28px; padding: 3px 8px; border: 1px solid hsl(var(--primary) / .35); border-radius: 5px; background: hsl(var(--primary) / .07); color: hsl(var(--primary)); font: inherit; font-size: 10px; font-weight: 600; cursor: pointer; }
+.up-cwork__mentiontrigger:hover { background: hsl(var(--primary) / .14); }
+.up-cwork__mentiontrigger:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.up-cwork__genprompttools small { color: hsl(var(--muted-foreground)); font-size: 9px; line-height: 1.3; text-align: right; }
+.up-cwork__mentionlist { display: flex; flex-direction: column; gap: 2px; max-height: 228px; overflow-y: auto; padding: 4px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--background)); box-shadow: 0 8px 22px hsl(var(--foreground) / .1); }
+.up-cwork__mentionoption { display: flex; align-items: center; gap: 7px; width: 100%; min-height: 38px; padding: 5px 6px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--foreground)); font: inherit; text-align: left; cursor: pointer; }
+.up-cwork__mentionoption:hover, .up-cwork__mentionoption.is-active { background: hsl(var(--primary) / .1); }
+.up-cwork__mentionoption:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: -2px; }
+.up-cwork__mentionicon { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 24px; height: 24px; border-radius: 5px; background: hsl(var(--primary) / .12); color: hsl(var(--primary)); font-size: 10px; font-weight: 700; }
+.up-cwork__mentiontext { display: flex; flex: 1; flex-direction: column; gap: 1px; min-width: 0; }
+.up-cwork__mentiontext strong { overflow: hidden; color: hsl(var(--foreground)); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.up-cwork__mentiontext small { overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+.up-cwork__mentionkind { flex: none; color: hsl(var(--muted-foreground)); font-size: 9px; }
+.up-cwork__mentionempty { margin: 0; padding: 8px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-cwork__genfield { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-cwork__genfield select { width: 100%; height: 30px; padding: 0 5px; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 11px; }
 .up-cwork__genrow { display: flex; gap: 6px; }
@@ -2710,6 +3072,8 @@ onMounted(() => {
   .up-cwork__zoom input[type="range"] { width: 72px; }
   .up-cwork__minimap { display: none; }
   .up-cwork__gen { top: auto; right: 8px; bottom: 68px; left: 8px; width: auto; max-height: 58%; }
+  .up-cwork__mentiontrigger { min-height: 36px; }
+  .up-cwork__mentionoption { min-height: 44px; }
   .up-cwork__dock { bottom: 10px; justify-content: flex-start; max-width: calc(100% - 16px); }
   .up-cwork__dock .up-btn, .up-cwork__zoom .up-btn { min-height: 40px; }
   .up-cwork__doctitle { max-width: 130px; }

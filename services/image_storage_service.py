@@ -1533,6 +1533,31 @@ class ImageStorageService:
                 raise HTTPException(status_code=404, detail="image not found") from exc
         raise HTTPException(status_code=404, detail="image not found")
 
+    def get_byte_size(self, rel: str) -> int:
+        """Return the stored size without loading remote/local image bytes.
+
+        Used to reject oversized inputs before reading (e.g. prompt reverse).
+        Returns 0 when the index has no usable size; callers may then read and
+        enforce their own limit.
+        """
+        safe_rel = normalize_image_relative_path(rel)
+        if not _is_image_rel(safe_rel):
+            raise HTTPException(status_code=404, detail="image not found")
+        with self._index_guard():
+            item = self._load_clean_index().get(safe_rel)
+        if not isinstance(item, dict):
+            raise HTTPException(status_code=404, detail="image not found")
+        path = image_local_path(safe_rel)
+        if bool(item.get("local")) and path.is_file():
+            try:
+                return path.stat().st_size
+            except OSError:
+                pass
+        try:
+            return max(0, int(item.get("size") or 0))
+        except (TypeError, ValueError):
+            return 0
+
     def record_genbox_push(self, rel: str, *, status: str, sha256: str, updated_at: str) -> dict[str, str]:
         safe_rel = normalize_image_relative_path(rel)
         if not _is_image_rel(safe_rel):

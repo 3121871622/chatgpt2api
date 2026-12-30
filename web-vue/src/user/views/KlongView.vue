@@ -5,7 +5,7 @@
         <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
-      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。想直接写提示词、管理参数并看结果网格，请切到「图片」页签；Agent 改写与图片生成的实际费用以调用账单为准。
+      对话式创作：说出想法，Agent 整理成完整提示词；只有你点击生成按钮后才会提交图像任务并计费，失败不会自动重试。想直接写提示词、管理参数并看结果网格，请切到「图片」页签；Agent 改写与图片生成的实际费用以调用账单为准。
     </PageHead>
     <KlongTabs active="agent" />
     <CreativeCloudStatus :status="klongCloudStatus" :message="klongCloudMessage" />
@@ -44,17 +44,63 @@
             <p class="up-klongmsg__text">{{ message.content }}</p>
             <pre v-if="message.prompt" class="up-klongmsg__prompt">{{ message.prompt }}</pre>
             <div v-if="message.role === 'assistant' && message.prompt" class="up-klongmsg__actions">
-              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="message.generating || !imageModelAvailable || message.status === 'running'" @click="generate(message)">
-                <UiIcon :name="message.generating ? 'loader' : 'image'" :size="14" />{{ message.generating ? '生成中…' : (message.images?.length ? '再生成一张' : '生成图片') }}
+              <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="message.generating || !imageModelAvailable" :aria-busy="message.generating || undefined" @click="generate(message)">
+                <UiIcon :name="message.generating ? 'loader' : 'image'" :size="14" />{{ generateButtonLabel(message) }}
               </button>
-              <button type="button" class="up-btn up-btn--sm" @click="askChange(message)">让 Agent 修改</button>
+              <button type="button" class="up-btn up-btn--sm" :disabled="message.generating" @click="askChange(message)">让 Agent 修改</button>
               <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(message.prompt)">复制提示词</button>
-              <button type="button" class="up-btn up-btn--sm" @click="editPrompt(message)">编辑提示词</button>
+              <button type="button" class="up-btn up-btn--sm" :disabled="message.generating" @click="editPrompt(message)">编辑提示词</button>
             </div>
-            <div v-if="message.generating" class="up-klongmsg__wait"><UiIcon name="loader" :size="18" /><span>正在生成图片，通常需要几十秒…</span></div>
-            <div v-else-if="message.error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ message.error }}</div></div>
-            <div v-else-if="message.images?.length" class="up-klongmsg__images">
-              <figure v-for="(url, index) in message.images" :key="url"><img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" /><figcaption><button type="button" class="up-linkbtn" @click="useResultAsReference(url)">作为参考图</button><button type="button" class="up-linkbtn" @click="saveResultToLibrary(message, url)">存媒体库</button><a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a><a :href="url" :download="`klong-result-${index + 1}.png`" class="up-link">下载</a></figcaption></figure>
+            <p v-if="message.role === 'assistant' && message.prompt" class="up-klongmsg__gate">只有点击生成按钮才会提交图像任务并计费；失败不会自动重试。</p>
+            <div v-if="message.generating" class="up-klongmsg__wait" role="status" aria-live="polite">
+              <UiIcon name="loader" :size="18" />
+              <span>{{ generationProgressText(message) }}</span>
+              <span v-if="message.generation?.taskId" class="up-mono up-klongmsg__taskid">任务 {{ message.generation.taskId }}</span>
+              <span v-if="message.generation?.mode === 'edit'" class="up-field__hint">参考图编辑为同步请求，请保持页面打开。</span>
+              <span v-else class="up-field__hint">离开页面不会取消任务，可在任务历史查看。</span>
+            </div>
+            <div v-if="message.generation" class="up-klongmsg__genmeta" role="group" aria-label="本次图像生成设置与计费说明">
+              <div class="up-klongmsg__genmetaline">
+                <span class="up-klongmsg__mode">{{ message.generation.mode === 'edit' ? '参考图编辑' : '文生图' }}</span>
+                <span class="up-mono">{{ message.generation.modelLabel }}</span>
+                <span>{{ message.generation.sizeLabel }}</span>
+                <span>{{ message.generation.count }} 张</span>
+                <span>质量 {{ message.generation.qualityLabel }}</span>
+                <span v-if="message.generation.mode === 'edit' && message.generation.referenceName">参考图：{{ message.generation?.referenceName }}</span>
+              </div>
+              <p class="up-klongmsg__billing">{{ message.generation.billing }}</p>
+              <div v-if="message.generation.taskId" class="up-klongmsg__genmetafoot">
+                <span class="up-mono">任务 {{ message.generation.taskId }}</span>
+                <RouterLink to="/tasks" class="up-link">任务历史</RouterLink>
+              </div>
+            </div>
+            <div v-if="!message.generating && message.generation?.status === 'detached'" class="up-alert up-alert--info" role="status">
+              <UiIcon name="alert" :size="15" />
+              <div class="up-alert__body">
+                <template v-if="message.generation?.taskId">已停止在这个页面等待；图像任务没有取消，仍可能在后台继续。可到 <RouterLink to="/tasks" class="up-link">任务历史</RouterLink> 查看结果。</template>
+                <template v-else>页面刷新或离开后已停止等待；如果任务已提交，可在 <RouterLink to="/tasks" class="up-link">任务历史</RouterLink> 查看进展。</template>
+                本页不会自动重试。
+              </div>
+            </div>
+            <div v-if="message.error" class="up-alert up-alert--warning" role="alert">
+              <UiIcon name="alert" :size="15" />
+              <div class="up-alert__body">
+                {{ message.error }}
+                <span v-if="message.generation?.status === 'failed'" class="up-klongmsg__failhint">本次未自动重试；点击上方「重试生成」会按当前设置重新提交并计费。</span>
+              </div>
+            </div>
+            <p v-if="!message.generating && message.generation?.status === 'failed' && message.images?.length" class="up-klongmsg__gate">下方是本次失败前已成功生成的结果。</p>
+            <div v-if="!message.generating && message.images?.length" class="up-klongmsg__images">
+              <figure v-for="(url, index) in message.images" :key="url">
+                <img :src="url" :alt="`Agent 生成图片 ${index + 1}`" loading="lazy" />
+                <figcaption>
+                  <button type="button" class="up-linkbtn" @click="useResultAsReference(url)">作为参考图</button>
+                  <button type="button" class="up-linkbtn" @click="continueInStudio(message, url)">去图片台继续编辑</button>
+                  <button type="button" class="up-linkbtn" @click="saveResultToLibrary(message, url)">存媒体库</button>
+                  <a :href="url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a>
+                  <a :href="url" :download="`klong-result-${index + 1}.png`" class="up-link">下载</a>
+                </figcaption>
+              </figure>
             </div>
           </article>
         </div>
@@ -166,14 +212,15 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import KlongTabs from '../components/KlongTabs.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
-import { cancelWorkshopTaskPolls, errorMessage, workshopApi } from '../api'
+import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
@@ -184,6 +231,23 @@ import { useUserAuthStore } from '../stores/auth'
 import { toastSuccess } from '../toast'
 import type { CreativeOperation, PriceItem } from '../types'
 
+type KlongGeneration = {
+  mode: 'generate' | 'edit'
+  model: string
+  modelLabel: string
+  size: string
+  sizeLabel: string
+  count: number
+  quality: string
+  qualityLabel: string
+  billing: string
+  taskId: string
+  status: 'submitting' | 'queued' | 'running' | 'succeeded' | 'failed' | 'detached'
+  startedAt: number
+  finishedAt?: number
+  referenceName?: string
+}
+
 type KlongMessage = {
   id: string
   role: 'user' | 'assistant'
@@ -192,23 +256,62 @@ type KlongMessage = {
   images: string[]
   error: string
   generating: boolean
-  status?: 'running' | 'error'
+  /** The settings and billing snapshot of the latest explicit generation for this reply. */
+  generation?: KlongGeneration
 }
 type KlongSession = { id: string; title: string; messages: KlongMessage[]; updatedAt: number }
 
-function normalizeKlongMessages(raw: unknown): KlongMessage[] {
+const KLONG_GENERATION_STATUSES: KlongGeneration['status'][] = ['submitting', 'queued', 'running', 'succeeded', 'failed', 'detached']
+
+function textOf(value: unknown): string {
+  return typeof value === 'string' ? value : ''
+}
+
+function normalizeKlongGeneration(raw: unknown): KlongGeneration | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const value = raw as Record<string, unknown>
+  const status = textOf(value.status) as KlongGeneration['status']
+  if (!KLONG_GENERATION_STATUSES.includes(status)) return undefined
+  const quality = textOf(value.quality) || 'auto'
+  return {
+    mode: value.mode === 'edit' ? 'edit' : 'generate',
+    model: textOf(value.model),
+    modelLabel: textOf(value.modelLabel) || textOf(value.model),
+    size: textOf(value.size),
+    sizeLabel: textOf(value.sizeLabel) || textOf(value.size) || '默认尺寸',
+    count: Math.max(1, Math.trunc(Number(value.count) || 1)),
+    quality,
+    qualityLabel: textOf(value.qualityLabel) || qualityText(quality),
+    billing: textOf(value.billing),
+    taskId: textOf(value.taskId),
+    // A restored tab can no longer watch the poll it started. Keep the task id
+    // and tell the user it may still be running instead of pretending it failed.
+    status: status === 'submitting' || status === 'queued' || status === 'running' ? 'detached' : status,
+    startedAt: Number(value.startedAt) || 0,
+    ...(Number(value.finishedAt) ? { finishedAt: Number(value.finishedAt) } : {}),
+    ...(textOf(value.referenceName) ? { referenceName: textOf(value.referenceName) } : {}),
+  }
+}
+
+function normalizeKlongMessages(raw: unknown, limit = 40): KlongMessage[] {
   if (!Array.isArray(raw)) return []
-  return raw
-    .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-    .map((m) => ({
-      ...m,
-      images: Array.isArray(m.images) ? m.images : [],
-      prompt: typeof m.prompt === 'string' ? m.prompt : '',
-      content: typeof m.content === 'string' ? m.content : '',
-      error: '',
-      generating: false,
-    }))
-    .slice(-40) as KlongMessage[]
+  const list = raw
+    .filter((m) => m && typeof m === 'object' && ((m as { role?: unknown }).role === 'user' || (m as { role?: unknown }).role === 'assistant'))
+    .map((rawMessage): KlongMessage => {
+      const m = rawMessage as Record<string, unknown>
+      const generation = normalizeKlongGeneration(m.generation)
+      return {
+        id: typeof m.id === 'string' && m.id ? m.id : newId(),
+        role: m.role as KlongMessage['role'],
+        content: textOf(m.content),
+        prompt: textOf(m.prompt),
+        images: Array.isArray(m.images) ? m.images.filter((url): url is string => typeof url === 'string' && !!url) : [],
+        error: textOf(m.error),
+        generating: false,
+        ...(generation ? { generation } : {}),
+      }
+    })
+  return limit > 0 ? list.slice(-limit) : list
 }
 function normalizeKlongSessions(raw: unknown): KlongSession[] {
   if (!Array.isArray(raw)) return []
@@ -218,14 +321,18 @@ function normalizeKlongSessions(raw: unknown): KlongSession[] {
     .map((item): KlongSession => ({
       id: item.id,
       title: item.title,
-      messages: Array.isArray(item.messages) ? item.messages as KlongMessage[] : [],
+      messages: Array.isArray(item.messages) ? normalizeKlongMessages(item.messages, 0) : [],
       updatedAt: Number(item.updatedAt) || Date.now(),
     }))
 }
 
 const KEY = 'qm_klong_agent_chat_v1'
 const SESSIONS_KEY = 'qm_klong_sessions_v1'
+const STUDIO_PREFILL_KEY = 'qm_klong_studio_prefill'
+const STUDIO_REFERENCE_PREFILL_KEY = 'qm_klong_studio_reference_prefill'
+const QUALITY_LABELS: Record<string, string> = { auto: '自动', high: '高质量', medium: '标准', low: '快速' }
 const auth = useUserAuthStore()
+const router = useRouter()
 const ideas = ['雨夜霓虹街头的橘猫，电影感竖版', '用等距视角画一台透明外壳的复古相机', '给上一轮画面换成水彩插画风格，保留构图']
 const skills = [
   { id: 'none', label: '通用创作', description: '', instruction: '' },
@@ -281,7 +388,10 @@ const maskPreview = ref('')
 const maskName = ref('')
 let maskObjectUrl = ''
 const maskEditorOpen = ref(false)
-const id = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+function newId(): string {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+const id = newId
 
 const imageOperation = computed<CreativeOperation>(() => (referenceFile.value ? 'image.edit' : 'image.generate'))
 const {
@@ -354,10 +464,56 @@ const klongBillingHint = computed(() => {
     ? (priceIsFree(chat) ? 'Agent 改写当前免费' : `Agent 改写按所选文本模型 token 计费（${priceText(chat)}）`)
     : 'Agent 改写按所选文本模型 token 计费'
   const imageText = image
-    ? (priceIsFree(image) ? '生成图片当前免费' : `点「生成图片」按所选图像模型单价另计（${priceText(image)}）`)
-    : '点「生成图片」按所选图像模型单价计费'
+    ? (priceIsFree(image) ? '生成图片当前免费' : `点「生成这张图」按所选图像模型单价另计（${priceText(image)}）`)
+    : '点「生成这张图」按所选图像模型单价计费'
   return `${chatText}；${imageText}。实际金额以调用账单为准。`
 })
+
+function qualityText(value: string): string {
+  return QUALITY_LABELS[value] || value
+}
+
+/** Billing wording snapshotted with each submitted generation, so later setting changes cannot rewrite it. */
+function generationBillingText(model: PriceItem | null, n: number): string {
+  if (!model) return '费用以调用账单为准。'
+  if (priceIsFree(model)) return '当前模型免费，本次不产生模型费用。'
+  const cents = effectivePriceCents(model)
+  if (model.unit === 'image') {
+    const total = cents * Math.max(1, n)
+    return `按次计费：${n} 张 × ${formatMoney(cents)} / 张 ≈ ${formatMoney(total)}（实际以调用账单为准）。`
+  }
+  if (model.unit === 'token') {
+    return `按 token 用量计费（${priceText(model)}），生成前无法精确预估，实际以调用账单为准。`
+  }
+  return `按 ${priceUnitShort(model.unit)} 计费（${priceText(model)}），实际以调用账单为准。`
+}
+
+function generateButtonLabel(message: KlongMessage): string {
+  if (message.generating) {
+    return message.generation?.status === 'queued' ? '排队中…' : '生成中…'
+  }
+  if (message.generation?.status === 'failed') return '重试生成'
+  if (message.images?.length) return '再生成一张'
+  return '生成这张图'
+}
+
+function generationProgressText(message: KlongMessage): string {
+  const generation = message.generation
+  if (!generation) return '正在生成图片，通常需要几十秒…'
+  if (generation.status === 'submitting') return '正在提交图像任务…'
+  if (generation.status === 'queued') return '任务已排队，等待空闲槽位…'
+  if (generation.mode === 'edit') return '正在基于参考图编辑图片，通常需要几十秒…'
+  return '正在生成图片，通常需要几十秒…'
+}
+
+function continueInStudio(message: KlongMessage, url: string): void {
+  try {
+    if (message.prompt) sessionStorage.setItem(STUDIO_PREFILL_KEY, message.prompt.slice(0, 50000))
+    sessionStorage.setItem(STUDIO_REFERENCE_PREFILL_KEY, url)
+  } catch { /* noop */ }
+  toastSuccess('已带入图片台：提示词 + 上一张结果作为参考图；确认设置后再点生成')
+  void router.push('/klong/studio')
+}
 
 function pickReference(event: Event): void {
   const input = event.target as HTMLInputElement
@@ -439,7 +595,7 @@ async function useResultAsReference(url: string): Promise<void> {
     referencePreview.value = referenceObjectUrl
     referenceName.value = '上一张生成结果'
     error.value = ''
-    toastSuccess('已设为参考图，可点「让 Agent 修改」继续')
+    toastSuccess('已设为参考图；可点「让 Agent 修改」改写提示词，或编辑提示词后点「生成这张图」按参考图编辑')
   } catch (err) {
     error.value = errorMessage(err, '结果图设为参考图失败，请手动下载后上传')
   }
@@ -458,10 +614,7 @@ function save(): void {
 }
 function restore(): void {
   try {
-    const parsed = JSON.parse(readCreativeItem(KEY, auth.user?.id) || '[]')
-    messages.value = Array.isArray(parsed)
-      ? parsed.filter((m) => m && (m.role === 'user' || m.role === 'assistant')).map((m) => ({ ...m, images: Array.isArray(m.images) ? m.images : [], prompt: m.prompt || '', content: m.content || '', error: '', generating: false }))
-      : []
+    messages.value = normalizeKlongMessages(JSON.parse(readCreativeItem(KEY, auth.user?.id) || '[]'))
   } catch { messages.value = [] }
 }
 
@@ -509,30 +662,83 @@ async function generate(message: KlongMessage): Promise<void> {
     message.error = '当前张数超过所选模型的支持上限，请重新选择张数'
     return
   }
+
+  // Freeze everything the user confirmed before the request starts. The
+  // snapshot is what the result card later shows, even if settings change.
+  const model = activeImageModel.value
+  const mode: KlongGeneration['mode'] = referenceFile.value ? 'edit' : 'generate'
+  const prompt = message.prompt
+  const modelId = imageModel.value
+  const n = count.value
+  const selectedSize = size.value || ''
+  const selectedQuality = quality.value
+  const reference = referenceFile.value
+  const mask = supportsMask.value && maskFile.value ? maskFile.value : null
+  // Must be reactive itself: the request callbacks below mutate this object
+  // after it is handed to the message, and raw-object mutations never render.
+  const generation = reactive<KlongGeneration>({
+    mode,
+    model: modelId,
+    modelLabel: model?.display_name || modelId,
+    size: selectedSize,
+    sizeLabel: sizeOptions.value.find((option) => option.value === selectedSize)?.label || selectedSize || '默认尺寸',
+    count: n,
+    quality: selectedQuality,
+    qualityLabel: qualityText(selectedQuality),
+    billing: generationBillingText(model, n),
+    taskId: '',
+    status: mode === 'edit' ? 'running' : 'submitting',
+    startedAt: Date.now(),
+    ...(mode === 'edit' ? { referenceName: referenceName.value || '参考图' } : {}),
+  })
+  message.generation = generation
   message.generating = true
   message.error = ''
-  const hasMask = supportsMask.value && !!maskFile.value
   try {
     let result
-    if (referenceFile.value) {
+    if (mode === 'edit' && reference) {
       const form = new FormData()
-      form.append('prompt', hasMask ? `${message.prompt}\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。` : message.prompt)
-      form.append('model', imageModel.value)
-      form.append('n', String(count.value))
-      form.append('quality', quality.value)
-      if (size.value) form.append('size', size.value)
+      form.append('prompt', mask ? `${prompt}\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。` : prompt)
+      form.append('model', modelId)
+      form.append('n', String(n))
+      form.append('quality', selectedQuality)
+      if (selectedSize) form.append('size', selectedSize)
       form.append('response_format', 'url')
-      form.append('images', referenceFile.value, referenceFile.value.name)
-      if (hasMask && maskFile.value) form.append('mask', maskFile.value, maskFile.value.name)
+      form.append('images', reference, reference.name)
+      if (mask) form.append('mask', mask, mask.name)
       result = await workshopApi.edit(form)
     } else {
-      result = await workshopApi.generate({ prompt: message.prompt, model: imageModel.value, n: count.value, size: size.value || null, quality: quality.value })
+      result = await workshopApi.generate(
+        { prompt, model: modelId, n, size: selectedSize || null, quality: selectedQuality },
+        (task) => {
+          // Pure observation: the task is already submitted; this only surfaces its state.
+          if (task.id) generation.taskId = task.id
+          generation.status = task.status
+        },
+      )
     }
-    message.images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
-    if (!message.images.length) message.error = result.message || '生成完成，但没有返回图片'
-    else toastSuccess('Agent 已生成图片')
-  } catch (err) { message.error = errorMessage(err, '生成失败，请稍后重试') }
-  finally { message.generating = false; save() }
+    const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    message.images = images
+    generation.status = 'succeeded'
+    generation.finishedAt = Date.now()
+    toastSuccess(`已生成 ${images.length} 张图片`)
+  } catch (err) {
+    if (isWorkshopTaskCancelled(err)) {
+      // Leaving the page stops only this tab's watcher; the backend task keeps running.
+      generation.status = 'detached'
+      message.error = ''
+    } else {
+      generation.status = 'failed'
+      generation.finishedAt = Date.now()
+      const detail = err as { task?: { id?: string } | null }
+      if (detail?.task?.id && !generation.taskId) generation.taskId = detail.task.id
+      message.error = errorMessage(err, '生成失败，请稍后重试')
+    }
+  } finally {
+    message.generating = false
+    save()
+  }
 }
 
 function askChange(message: KlongMessage): void {
@@ -570,15 +776,7 @@ function persistSessions(): void {
 }
 function restoreSessions(): void {
   try {
-    const raw = JSON.parse(readCreativeItem(SESSIONS_KEY, auth.user?.id) || '[]')
-    sessions.value = Array.isArray(raw)
-      ? raw
-          .filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string' && Array.isArray(item.messages))
-          .slice(0, 20)
-          .map((item): KlongSession => ({
-            id: item.id, title: item.title, messages: item.messages, updatedAt: Number(item.updatedAt) || Date.now(),
-          }))
-      : []
+    sessions.value = normalizeKlongSessions(JSON.parse(readCreativeItem(SESSIONS_KEY, auth.user?.id) || '[]'))
   } catch { sessions.value = [] }
 }
 function saveSession(): void {
@@ -597,8 +795,7 @@ function saveSession(): void {
 }
 function loadSession(item: KlongSession): void {
   if (messages.value.length && !window.confirm(`载入「${item.title}」会替换当前对话，继续吗？`)) return
-  messages.value = (JSON.parse(JSON.stringify(item.messages)) as KlongMessage[])
-    .map((m) => ({ ...m, generating: false, error: '', images: Array.isArray(m.images) ? m.images : [] }))
+  messages.value = normalizeKlongMessages(item.messages, 0)
   error.value = ''
   showSessions.value = false
   save()
@@ -634,18 +831,7 @@ async function importChat(event: Event): Promise<void> {
     const parsed = JSON.parse(await file.text())
     const raw = Array.isArray(parsed) ? parsed : parsed?.messages
     if (!Array.isArray(raw)) throw new Error('对话文件格式不对')
-    const cleaned: KlongMessage[] = raw
-      .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
-      .slice(-40)
-      .map((m) => ({
-        id: typeof m.id === 'string' && m.id ? m.id : id(),
-        role: m.role,
-        content: String(m.content || ''),
-        prompt: String(m.prompt || ''),
-        images: Array.isArray(m.images) ? m.images.filter((u: unknown) => typeof u === 'string') : [],
-        error: '',
-        generating: false,
-      }))
+    const cleaned = normalizeKlongMessages(raw)
     if (!cleaned.length) throw new Error('对话文件里没有消息')
     if (messages.value.length && !window.confirm(`导入 ${cleaned.length} 条对话会替换当前对话，继续吗？`)) return
     messages.value = cleaned
@@ -697,11 +883,19 @@ onBeforeUnmount(() => { cancelWorkshopTaskPolls(); save(); clearReference() })
 .up-klongmsg__text { margin: 3px 0 0; font-size: 13px; line-height: 1.6; white-space: pre-wrap; }
 .up-klongmsg__prompt { margin: 6px 0 0; padding: 7px; border-radius: 6px; background: hsl(var(--muted) / 0.6); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 145px; overflow: auto; }
 .up-klongmsg__actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; }
-.up-klongmsg__wait { display: flex; align-items: center; gap: 7px; color: hsl(var(--primary)); font-size: 12px; margin-top: 7px; }
+.up-klongmsg__gate { margin: 5px 0 0; font-size: 11px; line-height: 1.55; color: hsl(var(--muted-foreground)); }
+.up-klongmsg__wait { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; color: hsl(var(--primary)); font-size: 12px; margin-top: 7px; }
+.up-klongmsg__taskid { font-size: 10px; opacity: .8; overflow-wrap: anywhere; }
+.up-klongmsg__genmeta { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; padding: 7px 9px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: hsl(var(--muted) / 0.3); }
+.up-klongmsg__genmetaline { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; font-size: 11px; line-height: 1.5; color: hsl(var(--muted-foreground)); }
+.up-klongmsg__mode { display: inline-flex; align-items: center; min-height: 20px; padding: 1px 6px; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--muted) / 0.6); font-size: 10px; font-weight: 600; color: hsl(var(--muted-foreground)); }
+.up-klongmsg__billing { margin: 0; font-size: 11px; line-height: 1.55; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
+.up-klongmsg__genmetafoot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 9px; font-size: 10px; color: hsl(var(--muted-foreground)); }
+.up-klongmsg__failhint { display: block; margin-top: 2px; font-size: 11px; }
 .up-klongmsg__images { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 7px; margin-top: 7px; }
 .up-klongmsg__images figure { margin: 0; }
 .up-klongmsg__images img { width: 100%; max-height: 420px; object-fit: contain; border-radius: 7px; background: hsl(var(--muted)); }
-.up-klongmsg__images figcaption { text-align: right; font-size: 11px; }
+.up-klongmsg__images figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; margin-top: 3px; text-align: right; font-size: 11px; }
 .up-klong__form { display: flex; flex-direction: column; gap: 5px; border-top: 1px solid hsl(var(--border)); padding-top: 9px; }
 .up-klong__form label { font-size: 12px; color: hsl(var(--muted-foreground)); }
 .up-klong__sendrow { display: flex; justify-content: space-between; align-items: center; gap: 8px; }

@@ -189,6 +189,7 @@ import { toastError, toastInfo, toastSuccess } from '../toast'
 import type { CreativeOperation, PriceItem, WorkshopTask } from '../types'
 
 const PREFILL_KEY = 'qm_klong_studio_prefill'
+const REFERENCE_PREFILL_KEY = 'qm_klong_studio_reference_prefill'
 type StudioMode = 'generate' | 'edit'
 type StudioPhase = 'idle' | 'submitting' | 'queued' | 'running'
 type StudioImage = { url: string; width?: number; height?: number }
@@ -455,14 +456,26 @@ async function generate(): Promise<void> {
 }
 
 onMounted(async () => {
+  let prefilledReference = ''
   try {
     const prefill = sessionStorage.getItem(PREFILL_KEY)
     if (prefill) {
       prompt.value = prefill.slice(0, 50000)
       sessionStorage.removeItem(PREFILL_KEY)
     }
+    prefilledReference = sessionStorage.getItem(REFERENCE_PREFILL_KEY) || ''
+    sessionStorage.removeItem(REFERENCE_PREFILL_KEY)
   } catch { /* noop */ }
   await ensureModelsLoaded()
+  if (prefilledReference) {
+    try {
+      setReference(await resultToReference(prefilledReference), '上一张生成结果')
+      await ensureModelsLoaded()
+      toastSuccess('已带入上一张结果作为参考图；补充或修改提示词后，点「生成（参考图编辑）」继续')
+    } catch (err) {
+      toastError(errorMessage(err, '带入参考图失败，请手动上传参考图'))
+    }
+  }
 })
 onBeforeUnmount(() => {
   cancelWorkshopTaskPolls()

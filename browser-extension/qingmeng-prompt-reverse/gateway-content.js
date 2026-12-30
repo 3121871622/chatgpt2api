@@ -1,6 +1,11 @@
 (() => {
-  const CAPTURE_KEY = 'qmReverseCapture'
-  const CAPTURE_MAX_AGE_MS = 5 * 60 * 1000
+  const CAPTURE_PARAM = 'qmCapture'
+  const CAPTURE_DATA_PREFIX = 'qmReverseCapture:'
+  const AUTH_PROMPT = '请先登录倾梦GPT；登录后会自动继续（抓图 5 分钟内有效）。若页面未继续，请刷新本页。'
+
+  let activeClaim = null
+  let authWatchTimer = 0
+  let authWatchUntil = 0
 
   function overlay(message, { error = false, keep = false } = {}) {
     let box = document.getElementById('qm-reverse-overlay')
@@ -25,6 +30,77 @@
     if (!keep) window.setTimeout(() => { if (box && box.textContent === message) box.remove() }, 9000)
   }
 
+  function hashParams() {
+    const hash = String(window.location.hash || '')
+    const queryStart = hash.indexOf('?')
+    if (queryStart < 0) return null
+    try { return new URLSearchParams(hash.slice(queryStart + 1)) } catch { return null }
+  }
+
+  function directCaptureId() {
+    const params = hashParams()
+    return (params && params.get(CAPTURE_PARAM)) || ''
+  }
+
+  function readCaptureId() {
+    const params = hashParams()
+    if (!params) return ''
+    const direct = params.get(CAPTURE_PARAM)
+    if (direct) return direct
+    // 未登录时用户端路由会把目标地址重定向为 /login?redirect=<原路径>，
+    // 从 redirect 里也找回 capture id，才能在登录页继续提示并保留抓图。
+    const redirect = params.get('redirect') || ''
+    const queryStart = redirect.indexOf('?')
+    if (queryStart < 0) return ''
+    try { return new URLSearchParams(redirect.slice(queryStart + 1)).get(CAPTURE_PARAM) || '' } catch { return '' }
+  }
+
+  function stopAuthWatch() {
+    if (!authWatchTimer) return
+    window.clearInterval(authWatchTimer)
+    authWatchTimer = 0
+  }
+
+  // 用户端路由用 history.replaceState 切回 /genbox?qmCapture=…，不会触发
+  // hashchange；未登录提示后轮询 hash，登录完成回到目标地址就自动继续。
+  function startAuthWatch(deadline) {
+    stopAuthWatch()
+    authWatchUntil = Number(deadline) || Date.now() + 5 * 60 * 1000
+    authWatchTimer = window.setInterval(() => {
+      if (Date.now() > authWatchUntil) {
+        stopAuthWatch()
+        return
+      }
+      const captureId = directCaptureId()
+      if (!captureId) return
+      stopAuthWatch()
+      void main(captureId)
+    }, 800)
+  }
+
+  function runtimeMessage(message) {
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(message, (response) => {
+          if (chrome.runtime.lastError) {
+            resolve(null)
+            return
+          }
+          resolve(response || null)
+        })
+      } catch {
+        resolve(null)
+      }
+    })
+  }
+
+  function releaseClaim() {
+    const claim = activeClaim
+    if (!claim) return Promise.resolve()
+    activeClaim = null
+    return runtimeMessage({ type: 'qm-capture-release', id: claim.id, claimToken: claim.token })
+  }
+
   async function readJson(response) {
     try { return await response.json() } catch { return {} }
   }
@@ -41,27 +117,56 @@
     return fallback
   }
 
-  async function main() {
-    let stored
-    try { stored = await chrome.storage.local.get(CAPTURE_KEY) } catch { return }
-    const capture = stored && stored[CAPTURE_KEY]
-    if (!capture || !capture.dataUrl) return
-    if (!capture.createdAt || Date.now() - Number(capture.createdAt) > CAPTURE_MAX_AGE_MS) {
-      await chrome.storage.local.remove(CAPTURE_KEY)
+  async function main(captureId) {
+    // Ordinary /user/* pages must never touch a capture. Only the tab whose
+    // hash carries the id of a pending capture may peek at and claim it.
+    if (!captureId) return
+
+    const peek = await runtimeMessage({ type: 'qm-capture-peek', id: captureId })
+    if (!peek) return
+    if (!peek.ok) {
+      overlay('这张临时抓图已过期或已被处理，请重新右键网页图片抓取。', { error: true, keep: true })
       return
     }
 
     overlay('正在检查倾梦GPT登录状态…', { keep: true })
+    let status = {}
     try {
       const statusResponse = await fetch('/api/user/auth/status', { credentials: 'include', cache: 'no-store' })
-      const status = await readJson(statusResponse)
-      if (!status.authenticated) {
-        overlay('请先登录倾梦GPT；登录后刷新当前页，即可继续反推这张图片。', { error: true, keep: true })
-        return
+      status = await readJson(statusResponse)
+    } catch {
+      overlay('无法检查倾梦GPT登录状态，请刷新页面后重试。', { error: true, keep: true })
+      return
+    }
+    if (!status.authenticated) {
+      // Deliberately keep the capture unclaimed: after the user logs in the
+      // same id is still waiting (within its TTL) for auto-continue or refresh.
+      overlay(AUTH_PROMPT, { error: true, keep: true })
+      startAuthWatch(peek.expiresAt)
+      return
+    }
+    const csrf = String(status.csrf_token || '')
+    if (!csrf) {
+      overlay('登录状态缺少校验令牌，请刷新页面后重试。', { error: true, keep: true })
+      return
+    }
+
+    // claim 是排他的：background 串行处理，只有第一个标签页能拿到 token。
+    const claim = await runtimeMessage({ type: 'qm-capture-claim', id: captureId })
+    if (!claim || !claim.ok || !claim.claimToken) {
+      if (claim && claim.reason === 'busy') overlay('这张图片正在另一个标签页处理中，请稍候。', { keep: true })
+      else if (claim && claim.reason === 'missing') overlay('这张临时抓图已过期或已被处理，请重新右键网页图片抓取。', { error: true, keep: true })
+      else overlay('无法领取这张临时抓图，请刷新页面后重试。', { error: true, keep: true })
+      return
+    }
+    activeClaim = { id: captureId, token: String(claim.claimToken) }
+
+    try {
+      const stored = await chrome.storage.local.get(CAPTURE_DATA_PREFIX + captureId)
+      const capture = stored && stored[CAPTURE_DATA_PREFIX + captureId]
+      if (!capture || typeof capture.dataUrl !== 'string' || !capture.dataUrl.startsWith('data:image/')) {
+        throw new Error('临时抓图已失效，请刷新页面或重新右键抓取')
       }
-      const csrf = String(status.csrf_token || '')
-      if (!csrf) throw new Error('登录状态缺少校验令牌，请刷新页面后重试')
-      await chrome.storage.local.remove(CAPTURE_KEY)
 
       overlay('上传网页图片到你的倾梦GPT账号…', { keep: true })
       const blobResponse = await fetch(capture.dataUrl)
@@ -95,13 +200,24 @@
 
       overlay('反推完成，正在打开图像工坊…')
       const hash = '#/genbox?prompt=' + encodeURIComponent(String(described.prompt).slice(0, 10000)) + '&reverse=1'
+      await runtimeMessage({ type: 'qm-capture-finish', id: captureId, claimToken: activeClaim.token })
+      activeClaim = null
       if (window.location.hash === hash) window.location.reload()
       else window.location.hash = hash
     } catch (error) {
+      await releaseClaim()
       overlay('反推失败：' + (error instanceof Error ? error.message : String(error)), { error: true, keep: true })
     }
   }
 
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', () => { void main() }, { once: true })
-  else void main()
+  // Refresh/navigation tears the document down without running the catch
+  // block; hand the claim back so the reloaded page can claim it again.
+  window.addEventListener('pagehide', () => { stopAuthWatch(); void releaseClaim() })
+
+  const initialCaptureId = readCaptureId()
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => { if (initialCaptureId) void main(initialCaptureId) }, { once: true })
+  } else if (initialCaptureId) {
+    void main(initialCaptureId)
+  }
 })()

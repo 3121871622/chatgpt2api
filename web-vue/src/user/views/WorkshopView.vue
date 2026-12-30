@@ -49,7 +49,7 @@
       <div class="up-wshoptools">
         <div class="up-search up-wshoptools__search">
           <UiIcon name="search" :size="16" class="up-search__icon" />
-          <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索作品、提示词、作者或标签" aria-label="搜索创意作品" />
+          <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索作品、提示词、作者、分类或标签" aria-label="搜索创意作品" />
         </div>
         <div class="up-viewtoggle" role="group" aria-label="作品类型">
           <button type="button" :class="{ 'is-active': typeFilter === 'all' }" :aria-pressed="typeFilter === 'all'" @click="typeFilter = 'all'">全部</button>
@@ -57,21 +57,51 @@
           <button type="button" :class="{ 'is-active': typeFilter === 'video' }" :aria-pressed="typeFilter === 'video'" @click="typeFilter = 'video'">视频</button>
         </div>
       </div>
+      <div v-if="categoryOptions.length" class="up-wshopcats" role="group" aria-label="按分类筛选">
+        <span class="up-wshopfilterlabel" aria-hidden="true">分类</span>
+        <button type="button" class="up-wshoptag up-wshopcat" :class="{ 'is-active': !categoryFilter }" :aria-pressed="!categoryFilter" @click="categoryFilter = ''">全部分类</button>
+        <button
+          v-for="option in categoryOptions"
+          :key="option.value"
+          type="button"
+          class="up-wshoptag up-wshopcat"
+          :class="{ 'is-active': categoryFilter === option.value }"
+          :aria-pressed="categoryFilter === option.value"
+          @click="categoryFilter = option.value"
+        >{{ option.label }}</button>
+      </div>
       <div v-if="allTags.length" class="up-wshoptags" role="group" aria-label="按标签筛选">
-        <button type="button" class="up-wshoptag" :class="{ 'is-active': !tagFilter }" @click="tagFilter = ''">全部标签</button>
-        <button v-for="tag in allTags" :key="tag" type="button" class="up-wshoptag" :class="{ 'is-active': tagFilter === tag }" @click="tagFilter = tag">{{ tag }}</button>
+        <span class="up-wshopfilterlabel" aria-hidden="true">标签</span>
+        <button type="button" class="up-wshoptag" :class="{ 'is-active': !tagFilter }" :aria-pressed="!tagFilter" @click="tagFilter = ''">全部标签</button>
+        <button v-for="tag in allTags" :key="tag" type="button" class="up-wshoptag" :class="{ 'is-active': tagFilter === tag }" :aria-pressed="tagFilter === tag" @click="tagFilter = tag">{{ tag }}</button>
       </div>
 
-      <p class="up-priceresult">
-        共 {{ hasFilter ? filtered.length : totalCount }} 件作品
-        <button v-if="hasFilter" type="button" class="up-linkbtn" style="margin-left:8px" @click="clearFilters">重置筛选</button>
-      </p>
+      <div v-if="activeFilters.length" class="up-wshopactivefilters" role="group" aria-label="当前筛选条件">
+        <span class="up-wshopfilterlabel">当前筛选</span>
+        <button
+          v-for="filter in activeFilters"
+          :key="filter.kind"
+          type="button"
+          class="up-wshopfilterpill"
+          :aria-label="`移除筛选条件：${filter.label}`"
+          @click="removeFilter(filter.kind)"
+        >
+          <span class="up-wshopfilterpill__text">{{ filter.label }}</span>
+          <UiIcon name="circle-x" :size="13" />
+        </button>
+        <button type="button" class="up-linkbtn up-wshopactivefilters__clear" @click="clearFilters">清空全部</button>
+      </div>
+
+      <p class="up-priceresult up-wshopresult">{{ resultSummary }}</p>
 
       <StateBox v-if="!items.length" title="创意工坊暂无作品" message="管理员还没有收录作品。你可以先点右上角「自由创作」直接开始。" tone="muted">
         <RouterLink to="/workshop/create" class="up-btn up-btn--sm up-btn--primary">去创作</RouterLink>
       </StateBox>
-      <StateBox v-else-if="!filtered.length" title="没有匹配的作品" :message="`没有找到与「${query.trim() || tagFilter || '当前筛选'}」相关的作品。`" tone="muted">
+      <StateBox v-else-if="!filtered.length" title="没有匹配的作品" :message="emptyMessage" tone="muted">
         <button type="button" class="up-btn up-btn--sm" @click="clearFilters">清空筛选</button>
+        <button v-if="items.length < totalCount" type="button" class="up-btn up-btn--sm" :disabled="loadingMore" @click="loadMore">
+          {{ loadingMore ? '正在加载…' : '加载更多作品' }}
+        </button>
       </StateBox>
       <div v-else class="up-wshopgrid">
         <article v-for="item in displayed" :key="item.id" class="up-wshopcard">
@@ -106,7 +136,7 @@
       </div>
       <div v-if="filtered.length > visibleLimit || items.length < totalCount" class="up-wshopmore">
         <button type="button" class="up-btn" :disabled="loadingMore" @click="loadMore">
-          {{ loadingMore ? '正在加载…' : '加载更多' }} <span class="up-field__hint">已显示 {{ displayed.length }} / {{ hasFilter ? filtered.length : totalCount }}</span>
+          {{ loadingMore ? '正在加载…' : '加载更多' }} <span class="up-field__hint">{{ loadMoreHint }}</span>
         </button>
       </div>
     </template>
@@ -161,6 +191,12 @@ import { billingApi, errorMessage, workshopApi } from '../api'
 import { copyText } from '../clipboard'
 import { toastError, toastSuccess } from '../toast'
 import type { WorkshopItem } from '../types'
+import {
+  workshopActiveFilters,
+  workshopCategoryOptions,
+  workshopMatchesFilters,
+} from '../components/workshop/workshopFilters'
+import type { WorkshopFilterKind, WorkshopFilterState } from '../components/workshop/workshopFilters'
 
 const router = useRouter()
 
@@ -171,6 +207,7 @@ const error = ref('')
 const query = ref('')
 const typeFilter = ref<'all' | 'image' | 'video'>('all')
 const tagFilter = ref('')
+const categoryFilter = ref('')
 const detailOpen = ref(false)
 const detailItem = ref<WorkshopItem | null>(null)
 const brokenCovers = ref<Record<number, boolean>>({})
@@ -196,20 +233,37 @@ function vendorFor(item: WorkshopItem): { icon: string; name: string } {
 function markCoverBroken(item: WorkshopItem): void {
   brokenCovers.value = { ...brokenCovers.value, [item.id]: true }
 }
-const hasFilter = computed(() => !!query.value.trim() || typeFilter.value !== 'all' || !!tagFilter.value)
-const filtered = computed(() => {
-  const q = query.value.trim().toLowerCase()
-  return items.value.filter((item) => {
-    if (typeFilter.value !== 'all' && item.type !== typeFilter.value) return false
-    if (tagFilter.value && !(item.tags || []).includes(tagFilter.value)) return false
-    if (!q) return true
-    return [item.title, item.description || '', item.prompt, item.author || '', item.source_name || '', ...(item.tags || [])]
-      .join('\n').toLowerCase().includes(q)
-  })
-})
-const displayed = computed(() => filtered.value.slice(0, visibleLimit.value))
 
-watch([query, typeFilter, tagFilter], () => { visibleLimit.value = 24 })
+const categoryOptions = computed(() => workshopCategoryOptions(items.value))
+const filterState = computed<WorkshopFilterState>(() => ({
+  query: query.value,
+  type: typeFilter.value,
+  tag: tagFilter.value,
+  category: categoryFilter.value,
+}))
+const activeFilters = computed(() => workshopActiveFilters(filterState.value))
+const hasFilter = computed(() => activeFilters.value.length > 0)
+const filtered = computed(() => items.value.filter((item) => workshopMatchesFilters(item, filterState.value)))
+const displayed = computed(() => filtered.value.slice(0, visibleLimit.value))
+const resultSummary = computed(() => {
+  if (!hasFilter.value) return `共 ${totalCount.value} 件作品`
+  // Lazy shelf: the filtered count only covers rows already loaded.
+  if (items.value.length < totalCount.value) return `已加载 ${items.value.length} / ${totalCount.value} 件，其中 ${filtered.value.length} 件符合筛选`
+  return `共 ${filtered.value.length} 件作品`
+})
+const emptyMessage = computed(() => {
+  if (!activeFilters.value.length) return '暂时没有可显示的作品。'
+  const labels = activeFilters.value.map((filter) => filter.label).join('、')
+  const pending = Math.max(totalCount.value - items.value.length, 0)
+  const hint = pending > 0 ? `还有 ${pending} 件作品未加载，可继续「加载更多」后再找。` : '可以清空筛选或更换关键词再试。'
+  return `没有找到符合 ${labels} 的作品。${hint}`
+})
+const loadMoreHint = computed(() => {
+  if (!filtered.value.length) return `还有 ${Math.max(totalCount.value - items.value.length, 0)} 件未加载`
+  return `已显示 ${displayed.value.length} / ${hasFilter.value ? filtered.value.length : totalCount.value}`
+})
+
+watch([query, typeFilter, tagFilter, categoryFilter], () => { visibleLimit.value = 24 })
 
 let loadSeq = 0
 
@@ -314,6 +368,14 @@ function clearFilters(): void {
   query.value = ''
   typeFilter.value = 'all'
   tagFilter.value = ''
+  categoryFilter.value = ''
+}
+
+function removeFilter(kind: WorkshopFilterKind): void {
+  if (kind === 'query') query.value = ''
+  else if (kind === 'type') typeFilter.value = 'all'
+  else if (kind === 'category') categoryFilter.value = ''
+  else tagFilter.value = ''
 }
 
 onMounted(() => { void load() })
@@ -344,10 +406,19 @@ onMounted(() => { void load() })
 .up-wshoptools .up-viewtoggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / 0.3); }
 .up-wshoptools .up-viewtoggle button { min-height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
 .up-wshoptools .up-viewtoggle button.is-active { background: hsl(var(--card)); color: hsl(var(--foreground)); box-shadow: 0 1px 2px hsl(var(--foreground) / 0.08); }
-.up-wshoptags { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
-.up-wshoptag { padding: 4px 9px; border: 1px solid hsl(var(--border)); border-radius: 999px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
+.up-wshoptags,
+.up-wshopcats { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin-bottom: 10px; }
+.up-wshopfilterlabel { flex: none; margin-right: 1px; color: hsl(var(--muted-foreground)); font-size: 10px; font-weight: 600; letter-spacing: 0.04em; }
+.up-wshoptag { max-width: 100%; padding: 4px 9px; border: 1px solid hsl(var(--border)); border-radius: 999px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
 .up-wshoptag:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / 0.35); }
 .up-wshoptag.is-active { border-color: hsl(var(--primary) / 0.4); background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); }
+.up-wshopcat { border-radius: 8px; }
+.up-wshopactivefilters { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin-bottom: 8px; }
+.up-wshopfilterpill { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 100%; min-height: 24px; padding: 3px 8px; border: 1px solid hsl(var(--primary) / 0.4); border-radius: 999px; background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); font-size: 11px; line-height: 1.4; cursor: pointer; }
+.up-wshopfilterpill:hover { border-color: hsl(var(--primary) / 0.7); }
+.up-wshopfilterpill__text { min-width: 0; overflow-wrap: anywhere; text-align: left; }
+.up-wshopactivefilters__clear { flex: none; }
+.up-wshopresult { margin: 0 0 10px; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-wshopgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
 .up-wshopmore { display: flex; justify-content: center; padding: 18px 0 4px; }
 .up-wshopcard { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); transition: border-color 0.15s ease, transform 0.15s ease; }
@@ -384,5 +455,8 @@ onMounted(() => { void load() })
   .up-wshophero { padding: 16px; }
   .up-wshophero h2 { font-size: 20px; }
   .up-wshophero__counts { align-items: flex-start; }
+  .up-wshopfilterlabel { width: 100%; }
+  .up-wshoptag { min-height: 32px; padding: 5px 11px; }
+  .up-wshopfilterpill { min-height: 30px; }
 }
 </style>

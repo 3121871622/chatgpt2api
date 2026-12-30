@@ -3232,6 +3232,11 @@ body:has(.up-canvaslib) {
   background: hsl(var(--muted));
 }
 
+.up-navmore__item:focus-visible {
+  background: hsl(var(--muted));
+  outline-offset: -2px;
+}
+
 .up-navmore__item.is-active {
   background: hsl(var(--primary) / .1);
   color: hsl(var(--primary));

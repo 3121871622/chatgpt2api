@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useUserAuthStore } from '../stores/auth'
 import { usePortalStore } from '../stores/portal'
@@ -60,6 +60,8 @@ const mobileMoreOpen = ref(false)
 const loggingOut = ref(false)
 const menuRoot = ref<HTMLElement | null>(null)
 const navMoreRoot = ref<HTMLElement | null>(null)
+const navMoreButton = ref<HTMLButtonElement | null>(null)
+const navMoreMenu = ref<HTMLElement | null>(null)
 
 const balanceText = computed(() => formatMoney(portal.balanceCents))
 const avatarText = computed(() => initials(auth.user))
@@ -68,6 +70,59 @@ const moreNavActive = computed(() => secondaryNavItems.some((item) => isActive(i
 
 function isActive(to: string): boolean {
   return route.path === to || route.path.startsWith(to + '/')
+}
+
+function navMoreItems(): HTMLElement[] {
+  return navMoreMenu.value ? Array.from(navMoreMenu.value.querySelectorAll<HTMLElement>('[role="menuitem"]')) : []
+}
+
+async function focusNavMoreItem(index: number): Promise<void> {
+  await nextTick()
+  const items = navMoreItems()
+  if (!items.length) return
+  const target = index < 0 ? items.length + index : index
+  items[Math.min(Math.max(target, 0), items.length - 1)]?.focus()
+}
+
+function toggleNavMore(): void {
+  if (navMoreOpen.value) {
+    navMoreOpen.value = false
+    return
+  }
+  navMoreOpen.value = true
+  void focusNavMoreItem(0)
+}
+
+function onNavMoreButtonKeydown(event: KeyboardEvent): void {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  event.preventDefault()
+  navMoreOpen.value = true
+  void focusNavMoreItem(event.key === 'ArrowUp' ? -1 : 0)
+}
+
+function onNavMoreMenuKeydown(event: KeyboardEvent): void {
+  const items = navMoreItems()
+  if (!items.length) return
+  const current = items.indexOf(document.activeElement as HTMLElement)
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    items[current < 0 ? 0 : (current + 1) % items.length]?.focus()
+  } else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    items[current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length]?.focus()
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    items[0]?.focus()
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    items[items.length - 1]?.focus()
+  }
+}
+
+function onNavMoreFocusOut(event: FocusEvent): void {
+  const root = navMoreRoot.value
+  const next = event.relatedTarget as Node | null
+  if (root && next && !root.contains(next)) navMoreOpen.value = false
 }
 
 async function handleLogout(): Promise<void> {
@@ -89,12 +144,13 @@ function onDocPointerDown(event: PointerEvent): void {
 }
 
 function onDocKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') {
-    menuOpen.value = false
-    navMoreOpen.value = false
-    mobileMoreOpen.value = false
-    navOpen.value = false
-  }
+  if (event.key !== 'Escape') return
+  const moreWasOpen = navMoreOpen.value
+  menuOpen.value = false
+  navMoreOpen.value = false
+  mobileMoreOpen.value = false
+  navOpen.value = false
+  if (moreWasOpen) navMoreButton.value?.focus()
 }
 
 function onPageHide(): void {
@@ -160,19 +216,38 @@ onBeforeUnmount(() => {
           </RouterLink>
           <div ref="navMoreRoot" class="up-navmore">
             <button
+              id="up-nav-more-button"
+              ref="navMoreButton"
               type="button"
               class="up-toplink up-toplink--more"
               :class="{ 'is-active': moreNavActive }"
               aria-haspopup="menu"
+              aria-controls="up-nav-more-menu"
               :aria-expanded="navMoreOpen"
-              @click="navMoreOpen = !navMoreOpen"
+              @click="toggleNavMore"
+              @keydown="onNavMoreButtonKeydown"
             >
               更多<span aria-hidden="true">▾</span>
             </button>
             <Transition name="up-pop">
-              <div v-if="navMoreOpen" class="up-navmore__menu" role="menu" aria-label="更多栏目">
-                <div v-for="group in secondaryNavGroups" :key="group.title" class="up-navmore__group">
-                  <p class="up-navmore__title">{{ group.title }}</p>
+              <div
+                v-show="navMoreOpen"
+                id="up-nav-more-menu"
+                ref="navMoreMenu"
+                class="up-navmore__menu"
+                role="menu"
+                aria-labelledby="up-nav-more-button"
+                @keydown="onNavMoreMenuKeydown"
+                @focusout="onNavMoreFocusOut"
+              >
+                <div
+                  v-for="(group, groupIndex) in secondaryNavGroups"
+                  :key="group.title"
+                  class="up-navmore__group"
+                  role="group"
+                  :aria-labelledby="`up-nav-more-group-${groupIndex}`"
+                >
+                  <p :id="`up-nav-more-group-${groupIndex}`" class="up-navmore__title">{{ group.title }}</p>
                   <RouterLink
                     v-for="item in group.items"
                     :key="item.to"
@@ -180,6 +255,8 @@ onBeforeUnmount(() => {
                     class="up-navmore__item"
                     :class="{ 'is-active': isActive(item.to) }"
                     role="menuitem"
+                    tabindex="-1"
+                    :aria-current="route.path === item.to ? 'page' : undefined"
                     @click="navMoreOpen = false"
                   >
                     <UiIcon :name="item.icon" :size="15" />{{ item.label }}

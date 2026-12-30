@@ -52,11 +52,13 @@ const variantSource = ref('')
 const upscaleOpen = ref(false)
 const preparing = ref<'' | 'variant' | 'expand'>('')
 let preparedUrl = ''
+let preparedForUrl = ''
 
 watch(
   () => props.url,
   () => {
     preparedUrl = ''
+    preparedForUrl = ''
     variantOpen.value = false
     upscaleOpen.value = false
   },
@@ -75,7 +77,7 @@ async function ensureServerUrl(): Promise<string> {
   const url = props.url.trim()
   if (!url) throw new Error('缺少图片地址')
   if (!isObjectUrl(url)) return url
-  if (preparedUrl) return preparedUrl
+  if (preparedUrl && preparedForUrl === url) return preparedUrl
   const response = await fetch(url)
   if (!response.ok) throw new Error('无法读取当前图片，请重新生成后再试')
   const blob = await response.blob()
@@ -85,7 +87,12 @@ async function ensureServerUrl(): Promise<string> {
   form.append('image', new File([blob], `genbox-result.${extension}`, { type: blob.type }))
   const uploaded = await workshopApi.uploadImage(form)
   if (!uploaded?.url) throw new Error('图片上传失败，请稍后重试')
+  // Another cutout/edit result may have replaced this card's image while the
+  // upload was in flight. Do not attach the old upload to the new image or let
+  // the next variant/expand silently use the previous picture.
+  if (props.url.trim() !== url) throw new Error('图片已切换，请重新点击操作')
   preparedUrl = uploaded.url
+  preparedForUrl = url
   return preparedUrl
 }
 

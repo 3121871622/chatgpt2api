@@ -467,6 +467,24 @@ def test_describe_plain_text_model_response_returns_prompt_not_502(tmp_path, mon
     assert "JSON" in response.json()["reply"]
 
 
+def test_describe_rejects_oversized_image_before_reading(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    client = _client(ctx)
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_byte_size", lambda rel: 21 * 1024 * 1024)
+
+    def should_not_read(rel):
+        raise AssertionError("describe should not read a known oversized image")
+
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_bytes", should_not_read)
+    response = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "/images/2026/12/30/huge.png"},
+    )
+    assert response.status_code == 413
+    assert "20MB" in response.json()["detail"]["error"]
+
+
 def _make_handler(ctx, model: str = "seedream-5.5", operation: str = "image.generate"):
     decision = _catalog(ctx).resolve_for_invoke(ctx.user["id"], operation, model)
     return creative_invocation_service.handler_for(

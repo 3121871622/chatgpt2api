@@ -332,7 +332,7 @@ async function pollWorkshopTaskLoop(initial: WorkshopTask, epoch: number): Promi
 function pollWorkshopTask(task: WorkshopTask, onTask?: WorkshopTaskSubscriber): Promise<WorkshopGenerateResult> {
   let unsubscribe: () => void = () => {}
   if (onTask) {
-    onTask(task)
+    try { onTask(task) } catch { /* observer errors must not break generation */ }
     if (task.status === 'queued' || task.status === 'running') {
       unsubscribe = subscribeWorkshopTask(task.id, onTask)
     }

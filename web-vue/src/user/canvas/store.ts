@@ -129,15 +129,15 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
   canvasDocumentsMessage.value = '正在保存…'
   let lastError: unknown = null
   try {
-    // Retry transient failures; on a 409 revision conflict retry as an
-    // explicit last-write-wins save of the user's current canvas so their
-    // in-progress edits are not stuck unsaved behind a stale revision.
+    // Retry transient failures only. A 409 means another tab or MCP client
+    // wrote the canvas after our revision was read; never silently overwrite
+    // that newer state (previously this branch retried without base_revision).
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const response = await creativeStateApi.put(
           'canvas_documents',
           { version: 1, projects: next },
-          attempt === 0 ? canvasDocumentsRevision.value ?? undefined : undefined,
+          canvasDocumentsRevision.value ?? undefined,
         )
         canvasDocumentsRevision.value = Number(response.revision) || canvasDocumentsRevision.value
         canvasDocumentsStatus.value = 'saved'
@@ -148,9 +148,15 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
       } catch (err) {
         lastError = err
         const status = errorStatus(err)
-        const retryable = status === 409 || status === 0 || status === 408 || status === 429 || status >= 500
+        if (status === 409) {
+          canvasDocumentsStatus.value = 'conflict'
+          canvasDocumentsError.value = '云端画布已在另一标签页或 MCP 更新；本次修改未覆盖云端，请刷新后合并再保存'
+          canvasDocumentsMessage.value = canvasDocumentsError.value
+          writeLocalDocs(uid, next)
+          return false
+        }
+        const retryable = status === 0 || status === 408 || status === 429 || status >= 500
         if (!retryable || attempt >= 2) break
-        if (status === 409) canvasDocumentsMessage.value = '云端版本已更新，正在重新保存当前画布…'
         await new Promise((resolve) => window.setTimeout(resolve, 200 * (attempt + 1)))
       }
     }

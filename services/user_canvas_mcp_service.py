@@ -8,6 +8,12 @@ API key and passes that id in here.
 Writes use the state service's revision guard.  If the browser saved the
 canvas between our load and save, the tool call fails with ``state_conflict``
 instead of overwriting the user's edits.
+
+The image-generation tools only expose the existing creative task queue:
+``generate_image`` calls ``prepare_workshop_generate_request`` and
+``creative_task_service.create_task`` after an explicit ``confirm=true``.  The
+task worker reuses ``run_workshop_generate_core`` (LoggedCall billing, content
+review, channel dispatch); this module never charges the wallet itself.
 """
 from __future__ import annotations
 
@@ -19,6 +25,10 @@ from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import urlsplit
 
+from fastapi import HTTPException
+
+from services.creative_catalog_service import IMAGE_GENERATE, creative_catalog_service
+from services.creative_task_service import CreativeTaskError, creative_task_service
 from services.user_creative_state_service import (
     CreativeStateConflictError,
     CreativeStateError,
@@ -36,6 +46,13 @@ MAX_GROUP_IDS = 500
 MIN_VIEWPORT_K = 0.05
 MAX_VIEWPORT_K = 5
 CANVAS_BACKGROUND_MODES = ("dots", "lines", "blank")
+IMAGE_MODEL_DEFAULT = "gpt-image-2"
+MAX_MODEL_NAME = 200
+MAX_IMAGE_SIZE_ARG = 64
+MAX_IMAGE_QUALITY_ARG = 16
+MAX_IMAGES_PER_TASK = 4
+MAX_TASK_ID = 64
+_BASE64_RESULT_KEYS = {"b64_json", "b64", "base64", "data_base64"}
 
 
 class CanvasMcpError(ValueError):
@@ -179,6 +196,112 @@ def _validate_upload_data(args: dict[str, Any]) -> bytes:
     if not data or len(data) > MAX_UPLOAD_BYTES:
         raise CanvasMcpError("图片为空或超过 50MB 上限", "image_too_large", 413)
     return data
+
+
+def _strip_base64_result(value: Any) -> Any:
+    """Recursively drop redundant base64 payloads from a task result."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_base64_result(item)
+            for key, item in value.items()
+            if str(key).lower() not in _BASE64_RESULT_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_base64_result(item) for item in value]
+    if isinstance(value, str) and value[:5].lower() == "data:" and len(value) > 128:
+        return ""
+    return value
+
+
+def _is_public_result_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate or len(candidate) > MAX_IMAGE_URL:
+        return False
+    if candidate.startswith("/images/"):
+        return True
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def _image_result_urls(result: object) -> list[str]:
+    """Extract image URLs from the shapes generate handlers return."""
+    if not isinstance(result, dict):
+        return []
+    raw_items: list[object] = []
+    data = result.get("data")
+    if isinstance(data, dict):
+        raw_items.append(data)
+    elif isinstance(data, list):
+        raw_items.extend(data)
+    for key in ("images", "urls"):
+        value = result.get(key)
+        if isinstance(value, (str, dict)):
+            raw_items.append(value)
+        elif isinstance(value, list):
+            raw_items.extend(value)
+    if isinstance(result.get("url"), str):
+        raw_items.append(result["url"])
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, str):
+            raw = item
+        elif isinstance(item, dict):
+            raw = item.get("url")
+        else:
+            continue
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip()
+        if candidate in seen or not _is_public_result_url(candidate):
+            continue
+        seen.add(candidate)
+        urls.append(candidate)
+    return urls
+
+
+def _mcp_error_from_http(exc: HTTPException) -> CanvasMcpError:
+    """Translate a catalog/task HTTPException into a safe MCP tool error."""
+    detail = exc.detail
+    code = "request_failed"
+    message = "请求失败"
+    if isinstance(detail, dict):
+        raw_code = detail.get("code")
+        if isinstance(raw_code, str) and raw_code:
+            code = raw_code
+        raw_message = detail.get("error")
+        if isinstance(raw_message, dict):
+            nested_code = raw_message.get("code")
+            if isinstance(nested_code, str) and nested_code:
+                code = nested_code
+            nested_message = raw_message.get("message") or raw_message.get("error")
+            if nested_message:
+                message = str(nested_message)
+        elif raw_message:
+            message = str(raw_message)
+        elif detail.get("message"):
+            message = str(detail.get("message"))
+    elif detail:
+        message = str(detail)
+    return CanvasMcpError(message[:500], code[:80], int(exc.status_code or 400))
+
+
+def _mcp_error_from_task(exc: CreativeTaskError) -> CanvasMcpError:
+    message = str(exc).strip() or "任务操作失败，请稍后重试"
+    return CanvasMcpError(message[:500], str(exc.code or "task_error")[:80], int(exc.status_code or 400))
+
+
+def _safe_price(value: object) -> int:
+    try:
+        return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
 
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
@@ -358,6 +481,60 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "data_base64": {"type": "string", "description": "图片文件 Base64，或 data:image/*;base64,... Data URL"},
             },
             "required": ["data_base64"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_image_models",
+        "description": (
+            "列出当前账号可用的 image.generate 模型及价格（复用页面同一份创作目录的权限/渠道/分组过滤）。"
+            "只读、不扣费。price_cents/effective_price_cents 单位为人民币分（¥0.01），unit=image 表示按张计费，"
+            "effective_price_cents 是当前分组/活动后的实际单价。调用 generate_image 前先看这里。"
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "generate_image",
+        "description": (
+            "提交一个真实的文生图任务到现有任务队列，按当前账号钱包计费（复用 LoggedCall 计费、内容审核、"
+            "渠道与失败不扣费策略）。这是计费操作：必须先得到用户的明确同意，并传 confirm=true；"
+            "confirm 不是 true 时直接报错、不会创建任务也不会扣费。提交后立即返回 task_id/status，"
+            "用 get_generation_task 轮询结果；不自动重试，相同参数的在途任务会被合并并返回 created=false。"
+            "model 省略时沿用页面默认 gpt-image-2。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "maxLength": MAX_TEXT, "description": "提示词，必填"},
+                "model": {
+                    "type": "string",
+                    "maxLength": MAX_MODEL_NAME,
+                    "description": "先用 list_image_models 查看；省略时沿用页面默认 gpt-image-2",
+                },
+                "n": {"type": "integer", "minimum": 1, "maximum": MAX_IMAGES_PER_TASK, "default": 1},
+                "size": {"type": "string", "maxLength": MAX_IMAGE_SIZE_ARG, "description": "如 1024x1024；省略由模型默认"},
+                "quality": {"type": "string", "maxLength": MAX_IMAGE_QUALITY_ARG, "default": "auto"},
+                "confirm": {
+                    "type": "boolean",
+                    "enum": [True],
+                    "description": "必须为 true：表示已知晓本次提交会通过当前账号钱包真实计费；false/缺失会拒绝且不创建任务",
+                },
+            },
+            "required": ["prompt", "confirm"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_generation_task",
+        "description": (
+            "按 task_id 查询当前账号自己的生图任务，返回 status、image_urls/result 与 error；"
+            "只读、不扣费、不自动重试。轮询直到 status 为 succeeded 或 failed；"
+            "任务不存在或属于别的账号统一返回 task_not_found。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"task_id": {"type": "string", "maxLength": MAX_TASK_ID}},
+            "required": ["task_id"],
             "additionalProperties": False,
         },
     },
@@ -810,6 +987,182 @@ class UserCanvasMcpService:
             "mime_type": str(result.get("mime_type") or ""),
         }
 
+    # ------------------------------------------------- generation (billable)
+    @staticmethod
+    def _generation_task_view(task: dict[str, Any]) -> dict[str, Any]:
+        """Return one owner-visible task without base64 blobs or server fields."""
+        request = task.get("request") if isinstance(task.get("request"), dict) else {}
+        raw_result = task.get("result")
+        result = _strip_base64_result(raw_result) if raw_result is not None else None
+        try:
+            n = int(request.get("n") or 1)
+        except (TypeError, ValueError):
+            n = 1
+        return {
+            "task_id": str(task.get("id") or ""),
+            "kind": str(task.get("kind") or "image.generate"),
+            "status": str(task.get("status") or ""),
+            "model": str(task.get("model") or request.get("model") or ""),
+            "prompt": str(task.get("prompt") or request.get("prompt") or ""),
+            "n": n,
+            "size": request.get("size") or None,
+            "quality": str(request.get("quality") or "auto"),
+            "image_urls": _image_result_urls(result),
+            "result": result,
+            "error": str(task.get("error") or ""),
+            "error_code": str(task.get("error_code") or ""),
+            "retryable": bool(task.get("retryable")),
+            "created_at": str(task.get("created_at") or ""),
+            "updated_at": str(task.get("updated_at") or ""),
+            "started_at": str(task.get("started_at") or ""),
+            "finished_at": str(task.get("finished_at") or ""),
+            "call_id": str(task.get("call_id") or ""),
+        }
+
+    def list_image_models(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """The same callable image.generate catalog the portal shows, read-only."""
+        _reject_unknown_args(args, set())
+        try:
+            catalog = creative_catalog_service.list_catalog(uid, IMAGE_GENERATE)
+        except HTTPException as exc:
+            raise _mcp_error_from_http(exc) from exc
+        if not isinstance(catalog, dict):
+            catalog = {}
+        items: list[dict[str, Any]] = []
+        for raw_item in catalog.get("items") or []:
+            if not isinstance(raw_item, dict):
+                continue
+            model = str(raw_item.get("model") or "").strip()
+            if not model:
+                continue
+            price = _safe_price(raw_item.get("price_cents"))
+            effective_raw = raw_item.get("effective_price_cents")
+            effective = price if effective_raw is None else _safe_price(effective_raw)
+            capabilities = raw_item.get("capabilities")
+            if isinstance(capabilities, dict):
+                capabilities_value: Any = capabilities
+            elif isinstance(capabilities, list):
+                capabilities_value = [str(cap) for cap in capabilities]
+            else:
+                capabilities_value = {}
+            operations = raw_item.get("operations")
+            items.append({
+                "model": model,
+                "display_name": str(raw_item.get("display_name") or model),
+                "vendor": str(raw_item.get("vendor") or ""),
+                "unit": str(raw_item.get("unit") or "image"),
+                "price_cents": price,
+                "effective_price_cents": effective,
+                "free_active": bool(raw_item.get("free_active")),
+                "promotion_name": str(raw_item.get("promotion_name") or ""),
+                "capabilities": capabilities_value,
+                "operations": [str(op) for op in operations] if isinstance(operations, list) else [],
+                "callable": bool(raw_item.get("callable")),
+            })
+        return {
+            "operation": IMAGE_GENERATE,
+            "group_code": str(catalog.get("group_code") or ""),
+            "group_id": catalog.get("group_id"),
+            "revision": str(catalog.get("revision") or ""),
+            "default_model": IMAGE_MODEL_DEFAULT,
+            "currency": "CNY",
+            "price_note": (
+                "price_cents / effective_price_cents 单位为人民币分（¥0.01）；unit=image 表示按张计费；"
+                "effective_price_cents 为当前分组/活动后的实际单价。"
+            ),
+            "items": items,
+            "empty_reason": catalog.get("empty_reason"),
+        }
+
+    def generate_image(
+        self, uid: str, args: dict[str, Any], *, base_url: str = ""
+    ) -> dict[str, Any]:
+        """Create one real generation task; only an explicit confirm=true opts in."""
+        _reject_unknown_args(
+            args, {"prompt", "model", "n", "size", "quality", "confirm"}
+        )
+        if args.get("confirm") is not True:
+            raise CanvasMcpError(
+                "generate_image 会通过当前账号钱包真实计费：必须显式传入 confirm=true（表示用户已同意本次提交）；"
+                "本次未创建任务、未扣费。",
+                "confirmation_required",
+            )
+        prompt = _text(args.get("prompt"), "prompt", max_length=MAX_TEXT, required=True)
+        model_arg: str | None = None
+        if args.get("model") is not None:
+            model_arg = _text(args["model"], "model", max_length=MAX_MODEL_NAME)
+        n = args.get("n")
+        n = 1 if n is None else n
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1 or n > MAX_IMAGES_PER_TASK:
+            raise CanvasMcpError("n 必须是 1 到 4 的整数", "invalid_arguments")
+        size = args.get("size")
+        if size is not None:
+            if not isinstance(size, str):
+                raise CanvasMcpError("size 必须是字符串", "invalid_arguments")
+            size = size.strip()
+            if len(size) > MAX_IMAGE_SIZE_ARG:
+                raise CanvasMcpError(
+                    f"size 过长（最多 {MAX_IMAGE_SIZE_ARG} 字符）", "invalid_arguments"
+                )
+            size = size or None
+        quality = args.get("quality")
+        if quality is None:
+            quality = "auto"
+        elif not isinstance(quality, str):
+            raise CanvasMcpError("quality 必须是字符串", "invalid_arguments")
+        else:
+            quality = quality.strip() or "auto"
+        if len(quality) > MAX_IMAGE_QUALITY_ARG:
+            raise CanvasMcpError(
+                f"quality 过长（最多 {MAX_IMAGE_QUALITY_ARG} 字符）", "invalid_arguments"
+            )
+
+        try:
+            from api.user_workshop import prepare_workshop_generate_request
+
+            model_value, prompt_value, _decision = prepare_workshop_generate_request(
+                uid, model=model_arg, prompt=prompt
+            )
+        except HTTPException as exc:
+            raise _mcp_error_from_http(exc) from exc
+
+        task_request = {
+            "model": model_value,
+            "prompt": prompt_value,
+            "n": n,
+            "size": size,
+            "quality": quality,
+            "base_url": str(base_url or ""),
+        }
+        try:
+            task, created = creative_task_service.create_task(uid, task_request)
+        except CreativeTaskError as exc:
+            raise _mcp_error_from_task(exc) from exc
+        except HTTPException as exc:
+            raise _mcp_error_from_http(exc) from exc
+        if not isinstance(task, dict) or not str(task.get("id") or ""):
+            raise CanvasMcpError(
+                "任务提交返回结果异常，请用 get_generation_task 查询确认",
+                "task_submission_failed",
+                502,
+            )
+        result = self._generation_task_view(task)
+        result["created"] = bool(created)
+        result["deduplicated"] = not bool(created)
+        return result
+
+    def get_generation_task(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Owner-scoped read of one generation task; another owner's id is a 404."""
+        _reject_unknown_args(args, {"task_id"})
+        task_id = _text(args.get("task_id"), "task_id", max_length=MAX_TASK_ID, required=True)
+        try:
+            task = creative_task_service.get_task(uid, task_id)
+        except CreativeTaskError as exc:
+            raise _mcp_error_from_task(exc) from exc
+        if task is None:
+            raise CanvasMcpError("任务不存在", "task_not_found", 404)
+        return self._generation_task_view(task)
+
     # ---------------------------------------------------------------- dispatch
     def call_tool(self, uid: str, name: object, arguments: object, *, base_url: str = "") -> dict[str, Any]:
         if not isinstance(name, str) or name not in {item["name"] for item in TOOL_DEFINITIONS}:
@@ -842,6 +1195,12 @@ class UserCanvasMcpService:
             return self.ungroup_nodes(uid, args)
         if name == "upload_reference":
             return self.upload_reference(uid, args, base_url=base_url)
+        if name == "list_image_models":
+            return self.list_image_models(uid, args)
+        if name == "generate_image":
+            return self.generate_image(uid, args, base_url=base_url)
+        if name == "get_generation_task":
+            return self.get_generation_task(uid, args)
         raise CanvasMcpError(f"未知工具：{name}", "unknown_tool", 404)
 
 

@@ -1,9 +1,13 @@
 """Creative workshop API: curated showcase + simple create flow (2.0.1)."""
 from __future__ import annotations
 
-import json
-import re
 import base64
+import json
+import os
+import re
+import threading
+import time
+from collections import deque
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -31,6 +35,43 @@ from services.user_workshop_service import (
 )
 from utils.log import logger
 from utils.image_tokens import image_mime_type, image_size_from_bytes
+
+DEFAULT_DESCRIBE_RATE_LIMIT_PER_MINUTE = 20
+_describe_rate_lock = threading.Lock()
+_describe_rate_calls: dict[str, deque[float]] = {}
+
+
+def _describe_rate_limit() -> int:
+    try:
+        value = int(os.getenv("QINGMENG_WORKSHOP_DESCRIBE_RATE_LIMIT", str(DEFAULT_DESCRIBE_RATE_LIMIT_PER_MINUTE)))
+        return max(1, min(value, 600))
+    except ValueError:
+        return DEFAULT_DESCRIBE_RATE_LIMIT_PER_MINUTE
+
+
+def _check_describe_rate_limit(uid: str) -> None:
+    now = time.monotonic()
+    limit = _describe_rate_limit()
+    with _describe_rate_lock:
+        bucket = _describe_rate_calls.setdefault(uid, deque())
+        while bucket and now - bucket[0] >= 60.0:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            raise HTTPException(
+                status_code=429,
+                detail={"error": "图片反推提示词调用过于频繁，请稍后重试", "code": "describe_rate_limited"},
+                headers={"Retry-After": "60"},
+            )
+        bucket.append(now)
+        if len(_describe_rate_calls) > 512:
+            for key in list(_describe_rate_calls):
+                other = _describe_rate_calls.get(key)
+                if other is not None and (not other or now - other[-1] >= 60.0):
+                    _describe_rate_calls.pop(key, None)
+
+
+def _describe_image_data_url(image_bytes: bytes) -> str:
+    return f"data:{image_mime_type(image_bytes)};base64,{base64.b64encode(image_bytes).decode('ascii')}"
 
 
 class WorkshopItemPayload(BaseModel):
@@ -562,6 +603,7 @@ def create_router() -> APIRouter:
         uid = str(user.get("id") or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        _check_describe_rate_limit(uid)
         message = str(body.message or "").strip()
         if not message:
             raise HTTPException(status_code=400, detail={"error": "请输入你想画的内容"})
@@ -638,6 +680,14 @@ def create_router() -> APIRouter:
             raise HTTPException(status_code=400, detail={"error": "image_url 只接受本站 /images/ 图片地址，不支持外链/query/fragment"})
         rel = path[len("/images/"):]
         try:
+            stored_size = await run_in_threadpool(image_storage_service.get_byte_size, rel)
+        except HTTPException:
+            stored_size = 0
+        except Exception:
+            stored_size = 0
+        if stored_size > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail={"error": "图片超过 20MB，请压缩后再反推"})
+        try:
             image_bytes = await run_in_threadpool(image_storage_service.get_bytes, rel)
         except HTTPException:
             raise HTTPException(status_code=400, detail={"error": "图片不存在或无法读取"}) from None
@@ -656,7 +706,7 @@ def create_router() -> APIRouter:
         # Send local bytes as a data URL to the chat model. This avoids any
         # server-side HTTP fetch of a user-provided URL (including Host-based
         # SSRF) while still working for official and OpenAI-compatible adapters.
-        image_data_url = f"data:{image_mime_type(image_bytes)};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+        image_data_url = await run_in_threadpool(_describe_image_data_url, image_bytes)
         absolute_url = f"{base_url.rstrip('/')}{path}"
         model = str(body.model or "gpt-6").strip() or "gpt-6"
         decision = creative_invocation_service.ensure_operation(uid, CHAT_COMPLETE, model)
@@ -699,13 +749,15 @@ def create_router() -> APIRouter:
             ),
             payload,
         )
-        reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
-        if not prompt:
+        raw_reply = _assistant_reply_text(result).strip()
+        reply, prompt = _parse_assistant_payload(raw_reply)
+        if not prompt and raw_reply:
             # The text model call already succeeded and was billed as tokens.
             # Keep a usable plain-text answer as the prompt rather than charging
             # and returning 502 just because the model ignored the JSON wrapper.
-            prompt = reply.strip()
-            if prompt:
+            candidate = reply.strip() if reply and reply.strip() != raw_reply else raw_reply
+            if candidate:
+                prompt = candidate
                 reply = "模型没有按 JSON 约定返回，已把原文作为反推提示词，可编辑后使用。"
         return {"reply": reply[:2000], "prompt": prompt[:50000], "model": model, "image_url": absolute_url}
 
