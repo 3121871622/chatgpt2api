@@ -38,6 +38,12 @@
             </button>
           </div>
           <p class="up-field__hint">严格按原项目 README 预设像素；不会隐式裁切适配（尺寸不符会阻止入库）。当前目标：{{ targetSize.width }} × {{ targetSize.height }} px。</p>
+          <p class="up-genboxexpand__sizecaps" :class="{ 'is-outside': imageModelsLoaded && imageModels.length > 0 && !presetDeclaredByCatalog }" role="note">
+            <UiIcon name="info" :size="14" />
+            <span v-if="!imageModelsLoaded">正在读取当前模型的目录尺寸能力…</span>
+            <span v-else-if="!imageModels.length">当前分组没有可用的改图模型，无法确认目录尺寸能力。</span>
+            <span v-else>当前模型目录声明的可选尺寸：{{ catalogSizeText }}。严格预设会把 1K/2K/4K 目标像素直接随请求发送，可能超出该列表；不同 Provider 的支持情况不同，并非所有模型都支持这些尺寸。失败不扣费，尺寸不符仍会被阻止入库。<template v-if="!presetDeclaredByCatalog"> 当前目标 {{ targetSize.width }} × {{ targetSize.height }} 不在目录声明尺寸内。</template></span>
+          </p>
         </template>
         <template v-else>
           <div class="up-genboxexpand__options">
@@ -148,6 +154,7 @@ import ToneBadge from '../components/ToneBadge.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { EXPAND_PRESETS, EXPAND_PRESET_TIERS, expandPresetSize } from '../genboxExpandPresets'
@@ -206,6 +213,7 @@ const modelsError = computed(() => imageModelsError.value || '')
 const modelAvailable = computed(
   () => !!model.value && imageModels.value.some((item) => item.model === model.value),
 )
+const { sizeOptions: modelSizeOptions } = useModelCapabilities(imageModels, model)
 
 type ExpandCheckStatus = 'idle' | 'checking' | 'passed' | 'warning' | 'failed' | 'skipped'
 type CenterCheckStatus = 'pass' | 'fail' | 'unavailable' | 'skipped'
@@ -255,6 +263,13 @@ const targetSize = computed(() => {
   if (expandMode.value === 'preset') return expandPresetSize(presetRatio.value, presetTier.value)
   return computeExpandedTarget({ width: sourceWidth.value, height: sourceHeight.value }, direction.value, percent.value)
 })
+const catalogSizeText = computed(() => {
+  const labels = modelSizeOptions.value.filter((option) => option.value).map((option) => option.label || option.value)
+  return labels.length ? labels.join(' / ') : '目录未声明具体尺寸'
+})
+const presetDeclaredByCatalog = computed(() =>
+  modelSizeOptions.value.some((option) => option.value === `${targetSize.value.width}x${targetSize.value.height}`),
+)
 const fitSourceScale = computed(() => {
   if (!sourceWidth.value || !sourceHeight.value) return 1
   return Math.min(1, targetSize.value.width / sourceWidth.value, targetSize.value.height / sourceHeight.value)
@@ -611,16 +626,16 @@ function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: stri
   })
 }
 
-async function refreshExpanded(): Promise<void> {
-  if (!sourcePreview.value) return
+async function refreshExpanded(): Promise<boolean> {
+  if (!sourcePreview.value) return false
   const token = ++previewRun
   const image = new Image()
   image.src = sourcePreview.value
-  try { await image.decode() } catch { return }
-  if (token !== previewRun) return
+  try { await image.decode() } catch { return false }
+  if (token !== previewRun) return false
   const built = await drawExpanded(image)
-  if (!built) return
-  if (token !== previewRun) { URL.revokeObjectURL(built.url); return }
+  if (!built) return false
+  if (token !== previewRun) { URL.revokeObjectURL(built.url); return false }
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
   previewObjectUrl = built.url
   previewUrl.value = built.url
@@ -630,6 +645,7 @@ async function refreshExpanded(): Promise<void> {
   resultUrl.value = ''
   resultExpectation.value = null
   invalidateResultCheck()
+  return true
 }
 
 function scheduleRefreshExpanded(): void {
@@ -653,14 +669,20 @@ function startSourcePlacementDrag(event: PointerEvent): void {
   if (!image || !sourceWidth.value || !sourceHeight.value || !target.width || !target.height) return
   const rect = image.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
+  // The <img> uses object-fit: contain, so the element box can be wider or
+  // taller than the rendered picture. Map pointer deltas through the actual
+  // painted content rectangle, not the padded element box.
+  const aspect = sourceWidth.value / sourceHeight.value
+  const contentWidth = rect.width / rect.height > aspect ? rect.height * aspect : rect.width
+  const contentHeight = rect.width / rect.height > aspect ? rect.height : rect.width / aspect
   placementDrag = {
     pointerId: event.pointerId,
     startX: event.clientX,
     startY: event.clientY,
     originX: sourceCenter.value.x,
     originY: sourceCenter.value.y,
-    scaleX: target.width / rect.width,
-    scaleY: target.height / rect.height,
+    scaleX: target.width / contentWidth,
+    scaleY: target.height / contentHeight,
   }
   placementDragging.value = true
   event.preventDefault()
@@ -735,23 +757,36 @@ onMounted(() => { void loadSourceFromRoute() })
 watch([expandMode, presetRatio, presetTier, direction, percent], () => { resetSourceTransform(); void refreshExpanded() })
 
 async function generate(): Promise<void> {
-  if (running.value || fitCropBusy.value || !expandedFile.value) return
+  if (running.value || fitCropBusy.value) return
   if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
-  // The request can outlive a direction/percent change, so remember the exact
-  // geometry the result must satisfy (and the source that was sent) up front.
-  const expectation: ExpandExpectation = {
-    width: targetSize.value.width,
-    height: targetSize.value.height,
-    sourceWidth: sourceWidth.value,
-    sourceHeight: sourceHeight.value,
-    sourceUrl: sourcePreview.value,
-    placement: { ...sourcePlacementRect.value },
-  }
   running.value = true
   error.value = ''
-  resultUrl.value = ''
-  invalidateResultCheck()
   try {
+    // Palette/zoom/drag changes use a rAF + async decode + toBlob pipeline.
+    // Flush it before snapshotting the geometry so the file we submit and the
+    // expectation used for the centre check are from the same placement.
+    let flushed = false
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (previewRaf) {
+        window.cancelAnimationFrame(previewRaf)
+        previewRaf = 0
+      }
+      flushed = await refreshExpanded()
+      if (flushed) break
+    }
+    if (!flushed || !expandedFile.value) throw new Error('扩图画布还没准备好，请稍后重试')
+    // The request can outlive a direction/percent change, so remember the exact
+    // geometry the result must satisfy (and the source that was sent) up front.
+    const expectation: ExpandExpectation = {
+      width: targetSize.value.width,
+      height: targetSize.value.height,
+      sourceWidth: sourceWidth.value,
+      sourceHeight: sourceHeight.value,
+      sourceUrl: sourcePreview.value,
+      placement: { ...sourcePlacementRect.value },
+    }
+    resultUrl.value = ''
+    invalidateResultCheck()
     const form = new FormData()
     form.append('prompt', `${prompt.value.trim() || '自然补全扩展区域'}\n\n请只把新增的扩展区域自然补全，保持原始图像区域的主体、构图和细节不变；不得出现边框、白边或重复画面。`)
     form.append('model', model.value)
@@ -795,7 +830,8 @@ onBeforeUnmount(() => {
 .up-genboxexpand__source { min-height: 170px; border: 1px dashed hsl(var(--border)); border-radius: 10px; display: flex; align-items: center; justify-content: center; background: hsl(var(--muted) / .35); overflow: hidden; }
 .up-genboxexpand__source img { max-width: 100%; max-height: 270px; object-fit: contain; display: block; }
 .up-genboxexpand__placeholder { color: hsl(var(--muted-foreground)); display: flex; flex-direction: column; align-items: center; gap: 5px; font-size: 12px; }
-.up-genboxexpand__pickrow { display: flex; align-items: center; gap: 8px; }
+.up-genboxexpand__pickrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.up-genboxexpand__pickrow .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
 .up-genboxexpand__file { display: none; }
 .up-genboxexpand__pick { cursor: pointer; }
 .up-genboxexpand__options { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
@@ -810,7 +846,10 @@ onBeforeUnmount(() => {
 .up-genboxexpand__presets button strong { font-family: var(--font-mono); font-size: 10px; font-weight: 500; }
 .up-genboxexpand__presets button.is-selected { border-color: hsl(var(--primary)); background: hsl(var(--primary) / .07); }
 .up-genboxexpand__presets button.is-selected span { color: hsl(var(--primary)); }
-.up-genboxexpand__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.up-genboxexpand__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-genboxexpand__sizecaps { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.6; }
+.up-genboxexpand__sizecaps .up-icon { flex: none; margin-top: 2px; }
+.up-genboxexpand__sizecaps.is-outside { border-color: hsl(var(--tone-warning-border) / .55); background: hsl(var(--tone-warning-bg)); color: hsl(var(--tone-warning-foreground)); }
 .up-genboxexpand__canvas { border: 1px solid hsl(var(--border)); border-radius: 8px; overflow: hidden; background: hsl(var(--muted)); }
 .up-genboxexpand__canvas img { width: 100%; max-height: 600px; object-fit: contain; display: block; cursor: grab; touch-action: none; user-select: none; }
 .up-genboxexpand__canvas.is-dragging img { cursor: grabbing; }

@@ -135,6 +135,18 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '对话画师 · 智能体工作台' },
       },
       {
+        path: 'klong/studio',
+        name: 'klong-studio',
+        component: () => import('./views/KlongStudioView.vue'),
+        meta: { title: '对话画师 · 图片创作台' },
+      },
+      {
+        path: 'klong/video',
+        name: 'klong-video',
+        component: () => import('./views/KlongVideoView.vue'),
+        meta: { title: '对话画师 · 视频（只读占位）' },
+      },
+      {
         path: 'klong/prompts',
         name: 'klong-prompts',
         component: () => import('./views/KlongPromptsView.vue'),
@@ -181,7 +193,7 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 }),
 })
 
-const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'genbox-cutout', 'klong', 'klong-prompts', 'canvas-library', 'canvas-project', 'canvas-legacy', 'assets', 'tasks', 'keys', 'usage', 'invite', 'audit', 'profile'])
+const USER_ROUTE_NAMES = new Set(['overview', 'monitor', 'wallet', 'plans', 'pricing', 'workshop', 'workshop-create', 'genbox', 'genbox-edit', 'genbox-library', 'genbox-expand', 'genbox-cutout', 'klong', 'klong-studio', 'klong-video', 'klong-prompts', 'canvas-library', 'canvas-project', 'canvas-legacy', 'assets', 'tasks', 'keys', 'usage', 'invite', 'audit', 'profile'])
 
 /**
  * Only same-app protected routes may be used as a post-login target.

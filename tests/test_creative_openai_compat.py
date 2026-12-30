@@ -415,6 +415,7 @@ def test_openai_describe_image_uses_multimodal_chat_and_rejects_external_url(tmp
     ctx.billing.adjust_balance(ctx.user["id"], 1000, note="describe test")
     client = _client(ctx)
     captured: list[object] = []
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_bytes", lambda rel: _ONE_PIXEL_PNG)
 
     def fake_urlopen(request, timeout=None):
         captured.append(request)
@@ -433,7 +434,7 @@ def test_openai_describe_image_uses_multimodal_chat_and_rejects_external_url(tmp
     body = json.loads(captured[0].data.decode())
     content = body["messages"][-1]["content"]
     assert isinstance(content, list)
-    assert any(part.get("type") == "image_url" and "/images/2026/12/30/ref.png" in part["image_url"]["url"] for part in content)
+    assert any(part.get("type") == "image_url" and part["image_url"]["url"].startswith("data:image/png;base64,") for part in content)
 
     bad = client.post(
         "/api/user/workshop/describe",
@@ -441,6 +442,29 @@ def test_openai_describe_image_uses_multimodal_chat_and_rejects_external_url(tmp
     )
     assert bad.status_code == 400
     assert "/images/" in bad.json()["detail"]["error"]
+
+
+def test_describe_plain_text_model_response_returns_prompt_not_502(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="describe plain-text test")
+    client = _client(ctx)
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_bytes", lambda rel: _ONE_PIXEL_PNG)
+
+    def fake_urlopen(request, timeout=None):
+        return _FakeResponse(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": "一只橘猫躺在窗台上，阳光很好"}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    response = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "/images/2026/12/30/ref.png"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["prompt"] == "一只橘猫躺在窗台上，阳光很好"
+    assert "JSON" in response.json()["reply"]
 
 
 def _make_handler(ctx, model: str = "seedream-5.5", operation: str = "image.generate"):

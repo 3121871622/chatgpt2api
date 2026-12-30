@@ -45,6 +45,10 @@
           <span class="up-field__hint">{{ resultInfo }}</span>
           <a v-if="resultUrl" class="up-btn up-btn--sm up-btn--primary" :href="resultUrl" :download="downloadName">下载透明 PNG</a>
         </div>
+        <div v-if="resultUrl" class="up-genboxcutout__reuse">
+          <span class="up-genboxcutout__reuselabel">对透明结果继续</span>
+          <GenBoxImageActions :url="resultUrl" />
+        </div>
       </section>
     </div>
   </div>
@@ -52,6 +56,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
+import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 
@@ -162,7 +167,8 @@ onBeforeUnmount(() => {
 .up-genboxcutout__source { min-height: 180px; border: 1px dashed hsl(var(--border)); border-radius: 10px; background: hsl(var(--muted) / .35); display: flex; align-items: center; justify-content: center; overflow: hidden; }
 .up-genboxcutout__source img { max-width: 100%; max-height: 320px; object-fit: contain; display: block; }
 .up-genboxcutout__placeholder { display: flex; flex-direction: column; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; padding: 40px 12px; text-align: center; }
-.up-genboxcutout__pickrow { display: flex; align-items: center; gap: 8px; }
+.up-genboxcutout__pickrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.up-genboxcutout__pickrow .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
 .up-genboxcutout__file { display: none; }
 .up-genboxcutout__pick { cursor: pointer; }
 .up-genboxcutout__controls { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
@@ -170,6 +176,8 @@ onBeforeUnmount(() => {
 .up-genboxcutout__swatch { width: 18px; height: 18px; border-radius: 4px; border: 1px solid hsl(var(--border)); }
 .up-genboxcutout__checker { min-height: 320px; border: 1px solid hsl(var(--border)); border-radius: 10px; display: flex; align-items: center; justify-content: center; overflow: hidden; background-color: #e5e7eb; background-image: linear-gradient(45deg, #cbd5e1 25%, transparent 25%), linear-gradient(-45deg, #cbd5e1 25%, transparent 25%), linear-gradient(45deg, transparent 75%, #cbd5e1 75%), linear-gradient(-45deg, transparent 75%, #cbd5e1 75%); background-size: 18px 18px; background-position: 0 0, 0 9px, 9px -9px, -9px 0px; }
 .up-genboxcutout__checker img { max-width: 100%; max-height: 560px; object-fit: contain; display: block; }
-.up-genboxcutout__resultrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.up-genboxcutout__resultrow { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-genboxcutout__reuse { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding-top: 7px; border-top: 1px dashed hsl(var(--border)); }
+.up-genboxcutout__reuselabel { color: hsl(var(--muted-foreground)); font-size: 11px; }
 @media (max-width: 1000px) { .up-genboxcutout__grid { grid-template-columns: 1fr; } }
 </style>

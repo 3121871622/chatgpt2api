@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import re
+import base64
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -625,17 +626,38 @@ def create_router() -> APIRouter:
         raw_url = str(body.image_url or "").strip()
         base_url = resolve_image_base_url(request)
         parsed = urlsplit(raw_url)
-        base = urlsplit(base_url)
-        if parsed.scheme or parsed.netloc:
-            if (
-                not base.scheme
-                or parsed.scheme.lower() != base.scheme.lower()
-                or parsed.netloc.lower() != base.netloc.lower()
-            ):
-                raise HTTPException(status_code=400, detail={"error": "image_url 只接受本站 /images/ 图片地址"})
-        if not parsed.path.startswith("/images/") or ".." in parsed.path.split("/"):
-            raise HTTPException(status_code=400, detail={"error": "image_url 只接受本站 /images/ 图片地址"})
-        absolute_url = raw_url if parsed.scheme else f"{base.scheme}://{base.netloc}{raw_url}"
+        path = unquote(parsed.path or "")
+        if (
+            not path.startswith("/images/")
+            or ".." in path.split("/")
+            or parsed.query
+            or parsed.fragment
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            raise HTTPException(status_code=400, detail={"error": "image_url 只接受本站 /images/ 图片地址，不支持外链/query/fragment"})
+        rel = path[len("/images/"):]
+        try:
+            image_bytes = await run_in_threadpool(image_storage_service.get_bytes, rel)
+        except HTTPException:
+            raise HTTPException(status_code=400, detail={"error": "图片不存在或无法读取"}) from None
+        except Exception as exc:
+            logger.warning({
+                "event": "workshop_describe_image_read_failed",
+                "owner": uid,
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:200],
+            })
+            raise HTTPException(status_code=400, detail={"error": "图片不存在或无法读取"}) from None
+        if not image_bytes:
+            raise HTTPException(status_code=400, detail={"error": "图片内容为空"})
+        if len(image_bytes) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail={"error": "图片超过 20MB，请压缩后再反推"})
+        # Send local bytes as a data URL to the chat model. This avoids any
+        # server-side HTTP fetch of a user-provided URL (including Host-based
+        # SSRF) while still working for official and OpenAI-compatible adapters.
+        image_data_url = f"data:{image_mime_type(image_bytes)};base64,{base64.b64encode(image_bytes).decode('ascii')}"
+        absolute_url = f"{base_url.rstrip('/')}{path}"
         model = str(body.model or "gpt-6").strip() or "gpt-6"
         decision = creative_invocation_service.ensure_operation(uid, CHAT_COMPLETE, model)
         instruction = "请观察这张图片，反推一段可直接用于文字生图模型的中文提示词；按约定只输出 JSON。"
@@ -645,7 +667,7 @@ def create_router() -> APIRouter:
                 "role": "user",
                 "content": [
                     {"type": "text", "text": instruction},
-                    {"type": "image_url", "image_url": {"url": absolute_url, "detail": "high"}},
+                    {"type": "image_url", "image_url": {"url": image_data_url, "detail": "high"}},
                 ],
             },
         ]
@@ -679,7 +701,12 @@ def create_router() -> APIRouter:
         )
         reply, prompt = _parse_assistant_payload(_assistant_reply_text(result))
         if not prompt:
-            raise HTTPException(status_code=502, detail={"error": reply or "当前文本模型没有返回可用的反推提示词，请换一个支持图片输入的模型重试"})
+            # The text model call already succeeded and was billed as tokens.
+            # Keep a usable plain-text answer as the prompt rather than charging
+            # and returning 502 just because the model ignored the JSON wrapper.
+            prompt = reply.strip()
+            if prompt:
+                reply = "模型没有按 JSON 约定返回，已把原文作为反推提示词，可编辑后使用。"
         return {"reply": reply[:2000], "prompt": prompt[:50000], "model": model, "image_url": absolute_url}
 
     @router.post("/api/user/workshop/generate")

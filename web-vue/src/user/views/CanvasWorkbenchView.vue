@@ -151,8 +151,27 @@
             tabindex="0"
             @pointerdown="onNodePointerDown($event, node)"
             @contextmenu.prevent.stop="onNodeContextMenu($event, node)"
-            @keydown.enter="selectNode(node, $event)"
+            @keydown.enter="onNodeEnter(node, $event)"
           >
+            <div
+              v-if="node.type !== 'group'"
+              class="up-cwork__hovertoolbar"
+              :class="toolbarPlacements[node.id]"
+              role="toolbar"
+              :aria-label="`${node.title} 快捷操作`"
+              @pointerdown.stop
+            >
+              <button
+                v-if="node.type === 'text' || node.type === 'image'"
+                type="button"
+                class="up-btn up-btn--sm up-btn--primary"
+                :title="node.type === 'image' && primaryImage(node) ? '打开当前图片的编辑参数' : '打开生成面板'"
+                @click.stop="openToolbarGenerator(node)"
+              >{{ node.type === 'image' && primaryImage(node) ? '✦ 编辑' : '✦ 生成' }}</button>
+              <button type="button" class="up-btn up-btn--sm" title="复制节点" @click.stop="copySingleNode(node)">复制</button>
+              <button type="button" class="up-btn up-btn--sm" aria-label="更多节点操作" title="更多操作" @click.stop="openToolbarMenu($event, node)">⋯</button>
+              <button type="button" class="up-btn up-btn--sm up-cwork__hovertoolbar-del" title="删除节点" @click.stop="deleteNodeFromToolbar(node)">删除</button>
+            </div>
             <header class="up-cwork__nodehead" title="拖动移动节点" @pointerdown.stop="onNodeHeadPointerDown($event, node)" @dblclick.stop="renameNode(node)">
               <span class="up-cwork__nodetype">{{ nodeIcon(node.type) }}</span>
               <strong>{{ node.title }}</strong>
@@ -177,7 +196,7 @@
                 <div v-else class="up-cwork__imageplaceholder">
                   <span>▧</span>
                   <p>{{ node.metadata.status === 'loading' ? '正在生成…' : node.metadata.status === 'error' ? '生成失败' : '图片节点' }}</p>
-                  <small v-if="node.metadata.status === 'error'">{{ node.metadata.errorDetails || '请调整后重试' }}</small>
+                  <small v-if="node.metadata.status === 'error'">可在下方重试</small>
                   <small v-else-if="node.metadata.status !== 'loading'">选中节点后，用顶部操作栏「生成 / 编辑」开始；也可先点「上传图片」</small>
                 </div>
               </div>
@@ -201,6 +220,23 @@
             <div v-else class="up-cwork__nodebody up-cwork__nodeplaceholder">
               <span>{{ nodeIcon(node.type) }}</span>
               <small>{{ nodeLabel(node.type) }}节点 · 后续批次开放</small>
+            </div>
+            <div
+              v-if="(node.type === 'text' || node.type === 'image') && node.metadata.status === 'error'"
+              class="up-cwork__nodeerror"
+              role="status"
+            >
+              <span class="up-cwork__nodeerrortext" :title="node.metadata.errorDetails || '生成失败'">{{ node.metadata.errorDetails || '生成失败，请重试' }}</span>
+              <button
+                type="button"
+                class="up-cwork__nodeerror-retry"
+                :disabled="genBusy || genLoadingModels || retryingNodeId !== ''"
+                :title="genBusy || genLoadingModels || retryingNodeId ? '正在准备，请稍候' : '使用当前提示词、模型和参数重试这一张'"
+                :aria-label="`重试生成：${node.title}`"
+                @pointerdown.stop
+                @dblclick.stop
+                @click.stop="retryGenerationForNode(node)"
+              >{{ retryButtonLabel(node) }}</button>
             </div>
             <span class="up-cwork__port is-out" :data-port-out="node.id" title="拖到另一个节点创建连线" @pointerdown.stop="startConnection($event, node)" />
             <span class="up-cwork__port is-in" title="连线入口" />
@@ -248,7 +284,7 @@
           <button type="button" class="up-btn up-btn--sm" @click="mcpGuideOpen = true">MCP 接入</button>
         </div>
 
-        <div v-if="showMinimap && doc.nodes.length" ref="minimapRef" class="up-cwork__minimap" aria-label="画布缩略图（点击或拖动定位）" @pointerdown.stop="startMinimapPan">
+        <div v-if="showMinimap && doc.nodes.length" ref="minimapRef" class="up-cwork__minimap" aria-label="画布缩略图（点击定位，拖动视口框平移）" @pointerdown.stop="startMinimapPan">
           <i
             v-for="box in minimapBoxes"
             :key="box.id"
@@ -268,6 +304,7 @@
         >
           <div class="up-cwork__contexttitle">{{ contextNode.title }}</div>
           <button v-if="contextNode.type === 'text' || contextNode.type === 'image'" type="button" role="menuitem" @click="closeContextMenu(); openSelectedGenerator()">{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button v-if="contextNode.metadata.status === 'error'" type="button" role="menuitem" @click="retryGenerationForNode(contextNode); closeContextMenu()">↻ 重试生成</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedExpand()">扩图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
@@ -307,17 +344,20 @@
           <template v-else>
             <label class="up-cwork__genfield">模型
               <select v-model="genModel">
+                <option v-if="genModel && !genModels.some((item) => item.model === genModel)" :value="genModel" disabled>{{ genModel }}（当前不可用）</option>
                 <option v-for="item in genModels" :key="item.model" :value="item.model">{{ item.display_name || item.model }}</option>
               </select>
             </label>
             <div class="up-cwork__genrow">
               <label class="up-cwork__genfield">尺寸
                 <select v-model="genSize">
+                  <option v-if="genSize && !genSizeOptions.some((option) => option.value === genSize)" :value="genSize" disabled>{{ genSize }}（当前不可用）</option>
                   <option v-for="option in genSizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
               </label>
               <label class="up-cwork__genfield">张数
                 <select v-model.number="genCount">
+                  <option v-if="!genCountOptions.includes(genCount)" :value="genCount" disabled>{{ genCount }} 张（当前不可用）</option>
                   <option v-for="count in genCountOptions" :key="count" :value="count">{{ count }} 张</option>
                 </select>
               </label>
@@ -398,6 +438,7 @@
           <span>滚轮</span><span>以指针位置为中心缩放画布</span>
           <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
           <span>右键节点</span><span>节点操作菜单（生成/编辑、扩图、复制、重命名、删除…）</span>
+          <span>悬停 / Tab 聚焦节点</span><span>节点上方快捷工具条（生成/编辑、复制、更多、删除）；鼠标移出或焦点离开后收起</span>
           <span>双击空白</span><span>在指针位置添加文本节点</span>
         </div>
       </div>
@@ -421,8 +462,8 @@
           <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
         </div>
         <pre>{{ mcpConfigText }}</pre>
-        <p><strong>可用工具（8 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference。</p>
-        <p class="up-field__hint">安全边界：只读写你自己画布的 canvas_documents；写入带 revision 冲突保护；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）；不调用生图模型、不扣费；每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+        <p><strong>可用工具（11 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes。</p>
+        <p class="up-field__hint">安全边界：只读写你自己画布的 canvas_documents；写入带 revision 冲突保护（update_canvas 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）；不调用生图模型、不扣费；每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
       </div>
     </AppDialog>
 
@@ -470,6 +511,7 @@ import {
   nodeSpec,
 } from '../canvas/document'
 import { fitNodesViewport, screenToWorld, wheelZoomScale, zoomViewportAt } from '../canvas/viewport'
+import { minimapBoxPixels, minimapNodeBox, minimapViewportBox, minimapWorldPoint } from '../canvas/minimap'
 import {
   canvasDocuments,
   canvasDocumentsError,
@@ -542,6 +584,7 @@ const mcpCopied = ref('')
 const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null)
 let minimapPointerId: number | null = null
+let minimapGrab: { x: number; y: number } | null = null
 const mcpEndpoint = computed(() => `${window.location.origin}/api/user/canvas/mcp`)
 const mcpConfigText = computed(() => JSON.stringify({
   mcpServers: {
@@ -583,6 +626,7 @@ const genModels = ref<CreativeCatalogItem[]>([])
 const genLoadingModels = ref(false)
 const genBusy = ref(false)
 const genError = ref('')
+const retryingNodeId = ref('')
 const sideTab = ref<'nodes' | 'assets' | 'prompts'>('nodes')
 const assetItems = ref<UserAsset[]>([])
 const promptItems = ref<WorkshopItem[]>([])
@@ -617,6 +661,9 @@ let canvasClipboard: { nodes: CanvasNodeData[]; edges: CanvasConnection[]; paste
 let saveTimer: number | null = null
 let ready = false
 let lastSaved = ''
+let applyingGeneratorDefaults = false
+let generatorOpenRun = 0
+let staleLoadingTimer: number | null = null
 let saving = false
 let saveQueued = false
 
@@ -714,30 +761,50 @@ const minimapBoxes = computed(() => {
   const current = doc.value
   const geometry = minimapGeometry.value
   if (!current || !geometry) return []
-  return current.nodes.map((node) => ({
-    id: node.id,
-    left: `${((node.position.x - geometry.minX) / geometry.w) * 100}%`,
-    top: `${((node.position.y - geometry.minY) / geometry.h) * 100}%`,
-    width: `${Math.max(2, (node.width / geometry.w) * 100)}%`,
-    height: `${Math.max(2, (node.height / geometry.h) * 100)}%`,
-  }))
+  return current.nodes.map((node) => {
+    const box = minimapNodeBox(node, geometry)
+    return {
+      id: node.id,
+      left: `${box.left}%`,
+      top: `${box.top}%`,
+      width: `${box.width}%`,
+      height: `${box.height}%`,
+    }
+  })
 })
 const minimapViewport = computed(() => {
   const current = doc.value
   const geometry = minimapGeometry.value
   if (!current || !geometry) return null
-  const k = current.viewport.k || 1
   const rect = surfaceRef.value?.getBoundingClientRect()
-  const worldWidth = (rect?.width || 800) / k
-  const worldHeight = (rect?.height || 600) / k
-  const left = -current.viewport.x / k
-  const top = -current.viewport.y / k
+  const box = minimapViewportBox(current.viewport, { width: rect?.width || 800, height: rect?.height || 600 }, geometry)
   return {
-    left: `${Math.max(0, ((left - geometry.minX) / geometry.w) * 100)}%`,
-    top: `${Math.max(0, ((top - geometry.minY) / geometry.h) * 100)}%`,
-    width: `${Math.min(100, Math.max(4, (worldWidth / geometry.w) * 100))}%`,
-    height: `${Math.min(100, Math.max(4, (worldHeight / geometry.h) * 100))}%`,
+    left: `${box.left}%`,
+    top: `${box.top}%`,
+    width: `${box.width}%`,
+    height: `${box.height}%`,
   }
+})
+/** Keep hover toolbars in the viewport and clear of the node itself. */
+const toolbarPlacements = computed<Record<string, Record<string, boolean>>>(() => {
+  const current = doc.value
+  const surface = surfaceRef.value
+  const placements: Record<string, Record<string, boolean>> = {}
+  if (!current || !surface) return placements
+  const rect = surface.getBoundingClientRect()
+  const k = current.viewport.k || 1
+  for (const node of current.nodes) {
+    const left = current.viewport.x + node.position.x * k
+    const top = current.viewport.y + node.position.y * k
+    const right = left + node.width * k
+    const bottom = top + node.height * k
+    placements[node.id] = {
+      'is-below': top < 96 && bottom + 44 <= rect.height - 72,
+      'is-start': left < 110,
+      'is-end': left >= 110 && right > rect.width - 110,
+    }
+  }
+  return placements
 })
 
 const connectionDraftPath = computed(() => {
@@ -804,6 +871,7 @@ const assistantScopeLabel = computed(() => {
   return `读取 ${selectedIds.value.length} 个选区 + ${Math.max(0, upstream)} 个上游节点`
 })
 watch(genModel, () => {
+  if (applyingGeneratorDefaults) return
   const capabilities = genCapabilities.value
   if (!capabilities.size_options.some((option) => option.value === genSize.value)) genSize.value = capabilities.size_options[0]?.value || ''
   if (genCount.value > capabilities.max_n) genCount.value = capabilities.max_n
@@ -973,21 +1041,32 @@ function onNodePointerDown(event: PointerEvent, node: CanvasNodeData): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
   selectNode(node, event)
 }
+function onNodeEnter(node: CanvasNodeData, event: KeyboardEvent): void {
+  if (event.target !== event.currentTarget) return
+  selectNode(node, event)
+}
 function closeContextMenu(): void {
   contextMenu.value = null
 }
-function onNodeContextMenu(event: MouseEvent, node: CanvasNodeData): void {
+function openContextMenuAt(node: CanvasNodeData, clientX: number, clientY: number): void {
   if (!doc.value) return
   selectedEdgeId.value = ''
   selectedIds.value = [node.id]
   const rect = surfaceRef.value?.getBoundingClientRect()
-  let x = event.clientX - (rect?.left || 0)
-  let y = event.clientY - (rect?.top || 0)
+  let x = clientX - (rect?.left || 0)
+  let y = clientY - (rect?.top || 0)
   if (rect) {
     x = Math.min(Math.max(8, x), Math.max(8, rect.width - 228))
     y = Math.min(Math.max(8, y), Math.max(8, rect.height - 330))
   }
   contextMenu.value = { nodeId: node.id, x, y }
+}
+function onNodeContextMenu(event: MouseEvent, node: CanvasNodeData): void {
+  openContextMenuAt(node, event.clientX, event.clientY)
+}
+function openToolbarMenu(event: MouseEvent, node: CanvasNodeData): void {
+  const anchor = (event.currentTarget as HTMLElement).getBoundingClientRect()
+  openContextMenuAt(node, anchor.right - 4, anchor.bottom + 4)
 }
 function onNodeHeadPointerDown(event: PointerEvent, node: CanvasNodeData): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
@@ -1169,6 +1248,7 @@ function onPointerEnd(event: PointerEvent): void {
   snapGuides.value = []
   if (minimapPointerId !== null && minimapPointerId === event.pointerId) {
     minimapPointerId = null
+    minimapGrab = null
     try { minimapRef.value?.releasePointerCapture(event.pointerId) } catch { /* already released */ }
     return
   }
@@ -1241,19 +1321,39 @@ function centerMinimapAt(clientX: number, clientY: number): void {
   if (!current || !geometry || !minimap || !surface) return
   const rect = minimap.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
-  const worldX = geometry.minX + ((clientX - rect.left) / rect.width) * geometry.w
-  const worldY = geometry.minY + ((clientY - rect.top) / rect.height) * geometry.h
+  const point = minimapWorldPoint(
+    clientX - (minimapGrab?.x || 0),
+    clientY - (minimapGrab?.y || 0),
+    rect,
+    geometry,
+  )
   const surfaceRect = surface.getBoundingClientRect()
-  current.viewport.x = surfaceRect.width / 2 - worldX * current.viewport.k
-  current.viewport.y = surfaceRect.height / 2 - worldY * current.viewport.k
+  current.viewport.x = surfaceRect.width / 2 - point.x * current.viewport.k
+  current.viewport.y = surfaceRect.height / 2 - point.y * current.viewport.k
 }
 function startMinimapPan(event: PointerEvent): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
-  if (!doc.value) return
+  const current = doc.value
+  const geometry = minimapGeometry.value
+  const minimap = minimapRef.value
+  const surfaceRect = surfaceRef.value?.getBoundingClientRect()
+  if (!current || !geometry || !minimap) return
   event.preventDefault()
   minimapPointerId = event.pointerId
+  const rect = minimap.getBoundingClientRect()
+  const viewportPx = minimapBoxPixels(
+    minimapViewportBox(current.viewport, { width: surfaceRect?.width || 800, height: surfaceRect?.height || 600 }, geometry),
+    rect,
+  )
+  const onViewport = event.clientX >= viewportPx.left - 4 && event.clientX <= viewportPx.right + 4 &&
+    event.clientY >= viewportPx.top - 4 && event.clientY <= viewportPx.bottom + 4
+  // Grabbing the viewport frame keeps the pointer's offset inside it; a click
+  // elsewhere jumps the viewport center to that point, then the drag continues.
+  minimapGrab = onViewport
+    ? { x: event.clientX - viewportPx.centerX, y: event.clientY - viewportPx.centerY }
+    : null
   try { minimapRef.value?.setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
-  centerMinimapAt(event.clientX, event.clientY)
+  if (!onViewport) centerMinimapAt(event.clientX, event.clientY)
 }
 function addNode(type: 'text' | 'image', world?: { x: number; y: number }): CanvasNodeData | null {
   const current = doc.value
@@ -1444,21 +1544,29 @@ function onPaste(event: ClipboardEvent): void {
     pasteCopied()
   }
 }
-function copySelected(): void {
+function copyNodesToClipboard(ids: string[]): number {
   const current = doc.value
-  if (!current) return
-  const ids = new Set(selectedIds.value)
-  const nodes = current.nodes.filter((node) => ids.has(node.id))
-  if (!nodes.length) return
+  if (!current) return 0
+  const idSet = new Set(ids)
+  const nodes = current.nodes.filter((node) => idSet.has(node.id))
+  if (!nodes.length) return 0
   canvasClipboard = {
     nodes: JSON.parse(JSON.stringify(nodes)) as CanvasNodeData[],
     edges: current.connections
-      .filter((edge) => ids.has(edge.fromNodeId) && ids.has(edge.toNodeId))
+      .filter((edge) => idSet.has(edge.fromNodeId) && idSet.has(edge.toNodeId))
       .map((edge) => ({ ...edge })),
     pasteCount: 0,
   }
   clipboardNodeCount.value = nodes.length
-  toastSuccess(`已复制 ${nodes.length} 个节点，按 Ctrl+V 粘贴`)
+  return nodes.length
+}
+function copySelected(): void {
+  const count = copyNodesToClipboard(selectedIds.value)
+  if (count) toastSuccess(`已复制 ${count} 个节点，按 Ctrl+V 粘贴`)
+}
+function copySingleNode(node: CanvasNodeData): void {
+  if (!copyNodesToClipboard([node.id])) return
+  toastSuccess(`已复制「${node.title}」，按 Ctrl+V 粘贴`)
 }
 function pasteCopied(): void {
   const current = doc.value
@@ -1665,6 +1773,29 @@ function deleteSelection(): void {
   current.connections = current.connections.filter((edge) => !ids.has(edge.fromNodeId) && !ids.has(edge.toNodeId))
   selectedIds.value = []
 }
+function openToolbarGenerator(node: CanvasNodeData): void {
+  if (node.type !== 'text' && node.type !== 'image') return
+  selectedEdgeId.value = ''
+  selectedIds.value = [node.id]
+  if (generatorNodeId.value === node.id) return
+  void openGenerator(node)
+}
+function deleteNodeFromToolbar(node: CanvasNodeData): void {
+  const current = doc.value
+  if (!current || !current.nodes.some((item) => item.id === node.id)) return
+  remember()
+  if (node.type === 'group') {
+    for (const item of current.nodes) {
+      if (item.metadata.groupId === node.id) delete item.metadata.groupId
+    }
+  }
+  current.nodes = current.nodes.filter((item) => item.id !== node.id)
+  current.connections = current.connections.filter((edge) => edge.fromNodeId !== node.id && edge.toNodeId !== node.id)
+  selectedIds.value = selectedIds.value.filter((id) => id !== node.id)
+  if (selectedEdgeId.value && !current.connections.some((edge) => edge.id === selectedEdgeId.value)) selectedEdgeId.value = ''
+  if (generatorNodeId.value === node.id) closeGenerator()
+  if (contextMenu.value?.nodeId === node.id) contextMenu.value = null
+}
 function cycleBackground(): void {
   const current = doc.value
   if (!current) return
@@ -1695,10 +1826,12 @@ function focusNode(node: CanvasNodeData): void {
 }
 
 function closeGenerator(): void {
+  generatorOpenRun += 1
   generatorNodeId.value = ''
   generatorReferenceUrl.value = ''
   generatorReferenceUrls.value = []
   genError.value = ''
+  genLoadingModels.value = false
 }
 async function openSelectedGenerator(): Promise<void> {
   const node = selectedActionNode.value
@@ -1709,21 +1842,59 @@ function openSelectedExpand(): void {
   if (!url) return
   void router.push({ path: '/genbox/expand', query: { from: absoluteImageUrl(url) } })
 }
-async function openGenerator(node: CanvasNodeData): Promise<void> {
+function retryReferenceUrlsForNode(node: CanvasNodeData): string[] {
+  if (node.metadata.generationType === 'generation') return []
+  const refs = (node.metadata.references || []).map((reference) => reference.url).filter(Boolean)
+  if (refs.length) return Array.from(new Set(refs)).slice(0, 10)
+  return referenceUrlsForNode(node)
+}
+async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } = {}): Promise<void> {
+  const retry = options.retry === true
+  const run = ++generatorOpenRun
   assistantOpen.value = false
   generatorNodeId.value = node.id
   genError.value = ''
-  generatorReferenceUrls.value = referenceUrlsForNode(node)
+  generatorReferenceUrls.value = retry ? retryReferenceUrlsForNode(node) : referenceUrlsForNode(node)
   generatorReferenceUrl.value = generatorReferenceUrls.value[0] || ''
   genOperation.value = generatorReferenceUrls.value.length ? 'image.edit' : 'image.generate'
-  genPrompt.value = promptForNode(node)
+  genPrompt.value = retry && node.metadata.prompt ? String(node.metadata.prompt) : promptForNode(node)
   genModels.value = []
   genLoadingModels.value = true
   try {
     const items = await ensureCreativeCatalog(genOperation.value)
+    if (run !== generatorOpenRun || generatorNodeId.value !== node.id) return
     genModels.value = items
     if (!items.length) {
       genError.value = creativeCatalogEmptyMessage(genOperation.value)
+      return
+    }
+    if (retry) {
+      // A retry must reuse the failed attempt's parameters. Only fall back to
+      // another model after telling the user; never swap it out silently.
+      const storedModel = String(node.metadata.model || '')
+      const selected = items.find((item) => item.model === storedModel) || (!storedModel ? items[0] : undefined)
+      if (!selected) {
+        genModel.value = storedModel
+        genSize.value = String(node.metadata.size || '')
+        genCount.value = Math.max(1, Number(node.metadata.count) || 1)
+        genQuality.value = String(node.metadata.quality || 'auto')
+        genError.value = `原模型「${storedModel}」当前不可用，已保留原提示词与参数；请更换模型后重试`
+        return
+      }
+      applyingGeneratorDefaults = true
+      genModel.value = selected.model
+      const capabilities = normalizeModelCapabilities(selected.capabilities)
+      const storedSize = String(node.metadata.size || '')
+      genSize.value = storedSize || capabilities.size_options[0]?.value || ''
+      genCount.value = Math.max(1, Number(node.metadata.count) || 1)
+      genQuality.value = String(node.metadata.quality || 'auto')
+      await nextTick()
+      applyingGeneratorDefaults = false
+      if (!capabilities.size_options.some((option) => option.value === genSize.value)) {
+        genError.value = '原尺寸不再被当前模型支持，已保留原参数；请重新选择尺寸后重试'
+      } else if (genCount.value > capabilities.max_n) {
+        genError.value = '原张数超过当前模型上限，已保留原参数；请重新选择张数后重试'
+      }
       return
     }
     const selected = items.find((item) => item.model === node.metadata.model) || items[0]
@@ -1735,9 +1906,13 @@ async function openGenerator(node: CanvasNodeData): Promise<void> {
     genCount.value = Math.min(capabilities.max_n, Math.max(1, Number(node.metadata.count) || 1))
     genQuality.value = String(node.metadata.quality || 'auto')
   } catch (err) {
+    if (run !== generatorOpenRun || generatorNodeId.value !== node.id) return
     genError.value = errorMessage(err, '图像模型目录加载失败')
   } finally {
-    genLoadingModels.value = false
+    if (run === generatorOpenRun) {
+      genLoadingModels.value = false
+      applyingGeneratorDefaults = false
+    }
   }
 }
 async function generateForNode(): Promise<void> {
@@ -1747,6 +1922,10 @@ async function generateForNode(): Promise<void> {
   const prompt = genPrompt.value.trim()
   if (!prompt) { genError.value = '请先输入提示词'; return }
   if (!genModel.value) { genError.value = '当前没有可用的图像模型'; return }
+  if (!genModels.value.some((item) => item.model === genModel.value)) {
+    genError.value = '当前模型不可用，请重新选择模型'
+    return
+  }
   const capabilities = normalizeModelCapabilities(genModels.value.find((item) => item.model === genModel.value)?.capabilities)
   if (!capabilities.size_options.some((option) => option.value === genSize.value)) {
     genError.value = '当前尺寸不被所选模型支持，请重新选择'
@@ -1762,11 +1941,18 @@ async function generateForNode(): Promise<void> {
   const referenceUrls = [...generatorReferenceUrls.value]
   const referenceUrl = referenceUrls[0] || ''
   const isEdit = referenceUrls.length > 0
+  // These fields can change when the user selects another node while the
+  // request is in flight. Snapshot everything that the completed result
+  // needs so A's result can never inherit B's settings.
+  const requestModel = genModel.value
+  const requestSize = genSize.value
+  const requestQuality = genQuality.value
+  const requestCount = genCount.value
   node.metadata.prompt = prompt
-  node.metadata.model = genModel.value
-  node.metadata.size = genSize.value
-  node.metadata.quality = genQuality.value
-  node.metadata.count = genCount.value
+  node.metadata.model = requestModel
+  node.metadata.size = requestSize
+  node.metadata.quality = requestQuality
+  node.metadata.count = requestCount
   node.metadata.generationType = isEdit ? 'edit' : 'generation'
   if (isEdit) node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
   node.metadata.generationStartedAt = Date.now()
@@ -1776,20 +1962,20 @@ async function generateForNode(): Promise<void> {
     const result = isEdit
       ? await workshopApi.editByUrl({
           prompt,
-          model: genModel.value,
-          n: genCount.value,
-          size: genSize.value || null,
-          quality: genQuality.value,
+          model: requestModel,
+          n: requestCount,
+          size: requestSize || null,
+          quality: requestQuality,
           image_url: referenceUrls.length > 1
             ? referenceUrls.map(absoluteImageUrl)
             : absoluteImageUrl(referenceUrl),
         })
       : await workshopApi.generate({
           prompt,
-          model: genModel.value,
-          n: genCount.value,
-          size: genSize.value || null,
-          quality: genQuality.value,
+          model: requestModel,
+          n: requestCount,
+          size: requestSize || null,
+          quality: requestQuality,
         })
     const urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!urls.length) throw new Error(result.message || '生成完成，但没有返回图片')
@@ -1799,10 +1985,10 @@ async function generateForNode(): Promise<void> {
       imageNode.title = '生成图片'
       imageNode.metadata = {
         prompt,
-        model: genModel.value,
-        size: genSize.value,
-        quality: genQuality.value,
-        count: genCount.value,
+        model: requestModel,
+        size: requestSize,
+        quality: requestQuality,
+        count: requestCount,
         generationType: isEdit ? 'edit' : 'generation',
         references: isEdit ? referenceUrls.map((url) => ({ kind: 'image' as const, url })) : [],
         status: 'success',
@@ -1813,11 +1999,13 @@ async function generateForNode(): Promise<void> {
       current.connections.push({ id: makeCanvasId('edge'), fromNodeId: node.id, toNodeId: imageNode.id })
       node.metadata.status = 'success'
       delete node.metadata.generationStartedAt
-      selectedIds.value = [imageNode.id]
-      generatorNodeId.value = imageNode.id
-      genPrompt.value = prompt
+      if (generatorNodeId.value === node.id) {
+        selectedIds.value = [imageNode.id]
+        generatorNodeId.value = imageNode.id
+        genPrompt.value = prompt
+        void openGenerator(imageNode)
+      }
       toastSuccess(`已生成 ${images.length} 张图片并创建图片节点`)
-      void openGenerator(imageNode)
     } else {
       if (isEdit) {
         const previous = nodeImages(node).slice(-12)
@@ -1828,7 +2016,7 @@ async function generateForNode(): Promise<void> {
       node.metadata.primaryImageId = images[0].id
       node.metadata.status = 'success'
       delete node.metadata.generationStartedAt
-      if (isEdit) {
+      if (isEdit && generatorNodeId.value === node.id) {
         const nextReferences = referenceUrlsForNode(node)
         generatorReferenceUrls.value = nextReferences
         generatorReferenceUrl.value = nextReferences[0] || images[0].url
@@ -1836,13 +2024,45 @@ async function generateForNode(): Promise<void> {
       toastSuccess(`已生成 ${images.length} 张图片${isEdit ? '，可在缩略图切换' : ''}`)
     }
   } catch (err) {
+    const details = errorMessage(err, '生成失败，请稍后重试')
     node.metadata.status = 'error'
     delete node.metadata.generationStartedAt
-    node.metadata.errorDetails = errorMessage(err, '生成失败，请稍后重试')
-    genError.value = node.metadata.errorDetails
-    toastError(node.metadata.errorDetails)
+    node.metadata.errorDetails = details
+    if (generatorNodeId.value === node.id) genError.value = details
+    toastError(details)
   } finally {
     genBusy.value = false
+  }
+}
+
+function retryButtonLabel(node: CanvasNodeData): string {
+  if (retryingNodeId.value === node.id) return '正在重试…'
+  if (genBusy.value) return '生成中…'
+  if (genLoadingModels.value) return '读取模型中…'
+  return '↻ 重试'
+}
+/**
+ * Retry exactly one failed node. The request is only sent from this click:
+ * when this node's generator panel is already open its current fields are
+ * reused, otherwise the failed attempt's stored prompt/model/params are
+ * restored first. A pending retry blocks subsequent clicks to avoid paying twice.
+ */
+async function retryGenerationForNode(node: CanvasNodeData): Promise<void> {
+  const current = doc.value
+  if (!current || !current.nodes.some((item) => item.id === node.id)) return
+  if (node.metadata.status !== 'error' || genBusy.value || genLoadingModels.value || retryingNodeId.value) return
+  retryingNodeId.value = node.id
+  try {
+    if (generatorNodeId.value !== node.id) {
+      selectedEdgeId.value = ''
+      selectedIds.value = [node.id]
+      await openGenerator(node, { retry: true })
+      // Missing model/catalog errors stay visible in the panel; no request is sent.
+      if (genError.value) return
+    }
+    await generateForNode()
+  } finally {
+    if (retryingNodeId.value === node.id) retryingNodeId.value = ''
   }
 }
 
@@ -2115,6 +2335,22 @@ function onKeyDown(event: KeyboardEvent): void {
   }
 }
 
+const STALE_MATCH_BEFORE_MS = 5_000
+const STALE_MATCH_AFTER_MS = 20 * 60_000
+const STALE_RECOVERY_GRACE_MS = 10 * 60_000
+const STALE_RECOVERY_RETRY_MS = 15_000
+
+function parseUsageTime(value: unknown): number {
+  const text = String(value || '').trim()
+  if (!text) return NaN
+  const iso = text.replace(' ', 'T')
+  if (/[zZ]$|[+-]\d{2}:?\d{2}$/.test(iso)) return Date.parse(iso)
+  // Usage rows are Beijing wall-clock strings without an offset. Parse them
+  // explicitly as +08:00 instead of relying on the browser timezone.
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(iso)) return Date.parse(iso + '+08:00')
+  return Date.parse(text)
+}
+
 function recoverNodeFromUsage(current: CanvasDocument, node: CanvasNodeData, previewUrl: string, callId: string): void {
   const image = { id: makeCanvasId('img'), url: previewUrl }
   if (node.type === 'image') {
@@ -2146,42 +2382,71 @@ function recoverNodeFromUsage(current: CanvasDocument, node: CanvasNodeData, pre
 
 /**
  * After a reload, a node persisted with status=loading has no in-memory
- * request left. Reconcile it against the user's recent call log: attach the
- * latest matching successful preview, otherwise stop the misleading spinner.
+ * request left. Reconcile it against the user's recent call log only when the
+ * match is unambiguous (same model, operation, count and a tight time window
+ * around generationStartedAt). Otherwise keep waiting briefly for a running
+ * task, then stop the misleading spinner without guessing an image.
  */
 async function settleStaleLoading(current: CanvasDocument): Promise<void> {
   const stale = current.nodes.filter((node) => node.metadata?.status === 'loading')
   if (!stale.length) return
   let usageItems: Awaited<ReturnType<typeof billingApi.usage>>['items'] = []
-  try { usageItems = (await billingApi.usage(40)).items || [] } catch { /* fall through to actionable error */ }
+  let usageFailed = false
+  try { usageItems = (await billingApi.usage(40)).items || [] } catch { usageFailed = true }
   if (doc.value !== current) return
   const used = new Set<string>()
   let recovered = 0
+  let changed = false
+  let needsRetry = false
+  const now = Date.now()
   for (const node of stale) {
-    const startedAt = Number(node.metadata.generationStartedAt) || Date.parse(current.updatedAt) || 0
-    const match = usageItems.find((item) => {
+    if (node.metadata.status !== 'loading') continue
+    const startedAt = Number(node.metadata.generationStartedAt) || parseUsageTime(current.updatedAt) || 0
+    const model = String(node.metadata.model || '')
+    const expectedBusiness = node.metadata.generationType === 'edit' ? 'image_edit' : 'image_generation'
+    const expectedCount = Number(node.metadata.count) || 0
+    const candidates = model && startedAt > 0 ? usageItems.filter((item) => {
       const callId = String(item.call_id || '')
       if (!callId || used.has(callId) || !item.preview_image_url) return false
       if (!['success', 'partial_success'].includes(String(item.outcome || ''))) return false
-      if (node.metadata.model && item.model && item.model !== node.metadata.model) return false
-      const at = Date.parse(String(item.started_at || item.created_at || ''))
-      return !Number.isFinite(at) || !startedAt || at >= startedAt - 120_000
-    })
+      if (String(item.model || '') !== model) return false
+      if (String(item.business || '') !== expectedBusiness) return false
+      if (expectedCount && Number(item.image_succeeded_count || 0) && Number(item.image_succeeded_count) !== expectedCount) return false
+      const at = parseUsageTime(item.started_at || item.created_at)
+      return Number.isFinite(at) && at >= startedAt - STALE_MATCH_BEFORE_MS && at <= startedAt + STALE_MATCH_AFTER_MS
+    }) : []
+    const match = candidates.length === 1 ? candidates[0] : null
     if (match?.preview_image_url && match.call_id) {
       used.add(String(match.call_id))
       recoverNodeFromUsage(current, node, match.preview_image_url, String(match.call_id))
       recovered += 1
+      changed = true
+    } else if (!usageFailed && now - startedAt < STALE_RECOVERY_GRACE_MS && now - startedAt >= 0) {
+      needsRetry = true
     } else {
       node.metadata.status = 'error'
-      node.metadata.errorDetails = '页面刷新或切换后没有收到生成结果，已停止「生成中」。如果调用日志已显示成功，请重新编辑或以该结果图继续。'
+      node.metadata.errorDetails = candidates.length > 1
+        ? '页面刷新后有多条可能匹配的调用，无法确认属于这个节点；已停止「生成中」，请到调用日志确认后重新生成。'
+        : '页面刷新或切换后没有收到生成结果，已停止「生成中」。如果调用日志已显示成功，请重新编辑或以该结果图继续。'
       delete node.metadata.generationStartedAt
+      changed = true
     }
   }
   if (recovered) toastSuccess(`已从调用日志恢复 ${recovered} 个未完成的生成节点`)
-  scheduleSave()
+  if (changed) scheduleSave()
+  if (needsRetry && staleLoadingTimer === null) {
+    staleLoadingTimer = window.setTimeout(() => {
+      staleLoadingTimer = null
+      if (doc.value?.nodes.some((node) => node.metadata?.status === 'loading')) void settleStaleLoading(doc.value)
+    }, STALE_RECOVERY_RETRY_MS)
+  }
 }
 
 async function loadDoc(): Promise<void> {
+  if (staleLoadingTimer !== null) {
+    window.clearTimeout(staleLoadingTimer)
+    staleLoadingTimer = null
+  }
   loading.value = true
   ready = false
   selectedIds.value = []
@@ -2206,6 +2471,10 @@ function onVisibility(): void {
   if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
 }
 function onBeforeUnmount(): void {
+  if (staleLoadingTimer !== null) {
+    window.clearTimeout(staleLoadingTimer)
+    staleLoadingTimer = null
+  }
   window.removeEventListener('pointermove', onPointerMove)
   window.removeEventListener('pointerup', onPointerEnd)
   window.removeEventListener('pointercancel', onPointerEnd)
@@ -2284,14 +2553,15 @@ onMounted(() => {
 .up-cwork__edge.is-active { stroke: hsl(var(--primary)); stroke-width: 3; }
 .up-cwork__edge.is-draft { stroke: hsl(var(--primary) / .8); stroke-width: 2; stroke-dasharray: 6 5; }
 .up-cwork__edge-hit { fill: none; stroke: transparent; stroke-width: 16; pointer-events: stroke; cursor: pointer; }
-.up-cwork__node { position: absolute; display: flex; flex-direction: column; min-width: 120px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card)); box-shadow: 0 7px 22px hsl(var(--foreground) / .08); pointer-events: auto; }
+.up-cwork__node { position: absolute; display: flex; flex-direction: column; min-width: 120px; overflow: visible; border: 1px solid hsl(var(--border)); border-radius: 12px; background: hsl(var(--card)); box-shadow: 0 7px 22px hsl(var(--foreground) / .08); pointer-events: auto; }
+.up-cwork__node:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 3px; }
 .up-cwork__node.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 2px hsl(var(--primary) / .17), 0 10px 30px hsl(var(--primary) / .13); }
 .up-cwork__node.is-group { z-index: 0; border-style: dashed; border-color: hsl(var(--primary) / .38); background: hsl(var(--primary) / .035); box-shadow: none; pointer-events: none; }
 .up-cwork__node.is-group.is-selected { border-color: hsl(var(--primary)); box-shadow: 0 0 0 1px hsl(var(--primary) / .25); }
 .up-cwork__node.is-group > .up-cwork__nodehead { pointer-events: auto; border-bottom-style: dashed; background: hsl(var(--primary) / .06); }
 .up-cwork__node.is-group > .up-cwork__resize, .up-cwork__node.is-group > .up-cwork__port { pointer-events: auto; }
 .up-cwork__groupbody { flex: 1; min-height: 0; pointer-events: none; }
-.up-cwork__nodehead { display: flex; align-items: center; gap: 7px; flex: none; min-height: 42px; padding: 6px 9px; border-bottom: 1px solid hsl(var(--border)); cursor: grab; }
+.up-cwork__nodehead { display: flex; align-items: center; gap: 7px; flex: none; min-height: 42px; padding: 6px 9px; border-bottom: 1px solid hsl(var(--border)); border-radius: 11px 11px 0 0; cursor: grab; }
 .up-cwork__nodehead:active { cursor: grabbing; }
 .up-cwork__nodetype { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; border-radius: 5px; background: hsl(var(--primary) / .1); color: hsl(var(--primary)); font-size: 10px; font-weight: 700; }
 .up-cwork__nodehead strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
@@ -2299,7 +2569,25 @@ onMounted(() => {
 .up-cwork__nodestatus { flex: none; color: hsl(var(--primary)); font-size: 9px; }
 .up-cwork__genbtn { flex: none; min-height: 26px; padding: 2px 7px; border: 1px solid hsl(var(--primary) / .36); border-radius: 5px; background: hsl(var(--primary) / .08); color: hsl(var(--primary)); font: inherit; font-size: 10px; cursor: pointer; }
 .up-cwork__genbtn:hover { background: hsl(var(--primary) / .15); }
-.up-cwork__nodebody { flex: 1; min-height: 0; overflow: hidden; }
+.up-cwork__nodebody { flex: 1; min-height: 0; overflow: hidden; border-radius: 0 0 11px 11px; }
+.up-cwork__node:has(> .up-cwork__nodeerror) > .up-cwork__nodebody { border-radius: 0; }
+.up-cwork__hovertoolbar { position: absolute; left: 50%; bottom: calc(100% + 8px); z-index: 9; display: flex; align-items: center; gap: 2px; padding: 3px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--card) / .97); box-shadow: 0 8px 24px hsl(var(--foreground) / .16); transform: translateX(-50%); white-space: nowrap; opacity: 0; visibility: hidden; pointer-events: none; transition: opacity .12s ease, visibility .12s ease; backdrop-filter: blur(10px); }
+.up-cwork__hovertoolbar::after { content: ""; position: absolute; left: 0; right: 0; top: 100%; height: 10px; }
+.up-cwork__hovertoolbar.is-below { bottom: auto; top: calc(100% + 8px); }
+.up-cwork__hovertoolbar.is-below::after { top: auto; bottom: 100%; }
+.up-cwork__hovertoolbar.is-start { left: 0; transform: none; }
+.up-cwork__hovertoolbar.is-end { right: 0; left: auto; transform: none; }
+.up-cwork__node:hover > .up-cwork__hovertoolbar,
+.up-cwork__node:focus-visible > .up-cwork__hovertoolbar,
+.up-cwork__node:has(> .up-cwork__hovertoolbar :focus-visible) > .up-cwork__hovertoolbar { opacity: 1; visibility: visible; pointer-events: auto; }
+.up-cwork__hovertoolbar .up-btn { min-height: 26px; padding: 0 8px; border-radius: 5px; font-size: 11px; }
+.up-cwork__hovertoolbar-del { color: hsl(var(--destructive)); }
+.up-cwork__hovertoolbar-del:hover:not(:disabled) { border-color: hsl(var(--destructive) / .4); background: hsl(var(--destructive) / .08); color: hsl(var(--destructive)); }
+.up-cwork__nodeerror { display: flex; flex: none; align-items: center; gap: 6px; min-height: 30px; padding: 4px 6px 4px 9px; border-top: 1px solid hsl(var(--destructive) / .22); border-radius: 0 0 11px 11px; background: hsl(var(--destructive) / .07); color: hsl(var(--destructive)); }
+.up-cwork__nodeerrortext { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10px; line-height: 1.4; }
+.up-cwork__nodeerror-retry { flex: none; min-height: 24px; padding: 0 8px; border: 1px solid hsl(var(--destructive) / .38); border-radius: 5px; background: hsl(var(--card)); color: hsl(var(--destructive)); font: inherit; font-size: 10px; font-weight: 600; white-space: nowrap; cursor: pointer; }
+.up-cwork__nodeerror-retry:hover:not(:disabled) { background: hsl(var(--destructive) / .1); }
+.up-cwork__nodeerror-retry:disabled { cursor: not-allowed; opacity: .55; }
 .up-cwork__text { display: block; width: 100%; height: 100%; min-height: 100px; box-sizing: border-box; resize: none; padding: 12px; border: 0; outline: 0; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 14px; line-height: 1.65; user-select: text; }
 .up-cwork__imagebody { position: relative; display: flex; flex-direction: column; align-items: stretch; justify-content: flex-start; background: hsl(var(--muted) / .35); }
 .up-cwork__imageview { flex: 1 1 auto; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
@@ -2341,9 +2629,10 @@ onMounted(() => {
 .up-cwork__zoom { position: absolute; top: 72px; right: 16px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .07); backdrop-filter: blur(10px); }
 .up-cwork__zoom input[type="range"] { width: 110px; accent-color: hsl(var(--primary)); }
 .up-cwork__zoomnum { width: 38px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
-.up-cwork__minimap { position: absolute; right: 16px; bottom: 76px; z-index: 3; width: 170px; height: 112px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .88); box-shadow: 0 4px 18px hsl(var(--foreground) / .08); cursor: pointer; touch-action: none; }
-.up-cwork__minimap i { position: absolute; display: block; min-width: 4px; min-height: 4px; border: 1px solid hsl(var(--primary) / .35); border-radius: 2px; background: hsl(var(--primary) / .18); pointer-events: none; }
-.up-cwork__minimapviewport { position: absolute; z-index: 2; min-width: 6px; min-height: 6px; box-sizing: border-box; border: 1.5px solid hsl(var(--primary)); border-radius: 2px; background: hsl(var(--primary) / .14); pointer-events: none; }
+.up-cwork__minimap { position: absolute; right: 16px; bottom: 76px; z-index: 3; width: 170px; height: 112px; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .88); box-shadow: 0 4px 18px hsl(var(--foreground) / .08); cursor: grab; touch-action: none; }
+.up-cwork__minimap:active { cursor: grabbing; }
+.up-cwork__minimap i { position: absolute; display: block; box-sizing: border-box; border: 1px solid hsl(var(--primary) / .35); border-radius: 2px; background: hsl(var(--primary) / .18); pointer-events: none; }
+.up-cwork__minimapviewport { position: absolute; z-index: 2; box-sizing: border-box; border: 1.5px solid hsl(var(--primary)); border-radius: 3px; background: hsl(var(--primary) / .14); box-shadow: 0 0 0 1px hsl(var(--card) / .55); pointer-events: none; }
 .up-cwork__world > .up-cwork__snapguide { position: absolute; z-index: 7; display: block; background: hsl(var(--primary) / .9); box-shadow: 0 0 0 1px hsl(var(--primary) / .2); pointer-events: none; }
 .up-cwork__snapguide.is-x { top: -100000px; width: 1px; height: 200000px; }
 .up-cwork__snapguide.is-y { left: -100000px; width: 200000px; height: 1px; }

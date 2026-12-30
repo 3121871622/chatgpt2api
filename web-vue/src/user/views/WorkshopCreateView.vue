@@ -42,10 +42,10 @@
               <p class="up-createupload__label">参考图 <span class="up-required">*</span> <small>{{ referenceFiles.length }}/10</small></p>
               <p class="up-field__hint">拖拽图片到这里，或点右上角「选择图片」；最多 10 张，单张不超过 50MB。</p>
             </div>
-            <label for="workshop-reference-input" class="up-btn up-btn--sm up-createupload__pick">
+            <label v-if="referenceFiles.length < MAX_REFERENCE_FILES" for="workshop-reference-input" class="up-btn up-btn--sm up-createupload__pick">
               <UiIcon name="image" :size="14" />选择图片
             </label>
-            <input id="workshop-reference-input" class="up-createupload__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple @change="addReferenceFiles" />
+            <input id="workshop-reference-input" class="up-createupload__file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple :disabled="referenceFiles.length >= MAX_REFERENCE_FILES" @change="addReferenceFiles" />
           </div>
           <div v-if="referencePreviews.length" class="up-createupload__previews">
             <figure v-for="(url, index) in referencePreviews" :key="url" class="up-createupload__preview">
@@ -55,7 +55,7 @@
             </figure>
           </div>
           <p v-else class="up-createupload__empty">还没有参考图，拖拽图片到这里，或点右上角「选择图片」上传要编辑的图片。</p>
-          <p v-if="referenceFiles.length" class="up-createupload__drop">拖拽图片到此处继续添加（最多 10 张）</p>
+          <p v-if="referenceFiles.length && referenceFiles.length < MAX_REFERENCE_FILES" class="up-createupload__drop">拖拽图片到此处继续添加（最多 10 张）</p>
         </div>
 
         <CreativeGroupSelect />
@@ -193,11 +193,15 @@ function syncReferencePreviews(): void {
 }
 
 function addReferenceFileList(picked: File[]): void {
+  const existing = new Set(referenceFiles.value.map((file) => `${file.name}:${file.size}:${file.lastModified}`))
   for (const file of picked) {
     if (!file.type.startsWith('image/')) { toastError(`${file.name} 不是图片文件`); continue }
     if (file.size > 50 * 1024 * 1024) { toastError(`${file.name} 超过 50MB`); continue }
+    const key = `${file.name}:${file.size}:${file.lastModified}`
+    if (existing.has(key)) continue
     if (referenceFiles.value.length >= MAX_REFERENCE_FILES) { toastError(`最多上传 ${MAX_REFERENCE_FILES} 张参考图`); break }
     referenceFiles.value.push(file)
+    existing.add(key)
   }
   syncReferencePreviews()
 }
@@ -219,7 +223,6 @@ function onReferenceDragOver(event: DragEvent): void {
   if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
 }
 function onReferenceDragLeave(event: DragEvent): void {
-  if (!hasDraggedFiles(event)) return
   referenceDragDepth = Math.max(0, referenceDragDepth - 1)
   if (referenceDragDepth === 0) referenceDragging.value = false
 }

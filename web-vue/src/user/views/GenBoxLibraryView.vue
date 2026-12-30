@@ -40,6 +40,10 @@
           <div class="up-genboxmedia__meta"><span class="up-pricetag">{{ item.source === 'edit' ? '精准改图' : (item.source === 'canvas' ? '无限画布' : (item.source === 'klong' ? '对话画师' : '多模型对比')) }}</span><span class="up-mono">{{ item.model }}</span></div>
           <p class="up-genboxmedia__prompt">{{ item.prompt }}</p>
           <p class="up-field__hint">{{ new Date(item.createdAt).toLocaleString('zh-CN') }}</p>
+          <div class="up-genboxmedia__reuse">
+            <span class="up-genboxmedia__reuselabel">二次创作</span>
+            <GenBoxImageActions :url="item.url" :prompt="item.prompt" :model="item.model" />
+          </div>
           <footer>
             <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制提示词</button>
             <RouterLink :to="{ path: '/genbox/edit', query: { from: item.url } }" class="up-btn up-btn--sm">去改图</RouterLink>
@@ -54,6 +58,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
+import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
@@ -157,5 +162,7 @@ onBeforeUnmount(() => {
 .up-genboxmedia__body { display: flex; flex-direction: column; gap: 5px; padding: 10px; flex: 1; min-width: 0; }
 .up-genboxmedia__meta { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 11px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
 .up-genboxmedia__prompt { margin: 0; font-size: 12px; line-height: 1.55; display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
-.up-genboxmedia__body footer { display: flex; gap: 5px; margin-top: auto; padding-top: 4px; }
+.up-genboxmedia__reuse { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; padding-top: 6px; border-top: 1px dashed hsl(var(--border)); }
+.up-genboxmedia__reuselabel { color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-genboxmedia__body footer { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; padding-top: 4px; }
 </style>

@@ -5,8 +5,9 @@
         <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />创意工坊</RouterLink>
       </template>
-      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。提示词画廊与 Agent 技能已在同菜单提供；Agent 改写与图片生成的实际费用以调用账单为准。
+      对话式创作：说出想法，Agent 整理成完整提示词并生成图像。想直接写提示词、管理参数并看结果网格，请切到「图片」页签；Agent 改写与图片生成的实际费用以调用账单为准。
     </PageHead>
+    <KlongTabs active="agent" />
     <CreativeCloudStatus :status="klongCloudStatus" :message="klongCloudMessage" />
 
     <div class="up-klong__grid">
@@ -169,6 +170,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
+import KlongTabs from '../components/KlongTabs.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { cancelWorkshopTaskPolls, errorMessage, workshopApi } from '../api'

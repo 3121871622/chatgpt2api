@@ -4,8 +4,9 @@
       <template #actions>
         <RouterLink to="/klong" class="up-btn"><UiIcon name="arrow-left" :size="15" />对话绘画</RouterLink>
       </template>
-      从工坊的 2500+ 提示词里搜索、按标签筛选；喜欢就复制，或点「带入对话」直接送到 对话画师 Agent 的输入框。
+      从创意工坊的提示词库里搜索、按标签筛选；喜欢就复制，或一键带入 对话画师 Agent、图片创作台 或 无限画布。
     </PageHead>
+    <KlongTabs active="prompts" />
 
     <div v-if="loading" class="up-alert" role="status"><UiIcon name="loader" :size="16" /><div class="up-alert__body">正在读取提示词画廊…</div></div>
     <div v-else-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ error }} <button type="button" class="up-linkbtn" @click="load">重试</button></div></div>
@@ -16,7 +17,7 @@
           <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索标题、提示词、作者或标签" aria-label="搜索提示词" />
         </div>
         <button v-if="tagFilter" type="button" class="up-linkbtn" @click="tagFilter = ''">清除标签：{{ tagFilter }}</button>
-        <span class="up-field__hint">共 {{ filtered.length }} 条 · 已显示 {{ displayed.length }}</span>
+        <span class="up-field__hint">共 {{ totalCount || items.length }} 条 · 匹配 {{ filtered.length }} 条 · 已显示 {{ displayed.length }}</span>
       </div>
       <div v-if="allTags.length" class="up-wshoptags" role="group" aria-label="按标签筛选">
         <button type="button" class="up-wshoptag" :class="{ 'is-active': !tagFilter }" @click="tagFilter = ''">全部标签</button>
@@ -36,6 +37,7 @@
             <footer>
               <button type="button" class="up-btn up-btn--sm" @click="copyPrompt(item)"><UiIcon name="copy" :size="14" />复制</button>
               <button type="button" class="up-btn up-btn--sm up-btn--primary" @click="bringToKlong(item)">带入对话</button>
+              <button type="button" class="up-btn up-btn--sm" @click="bringToStudio(item)">带入图片台</button>
               <button type="button" class="up-btn up-btn--sm" @click="bringToCanvas(item)">带入画布</button>
             </footer>
           </div>
@@ -51,6 +53,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
+import KlongTabs from '../components/KlongTabs.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -60,6 +63,7 @@ import type { WorkshopItem } from '../types'
 
 const router = useRouter()
 const items = ref<WorkshopItem[]>([])
+const totalCount = ref(0)
 const loading = ref(true)
 const error = ref('')
 const query = ref('')
@@ -88,6 +92,7 @@ async function load(): Promise<void> {
   try {
     const result = await workshopApi.itemsCompact()
     items.value = result.items || []
+    totalCount.value = Number(result.total) || items.value.length
   } catch (err) { error.value = errorMessage(err, '提示词画廊加载失败') }
   finally { loading.value = false }
 }
@@ -115,6 +120,16 @@ async function bringToKlong(item: WorkshopItem): Promise<void> {
     toastError(errorMessage(err, '完整提示词加载失败，请稍后重试'))
   }
 }
+async function bringToStudio(item: WorkshopItem): Promise<void> {
+  try {
+    const full = await fullItem(item)
+    try { sessionStorage.setItem('qm_klong_studio_prefill', full.prompt) } catch { /* noop */ }
+    toastSuccess('已带入图片创作台提示词输入框')
+    void router.push('/klong/studio')
+  } catch (err) {
+    toastError(errorMessage(err, '完整提示词加载失败，请稍后重试'))
+  }
+}
 async function bringToCanvas(item: WorkshopItem): Promise<void> {
   try {
     const full = await fullItem(item)
@@ -138,7 +153,11 @@ onMounted(load)
 .up-klongprompt__body { padding: 10px; display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
 .up-klongprompt__body h3 { margin: 0; font-size: 13px; line-height: 1.45; overflow-wrap: anywhere; }
 .up-klongprompt__body > p { margin: 0; font-size: 11px; line-height: 1.55; color: hsl(var(--muted-foreground)); display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
-.up-klongprompt__body footer { display: flex; gap: 5px; margin-top: auto; padding-top: 5px; }
+.up-klongprompt__body footer { display: flex; flex-wrap: wrap; gap: 5px; margin-top: auto; padding-top: 5px; }
 .up-klongprompts__more { display: flex; justify-content: center; padding-top: 15px; }
 .up-klongprompts__empty { padding: 35px 10px; text-align: center; color: hsl(var(--muted-foreground)); font-size: 12px; }
+@media (max-width: 640px) {
+  .up-klongprompts__tools .up-search { flex-basis: 100%; }
+  .up-klongprompt__body footer .up-btn { min-height: 40px; }
+}
 </style>

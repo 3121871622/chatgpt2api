@@ -163,7 +163,12 @@ async def _handle_message(
             "serverInfo": {"name": "qingmeng-canvas", "version": str(getattr(config, "app_version", "") or "")},
             "instructions": (
                 "Read the user's infinite canvas with list_canvases/read_canvas. "
-                "Write only through create_node/update_node/connect_nodes/delete_node. "
+                "Write through create_canvas/update_canvas/create_node/update_node/connect_nodes/"
+                "delete_node/group_nodes/ungroup_nodes; upload_reference stores local image bytes. "
+                "update_canvas requires base_revision from read_canvas; on state_conflict, "
+                "re-read and retry rather than reusing stale ids/revisions. "
+                "group_nodes follows the browser group geometry and sets child metadata.groupId; "
+                "ungroup_nodes clears those references. "
                 "Images must use local /images/ URLs; upload_reference accepts base64 image bytes. "
                 "Node/edge ids come from read_canvas; do not fabricate them. "
                 "Do not claim a generation or billing action: this bridge edits canvas state only."
@@ -198,6 +203,7 @@ async def _handle_message(
             return _rpc_result(request_id, {
                 "content": [{"type": "text", "text": str(exc)}],
                 "isError": True,
+                "structuredContent": {"error": {"code": exc.code, "message": str(exc)}},
             })
         except Exception as exc:  # noqa: BLE001 - tools must not crash the transport
             try:
@@ -215,6 +221,9 @@ async def _handle_message(
             return _rpc_result(request_id, {
                 "content": [{"type": "text", "text": "Canvas MCP 工具执行失败，请稍后重试"}],
                 "isError": True,
+                "structuredContent": {
+                    "error": {"code": "tool_execution_failed", "message": "Canvas MCP 工具执行失败，请稍后重试"}
+                },
             })
         await run_in_threadpool(_tool_audit, user, name, arguments, ok=True, ip=ip)
         text = json.dumps(result, ensure_ascii=False)

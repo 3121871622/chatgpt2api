@@ -202,6 +202,31 @@ const WORKSHOP_POLL_MAX_TRANSIENT_FAILURES = 5
 let workshopPollEpoch = 0
 const workshopPollWaiters = new Set<() => void>()
 const workshopTaskPollers = new Map<string, Promise<WorkshopGenerateResult>>()
+type WorkshopTaskSubscriber = (task: WorkshopTask) => void
+const workshopTaskSubscribers = new Map<string, Set<WorkshopTaskSubscriber>>()
+
+function subscribeWorkshopTask(taskId: string, subscriber: WorkshopTaskSubscriber): () => void {
+  let subscribers = workshopTaskSubscribers.get(taskId)
+  if (!subscribers) {
+    subscribers = new Set()
+    workshopTaskSubscribers.set(taskId, subscribers)
+  }
+  subscribers.add(subscriber)
+  return () => {
+    subscribers.delete(subscriber)
+    if (!subscribers.size) workshopTaskSubscribers.delete(taskId)
+  }
+}
+
+function notifyWorkshopTask(task: WorkshopTask): void {
+  for (const subscriber of workshopTaskSubscribers.get(task.id) ?? []) {
+    try {
+      subscriber(task)
+    } catch {
+      /* a listener error must never break the shared poll loop */
+    }
+  }
+}
 
 export class WorkshopTaskError extends Error {
   code: string
@@ -239,6 +264,7 @@ export function isWorkshopTaskCancelled(error: unknown): boolean {
 export function cancelWorkshopTaskPolls(): void {
   workshopPollEpoch += 1
   workshopTaskPollers.clear()
+  workshopTaskSubscribers.clear()
   const waiters = [...workshopPollWaiters]
   workshopPollWaiters.clear()
   for (const wake of waiters) wake()
@@ -298,20 +324,32 @@ async function pollWorkshopTaskLoop(initial: WorkshopTask, epoch: number): Promi
       }
       throw error
     }
+    notifyWorkshopTask(current)
     if (current.status === 'succeeded' || current.status === 'failed') return taskTerminalResult(current)
   }
 }
 
-function pollWorkshopTask(task: WorkshopTask): Promise<WorkshopGenerateResult> {
+function pollWorkshopTask(task: WorkshopTask, onTask?: WorkshopTaskSubscriber): Promise<WorkshopGenerateResult> {
+  let unsubscribe: () => void = () => {}
+  if (onTask) {
+    onTask(task)
+    if (task.status === 'queued' || task.status === 'running') {
+      unsubscribe = subscribeWorkshopTask(task.id, onTask)
+    }
+  }
   if (task.status === 'succeeded' || task.status === 'failed') {
     try { return Promise.resolve(taskTerminalResult(task)) } catch (error) { return Promise.reject(error) }
   }
   const existing = workshopTaskPollers.get(task.id)
-  if (existing) return existing
+  if (existing) {
+    void existing.then(unsubscribe, unsubscribe)
+    return existing
+  }
   const epoch = workshopPollEpoch
   const tracked = Promise.resolve().then(() => pollWorkshopTaskLoop(task, epoch))
   workshopTaskPollers.set(task.id, tracked)
   const cleanup = () => {
+    unsubscribe()
     if (workshopTaskPollers.get(task.id) === tracked) workshopTaskPollers.delete(task.id)
   }
   void tracked.then(cleanup, cleanup)
@@ -357,11 +395,15 @@ export const workshopApi = {
     }),
   item: (id: number | string) =>
     request<{ item: WorkshopItem }>({ url: `/api/user/workshop/items/${encodeURIComponent(String(id))}`, method: 'GET' }),
-  /** Transparent async wrapper: submit a durable task, poll until terminal, return the old generate result shape. */
-  generate: async (data: WorkshopTaskCreateInput): Promise<WorkshopGenerateResult> => {
+  /**
+   * Transparent async wrapper: submit a durable task, poll until terminal, return the old generate result shape.
+   * The optional listener receives initial/queued/running/final task snapshots for inline progress;
+   * it is a pure observation hook and never changes the billing flow.
+   */
+  generate: async (data: WorkshopTaskCreateInput, onTask?: (task: WorkshopTask) => void): Promise<WorkshopGenerateResult> => {
     const submitted = await workshopTasksApi.submit(data)
     if (!submitted?.task?.id) throw new WorkshopTaskError('任务提交失败，请稍后重试', 'task_submit_invalid')
-    return pollWorkshopTask(submitted.task)
+    return pollWorkshopTask(submitted.task, onTask)
   },
   edit: (data: FormData) =>
     request<WorkshopGenerateResult>({

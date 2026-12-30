@@ -171,6 +171,8 @@
             <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="!latest.after" @click="useAsSource(latest.after)">以此结果继续改图</button>
             <button type="button" class="up-btn up-btn--sm" :disabled="!latest.after" @click="saveLatest">存入媒体库</button>
             <a v-if="latest.after" :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
+            <span v-if="latest.after" class="up-genboxedit__reuselabel">二次创作</span>
+            <GenBoxImageActions v-if="latest.after" :url="latest.after" :prompt="latest.prompt" :model="latest.model" />
           </div>
           <details v-if="versions.length > 1" class="up-genboxedit__history">
             <summary>历史版本（{{ versions.length }}）</summary>
@@ -190,6 +192,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -1070,7 +1073,8 @@ onBeforeUnmount(() => {
 .up-genboxedit__pins span { position: absolute; transform: translate(-50%, -50%); display: inline-flex; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: #e11d48; color: white; border: 2px solid white; font-size: 12px; font-weight: 700; line-height: 1; box-shadow: 0 1px 5px rgb(0 0 0 / .35); }
 .up-genboxedit__drop img { max-width: 100%; max-height: 330px; display: block; object-fit: contain; }
 .up-genboxedit__placeholder { display: flex; flex-direction: column; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; }
-.up-genboxedit__pickrow { display: flex; align-items: center; gap: 8px; }
+.up-genboxedit__pickrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.up-genboxedit__pickrow .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
 .up-genboxedit__file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 .up-genboxedit__pick { cursor: pointer; }
 .up-genboxedit__annotationlist { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 8px; }
@@ -1080,16 +1084,17 @@ onBeforeUnmount(() => {
 .up-genboxedit__controls { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .up-genboxedit__prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .up-genboxedit__controls label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); }
-.up-genboxedit__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.up-genboxedit__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .up-genboxedit__empty { display: flex; flex-direction: column; gap: 6px; align-items: center; text-align: center; color: hsl(var(--muted-foreground)); padding: 32px 12px; font-size: 12px; }
 .up-genboxedit__empty strong { color: hsl(var(--foreground)); }
 .up-genboxedit__compare { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .up-genboxedit__compare figure { margin: 0; display: flex; flex-direction: column; gap: 4px; }
 .up-genboxedit__compare img { width: 100%; max-height: 390px; object-fit: contain; border-radius: 8px; background: hsl(var(--muted)); }
 .up-genboxedit__imgmissing { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 220px; padding: 14px; border-radius: 8px; background: hsl(var(--muted)); color: hsl(var(--muted-foreground)); font-size: 12px; text-align: center; }
-.up-genboxedit__compare figcaption { text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__compare figcaption { text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
 .up-genboxedit__lastprompt { margin: 0; font-size: 12px; line-height: 1.55; color: hsl(var(--muted-foreground)); white-space: pre-wrap; overflow-wrap: anywhere; }
 .up-genboxedit__versionactions { display: flex; gap: 6px; flex-wrap: wrap; }
+.up-genboxedit__reuselabel { align-self: center; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-genboxedit__history summary { cursor: pointer; font-size: 12px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__historylist { display: flex; gap: 5px; overflow: auto; padding-top: 6px; }
 .up-genboxedit__historyitem { flex: none; border: 2px solid transparent; border-radius: 7px; background: transparent; padding: 0; cursor: pointer; display: flex; flex-direction: column; align-items: center; gap: 2px; }

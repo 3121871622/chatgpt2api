@@ -31,6 +31,11 @@ MAX_TITLE = 200
 MAX_IMAGE_URL = 4_096
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 MAX_REFERENCE_URLS = 10
+MAX_GROUP_IDS = 500
+# Mirrors web-vue/src/user/canvas/viewport.ts (MIN_SCALE / MAX_SCALE).
+MIN_VIEWPORT_K = 0.05
+MAX_VIEWPORT_K = 5
+CANVAS_BACKGROUND_MODES = ("dots", "lines", "blank")
 
 
 class CanvasMcpError(ValueError):
@@ -84,6 +89,57 @@ def _reject_unknown_args(args: dict[str, Any], allowed: set[str]) -> None:
     extra = sorted(set(args) - allowed)
     if extra:
         raise CanvasMcpError(f"不支持的参数：{', '.join(extra)}", "invalid_arguments")
+
+
+def _non_negative_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise CanvasMcpError(f"{name} 必须是非负整数", "invalid_arguments")
+    return value
+
+
+def _id_list(value: object, name: str, *, min_items: int, max_items: int) -> list[str]:
+    if not isinstance(value, list):
+        raise CanvasMcpError(f"{name} 必须是字符串数组", "invalid_arguments")
+    if len(value) < min_items:
+        raise CanvasMcpError(f"{name} 至少需要 {min_items} 个 id", "invalid_arguments")
+    if len(value) > max_items:
+        raise CanvasMcpError(f"{name} 最多 {max_items} 个 id", "invalid_arguments")
+    ids: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise CanvasMcpError(f"{name} 的每一项都必须是非空字符串", "invalid_arguments")
+        item_id = item.strip()
+        if len(item_id) > 200:
+            raise CanvasMcpError(f"{name} 的 id 过长（最多 200 字符）", "invalid_arguments")
+        if item_id in seen:
+            raise CanvasMcpError(f"{name} 不能包含重复的 id：{item_id}", "invalid_arguments")
+        seen.add(item_id)
+        ids.append(item_id)
+    return ids
+
+
+def _node_box(node: dict[str, Any]) -> tuple[float, float, float, float]:
+    """Return the browser's group bounding-box inputs for one node."""
+    position = node.get("position") if isinstance(node.get("position"), dict) else {}
+    x, y = position.get("x"), position.get("y")
+    width, height = node.get("width"), node.get("height")
+    if (
+        not (_is_number(x) and _is_number(y) and _is_number(width) and _is_number(height))
+        or float(width) <= 0
+        or float(height) <= 0
+    ):
+        raise CanvasMcpError(
+            f"节点 {node.get('id')} 的几何数据异常，无法计算分组包围盒",
+            "invalid_canvas_state",
+            409,
+        )
+    return float(x), float(y), float(width), float(height)
+
+
+def _compact_number(value: float) -> int | float:
+    """Keep integer coordinates as ints, like the browser's JSON output."""
+    return int(value) if float(value).is_integer() else value
 
 
 def _validate_local_image_url(url: object, base_url: str = "") -> str:
@@ -151,6 +207,36 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "update_canvas",
+        "description": (
+            "按 canvas_id + base_revision 更新画布标题、背景模式或视口。base_revision 必须等于"
+            "最近一次 read_canvas/list_canvases 返回的 revision；不一致返回 state_conflict，"
+            "此时请重新 read_canvas 再试。至少给 title / background_mode / viewport 之一。"
+            "viewport 可只给 x、y、k 中要改的项（k 0.05..5，x/y ±1000000）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "base_revision": {"type": "integer", "minimum": 0},
+                "title": {"type": "string", "maxLength": MAX_TITLE},
+                "background_mode": {"type": "string", "enum": list(CANVAS_BACKGROUND_MODES)},
+                "viewport": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "number", "minimum": -1_000_000, "maximum": 1_000_000},
+                        "y": {"type": "number", "minimum": -1_000_000, "maximum": 1_000_000},
+                        "k": {"type": "number", "minimum": MIN_VIEWPORT_K, "maximum": MAX_VIEWPORT_K},
+                    },
+                    "minProperties": 1,
+                    "additionalProperties": False,
+                },
+            },
+            "required": ["canvas_id", "base_revision"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "create_node",
         "description": "在画布中创建 text 或 image 节点。text 用 content 存文本；image 必须给本站 /images/ 的 image_url。",
         "inputSchema": {
@@ -214,6 +300,51 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"canvas_id": {"type": "string"}, "node_id": {"type": "string"}},
             "required": ["canvas_id", "node_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "group_nodes",
+        "description": (
+            "把至少 2 个非 group、且尚未分组的节点组成 group 节点。几何与浏览器「分组」一致："
+            "x=minX-20、y=minY-56、width=maxX-minX+40、height=maxY-minY+76；子节点"
+            "metadata.groupId 写新 group id，group 插到 nodes 最前；默认标题「分组 N」。"
+            "不移动子节点、不改连线。已在分组中的节点请先 ungroup_nodes。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "node_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 2,
+                    "maxItems": MAX_GROUP_IDS,
+                },
+                "title": {"type": "string", "maxLength": MAX_TITLE},
+            },
+            "required": ["canvas_id", "node_ids"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "ungroup_nodes",
+        "description": (
+            "解散一个或多个 group 节点：清掉子节点 metadata.groupId（位置不变），移除 group "
+            "节点并删除与这些 group 相连的连线，与浏览器「解组」一致。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "group_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": MAX_GROUP_IDS,
+                },
+            },
+            "required": ["canvas_id", "group_ids"],
             "additionalProperties": False,
         },
     },
@@ -328,6 +459,74 @@ class UserCanvasMcpService:
             "connections": [],
         }
         state.setdefault("projects", []).append(canvas)
+        saved_revision = self._save(uid, state, revision)
+        return {"revision": saved_revision, "canvas": canvas}
+
+    def update_canvas(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        allowed = {"canvas_id", "base_revision", "title", "background_mode", "viewport"}
+        _reject_unknown_args(args, allowed)
+        if "base_revision" not in args or args.get("base_revision") is None:
+            raise CanvasMcpError(
+                "缺少参数 base_revision（先用 read_canvas 获取 revision）", "invalid_arguments"
+            )
+        base_revision = _non_negative_int(args["base_revision"], "base_revision")
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        if base_revision != revision:
+            raise CanvasMcpError(
+                f"画布版本不一致（state_conflict）：base_revision={base_revision}，"
+                f"当前 revision={revision}；请先重新 read_canvas，再重试本次修改",
+                "state_conflict",
+                409,
+            )
+        changed = False
+        if args.get("title") is not None:
+            canvas["title"] = _text(args["title"], "title", max_length=MAX_TITLE, required=True)
+            changed = True
+        if args.get("background_mode") is not None:
+            mode = _text(args["background_mode"], "background_mode", max_length=20, required=True)
+            if mode not in CANVAS_BACKGROUND_MODES:
+                raise CanvasMcpError(
+                    "background_mode 只能是 dots、lines 或 blank", "invalid_arguments"
+                )
+            canvas["backgroundMode"] = mode
+            changed = True
+        if args.get("viewport") is not None:
+            viewport_arg = args["viewport"]
+            if not isinstance(viewport_arg, dict):
+                raise CanvasMcpError("viewport 必须是 {x, y, k} 对象", "invalid_arguments")
+            extra_viewport = sorted(set(viewport_arg) - {"x", "y", "k"})
+            if extra_viewport:
+                raise CanvasMcpError(
+                    f"viewport 不支持的字段：{', '.join(extra_viewport)}", "invalid_arguments"
+                )
+            current_viewport = canvas.get("viewport") if isinstance(canvas.get("viewport"), dict) else {}
+            next_viewport: dict[str, Any] = {
+                "x": current_viewport["x"] if _is_number(current_viewport.get("x")) else 0,
+                "y": current_viewport["y"] if _is_number(current_viewport.get("y")) else 0,
+                "k": current_viewport["k"] if _is_number(current_viewport.get("k")) else 1,
+            }
+            touched = False
+            for key, low, high in (
+                ("x", -1_000_000, 1_000_000),
+                ("y", -1_000_000, 1_000_000),
+                ("k", MIN_VIEWPORT_K, MAX_VIEWPORT_K),
+            ):
+                if key in viewport_arg and viewport_arg[key] is not None:
+                    next_viewport[key] = _number(
+                        viewport_arg[key], f"viewport.{key}",
+                        default=next_viewport[key], low=low, high=high,
+                    )
+                    touched = True
+            if not touched:
+                raise CanvasMcpError(
+                    "viewport 至少要包含 x、y、k 中一个数值", "invalid_arguments"
+                )
+            canvas["viewport"] = next_viewport
+            changed = True
+        if not changed:
+            raise CanvasMcpError("没有可更新的字段", "invalid_arguments")
+        canvas["updatedAt"] = _now_iso()
         saved_revision = self._save(uid, state, revision)
         return {"revision": saved_revision, "canvas": canvas}
 
@@ -487,6 +686,113 @@ class UserCanvasMcpService:
         saved_revision = self._save(uid, state, revision)
         return {"revision": saved_revision, "deleted_node_id": node_id, "removed_connections": before - len(canvas["connections"])}
 
+    def group_nodes(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown_args(args, {"canvas_id", "node_ids", "title"})
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        node_ids = _id_list(args.get("node_ids"), "node_ids", min_items=2, max_items=MAX_GROUP_IDS)
+        by_id = {
+            str(item.get("id") or ""): item
+            for item in canvas.get("nodes") or []
+            if isinstance(item, dict)
+        }
+        members: list[dict[str, Any]] = []
+        for nid in node_ids:
+            node = by_id.get(nid)
+            if node is None:
+                raise CanvasMcpError(f"未找到节点：{nid}", "node_not_found", 404)
+            if str(node.get("type")) == "group":
+                raise CanvasMcpError(f"节点 {nid} 已经是分组节点，不能再分组", "invalid_arguments")
+            metadata = node.get("metadata") if isinstance(node.get("metadata"), dict) else {}
+            if metadata.get("groupId"):
+                raise CanvasMcpError(
+                    f"节点 {nid} 已在分组 {metadata.get('groupId')} 中；请先 ungroup_nodes 再重新分组",
+                    "invalid_arguments",
+                )
+            members.append(node)
+
+        boxes = [_node_box(node) for node in members]
+        min_x = min(box[0] for box in boxes)
+        min_y = min(box[1] for box in boxes)
+        max_x = max(box[0] + box[2] for box in boxes)
+        max_y = max(box[1] + box[3] for box in boxes)
+        existing_groups = sum(
+            1 for item in canvas.get("nodes") or [] if isinstance(item, dict) and str(item.get("type")) == "group"
+        )
+        default_title = f"分组 {existing_groups + 1}"
+        title = _text(args.get("title"), "title", max_length=MAX_TITLE, default=default_title) or default_title
+        group_id = _new_id("node")
+        group = {
+            "id": group_id,
+            "type": "group",
+            "title": title,
+            "position": {
+                "x": _compact_number(min_x - 20),
+                "y": _compact_number(min_y - 56),
+            },
+            "width": _compact_number(max_x - min_x + 40),
+            "height": _compact_number(max_y - min_y + 76),
+            "metadata": {"status": "idle"},
+        }
+        for node in members:
+            if not isinstance(node.get("metadata"), dict):
+                node["metadata"] = {}
+            node["metadata"]["groupId"] = group_id
+        # The browser puts the group frame underneath its children (UI z-index 0).
+        canvas["nodes"].insert(0, group)
+        canvas["updatedAt"] = _now_iso()
+        saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "canvas_id": str(canvas.get("id") or ""),
+            "group": group,
+            "member_ids": node_ids,
+        }
+
+    def ungroup_nodes(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        _reject_unknown_args(args, {"canvas_id", "group_ids"})
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        group_ids = _id_list(args.get("group_ids"), "group_ids", min_items=1, max_items=MAX_GROUP_IDS)
+        group_set = set(group_ids)
+        for gid in group_ids:
+            node = self._node(canvas, gid)
+            if str(node.get("type")) != "group":
+                raise CanvasMcpError(f"节点 {gid} 不是分组节点（type=group）", "invalid_arguments")
+        released_ids: list[str] = []
+        for node in canvas.get("nodes") or []:
+            if not isinstance(node, dict):
+                continue
+            metadata = node.get("metadata")
+            if isinstance(metadata, dict):
+                group_ref = metadata.get("groupId")
+                if isinstance(group_ref, str) and group_ref in group_set:
+                    released_ids.append(str(node.get("id") or ""))
+                    metadata.pop("groupId", None)
+        canvas["nodes"] = [
+            item
+            for item in canvas.get("nodes") or []
+            if not (isinstance(item, dict) and str(item.get("id") or "") in group_set)
+        ]
+        before = len(canvas["connections"])
+        canvas["connections"] = [
+            edge
+            for edge in canvas["connections"]
+            if not (
+                isinstance(edge, dict)
+                and (str(edge.get("fromNodeId") or "") in group_set or str(edge.get("toNodeId") or "") in group_set)
+            )
+        ]
+        canvas["updatedAt"] = _now_iso()
+        saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "canvas_id": str(canvas.get("id") or ""),
+            "removed_group_ids": group_ids,
+            "released_node_ids": released_ids,
+            "removed_connections": before - len(canvas["connections"]),
+        }
+
     def upload_reference(self, uid: str, args: dict[str, Any], *, base_url: str = "") -> dict[str, Any]:
         _reject_unknown_args(args, {"filename", "data_base64"})
         data = _validate_upload_data(args)
@@ -520,6 +826,8 @@ class UserCanvasMcpService:
             return self.read_canvas(uid, args)
         if name == "create_canvas":
             return self.create_canvas(uid, args)
+        if name == "update_canvas":
+            return self.update_canvas(uid, args)
         if name == "create_node":
             return self.create_node(uid, args, base_url=base_url)
         if name == "update_node":
@@ -528,6 +836,10 @@ class UserCanvasMcpService:
             return self.connect_nodes(uid, args)
         if name == "delete_node":
             return self.delete_node(uid, args)
+        if name == "group_nodes":
+            return self.group_nodes(uid, args)
+        if name == "ungroup_nodes":
+            return self.ungroup_nodes(uid, args)
         if name == "upload_reference":
             return self.upload_reference(uid, args, base_url=base_url)
         raise CanvasMcpError(f"未知工具：{name}", "unknown_tool", 404)

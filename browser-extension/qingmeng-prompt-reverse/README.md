@@ -18,7 +18,7 @@
 ## 权限与边界
 
 - `contextMenus`：右键菜单入口。
-- `storage`：临时保存刚捕获的图片，仅有效期 5 分钟；反推开始时清除。
+- `storage` + `unlimitedStorage`：临时保存刚捕获的图片（上限 20MB，base64 后约 26.7MB，需 unlimitedStorage 才能放下），仅有效期 5 分钟；反推开始时清除。
 - `notifications`：右键捕获图片失败时的系统通知。
 - `<all_urls>`：读取你右键的那张网页图片（需要跨站抓取图片字节），以及访问 `https://free.317ak.cc`。插件不会读取其他页面内容，也不会上传除这张图片外的数据。
 - 插件不使用 API 密钥；内容脚本只在 `https://free.317ak.cc/user/*` 上运行，使用你现有的用户端登录会话和 CSRF token。
