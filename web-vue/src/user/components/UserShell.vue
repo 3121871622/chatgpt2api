@@ -16,7 +16,7 @@ interface NavItem {
   icon: string
 }
 
-const navItems: NavItem[] = [
+const primaryNavItems: NavItem[] = [
   { to: '/overview', label: '概览', icon: 'dashboard' },
   { to: '/pricing', label: '模型广场', icon: 'tag' },
   { to: '/workshop', label: '创意工坊', icon: 'sparkles' },
@@ -24,16 +24,29 @@ const navItems: NavItem[] = [
   { to: '/klong', label: '对话画师', icon: 'sparkles' },
   { to: '/canvas', label: '无限画布', icon: 'dashboard' },
   { to: '/assets', label: '我的资产', icon: 'inbox' },
-  { to: '/tasks', label: '任务历史', icon: 'clock' },
-  { to: '/keys', label: 'API 密钥', icon: 'key' },
-  { to: '/usage', label: '调用日志', icon: 'chart' },
-  { to: '/wallet', label: '钱包', icon: 'wallet' },
-  { to: '/plans', label: '套餐', icon: 'package' },
-  { to: '/invite', label: '邀请新人', icon: 'gift' },
-  { to: '/monitor', label: '监控', icon: 'chart' },
-  { to: '/audit', label: '审计日志', icon: 'shield' },
-  { to: '/profile', label: '个人资料', icon: 'user' },
 ]
+const secondaryNavGroups: { title: string; items: NavItem[] }[] = [
+  {
+    title: '记录与系统',
+    items: [
+      { to: '/tasks', label: '任务历史', icon: 'clock' },
+      { to: '/usage', label: '调用日志', icon: 'chart' },
+      { to: '/monitor', label: '监控', icon: 'chart' },
+      { to: '/audit', label: '审计日志', icon: 'shield' },
+    ],
+  },
+  {
+    title: '账户与设置',
+    items: [
+      { to: '/keys', label: 'API 密钥', icon: 'key' },
+      { to: '/wallet', label: '钱包', icon: 'wallet' },
+      { to: '/plans', label: '套餐', icon: 'package' },
+      { to: '/invite', label: '邀请新人', icon: 'gift' },
+      { to: '/profile', label: '个人资料', icon: 'user' },
+    ],
+  },
+]
+const secondaryNavItems = secondaryNavGroups.flatMap((group) => group.items)
 
 const route = useRoute()
 const router = useRouter()
@@ -42,12 +55,16 @@ const portal = usePortalStore()
 
 const navOpen = ref(false)
 const menuOpen = ref(false)
+const navMoreOpen = ref(false)
+const mobileMoreOpen = ref(false)
 const loggingOut = ref(false)
 const menuRoot = ref<HTMLElement | null>(null)
+const navMoreRoot = ref<HTMLElement | null>(null)
 
 const balanceText = computed(() => formatMoney(portal.balanceCents))
 const avatarText = computed(() => initials(auth.user))
 const fullBleed = computed(() => route.meta.fullBleed === true)
+const moreNavActive = computed(() => secondaryNavItems.some((item) => isActive(item.to)))
 
 function isActive(to: string): boolean {
   return route.path === to || route.path.startsWith(to + '/')
@@ -66,14 +83,16 @@ async function handleLogout(): Promise<void> {
 }
 
 function onDocPointerDown(event: PointerEvent): void {
-  if (!menuOpen.value) return
   const target = event.target as Node | null
   if (menuRoot.value && target && !menuRoot.value.contains(target)) menuOpen.value = false
+  if (navMoreRoot.value && target && !navMoreRoot.value.contains(target)) navMoreOpen.value = false
 }
 
 function onDocKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') {
     menuOpen.value = false
+    navMoreOpen.value = false
+    mobileMoreOpen.value = false
     navOpen.value = false
   }
 }
@@ -86,12 +105,15 @@ watch(
   () => route.fullPath,
   () => {
     menuOpen.value = false
+    navMoreOpen.value = false
+    mobileMoreOpen.value = false
     navOpen.value = false
   },
 )
 
 watch(navOpen, (open) => {
   document.body.classList.toggle('up-drawer-open', open)
+  if (open) mobileMoreOpen.value = moreNavActive.value
 })
 
 onMounted(() => {
@@ -127,7 +149,7 @@ onBeforeUnmount(() => {
 
         <nav class="up-topnav__nav" aria-label="用户中心主导航">
           <RouterLink
-            v-for="item in navItems"
+            v-for="item in primaryNavItems"
             :key="item.to"
             :to="item.to"
             class="up-toplink"
@@ -136,6 +158,36 @@ onBeforeUnmount(() => {
           >
             {{ item.label }}
           </RouterLink>
+          <div ref="navMoreRoot" class="up-navmore">
+            <button
+              type="button"
+              class="up-toplink up-toplink--more"
+              :class="{ 'is-active': moreNavActive }"
+              aria-haspopup="menu"
+              :aria-expanded="navMoreOpen"
+              @click="navMoreOpen = !navMoreOpen"
+            >
+              更多<span aria-hidden="true">▾</span>
+            </button>
+            <Transition name="up-pop">
+              <div v-if="navMoreOpen" class="up-navmore__menu" role="menu" aria-label="更多栏目">
+                <div v-for="group in secondaryNavGroups" :key="group.title" class="up-navmore__group">
+                  <p class="up-navmore__title">{{ group.title }}</p>
+                  <RouterLink
+                    v-for="item in group.items"
+                    :key="item.to"
+                    :to="item.to"
+                    class="up-navmore__item"
+                    :class="{ 'is-active': isActive(item.to) }"
+                    role="menuitem"
+                    @click="navMoreOpen = false"
+                  >
+                    <UiIcon :name="item.icon" :size="15" />{{ item.label }}
+                  </RouterLink>
+                </div>
+              </div>
+            </Transition>
+          </div>
         </nav>
 
         <div class="up-topnav__actions">
@@ -220,7 +272,7 @@ onBeforeUnmount(() => {
       </div>
       <nav class="up-mobilenav__links" aria-label="用户中心主导航">
         <RouterLink
-          v-for="item in navItems"
+          v-for="item in primaryNavItems"
           :key="item.to"
           :to="item.to"
           class="up-mobilenav__link"
@@ -231,6 +283,33 @@ onBeforeUnmount(() => {
           <UiIcon :name="item.icon" :size="17" />
           <span>{{ item.label }}</span>
         </RouterLink>
+        <button
+          type="button"
+          class="up-mobilenav__groupbtn"
+          :class="{ 'is-active': moreNavActive }"
+          aria-controls="up-mobile-more"
+          :aria-expanded="mobileMoreOpen"
+          @click="mobileMoreOpen = !mobileMoreOpen"
+        >
+          <span>更多 · 记录与设置</span><span aria-hidden="true">{{ mobileMoreOpen ? '▴' : '▾' }}</span>
+        </button>
+        <div v-if="mobileMoreOpen" id="up-mobile-more" class="up-mobilenav__sub">
+          <div v-for="group in secondaryNavGroups" :key="group.title" class="up-mobilenav__subgroup">
+            <p class="up-mobilenav__subtitle">{{ group.title }}</p>
+            <RouterLink
+              v-for="item in group.items"
+              :key="item.to"
+              :to="item.to"
+              class="up-mobilenav__link"
+              :class="{ 'is-active': isActive(item.to) }"
+              :aria-current="route.path === item.to ? 'page' : undefined"
+              @click="navOpen = false"
+            >
+              <UiIcon :name="item.icon" :size="17" />
+              <span>{{ item.label }}</span>
+            </RouterLink>
+          </div>
+        </div>
       </nav>
       <div class="up-mobilenav__foot">
         <p class="up-mobilenav__user">{{ auth.userLabel }}</p>

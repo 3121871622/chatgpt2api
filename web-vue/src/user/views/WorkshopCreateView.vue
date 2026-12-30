@@ -28,11 +28,19 @@
           <p class="up-field__hint">{{ prompt.trim().length }} 字符 · 生成前会检查内容合规</p>
         </div>
 
-        <div v-if="isEdit" class="up-createupload">
+        <div
+          v-if="isEdit"
+          class="up-createupload"
+          :class="{ 'is-dragging': referenceDragging }"
+          @dragenter.prevent="onReferenceDragEnter"
+          @dragover.prevent="onReferenceDragOver"
+          @dragleave.prevent="onReferenceDragLeave"
+          @drop.prevent="onReferenceDrop"
+        >
           <div class="up-createupload__head">
             <div class="up-createupload__copy">
-              <p class="up-createupload__label">参考图 <span class="up-required">*</span></p>
-              <p class="up-field__hint">这张作品是图片编辑，请上传要修改的图片；最多 4 张，单张不超过 50MB。</p>
+              <p class="up-createupload__label">参考图 <span class="up-required">*</span> <small>{{ referenceFiles.length }}/10</small></p>
+              <p class="up-field__hint">拖拽图片到这里，或点右上角「选择图片」；最多 10 张，单张不超过 50MB。</p>
             </div>
             <label for="workshop-reference-input" class="up-btn up-btn--sm up-createupload__pick">
               <UiIcon name="image" :size="14" />选择图片
@@ -46,7 +54,8 @@
               <button type="button" class="up-linkbtn up-createupload__remove" @click="removeReference(index)">移除</button>
             </figure>
           </div>
-          <p v-else class="up-createupload__empty">还没有参考图，点右上角「选择图片」上传要编辑的图片。</p>
+          <p v-else class="up-createupload__empty">还没有参考图，拖拽图片到这里，或点右上角「选择图片」上传要编辑的图片。</p>
+          <p v-if="referenceFiles.length" class="up-createupload__drop">拖拽图片到此处继续添加（最多 10 张）</p>
         </div>
 
         <CreativeGroupSelect />
@@ -154,6 +163,9 @@ const resultImages = ref<{ url: string }[]>([])
 const resultMeta = ref('')
 const referenceFiles = ref<File[]>([])
 const referencePreviews = ref<string[]>([])
+const referenceDragging = ref(false)
+let referenceDragDepth = 0
+const MAX_REFERENCE_FILES = 10
 const isEdit = computed(() => fromItem.value?.image_mode === 'edit' || fromItem.value?.params?.image_mode === 'edit')
 const modelsOperation = computed<CreativeOperation>(() => (isEdit.value ? 'image.edit' : 'image.generate'))
 const {
@@ -180,17 +192,42 @@ function syncReferencePreviews(): void {
   referencePreviews.value = referenceFiles.value.map((file) => URL.createObjectURL(file))
 }
 
+function addReferenceFileList(picked: File[]): void {
+  for (const file of picked) {
+    if (!file.type.startsWith('image/')) { toastError(`${file.name} 不是图片文件`); continue }
+    if (file.size > 50 * 1024 * 1024) { toastError(`${file.name} 超过 50MB`); continue }
+    if (referenceFiles.value.length >= MAX_REFERENCE_FILES) { toastError(`最多上传 ${MAX_REFERENCE_FILES} 张参考图`); break }
+    referenceFiles.value.push(file)
+  }
+  syncReferencePreviews()
+}
 function addReferenceFiles(event: Event): void {
   const input = event.target as HTMLInputElement
   const picked = Array.from(input.files || [])
   input.value = ''
-  for (const file of picked) {
-    if (!file.type.startsWith('image/')) { toastError(`${file.name} 不是图片文件`); continue }
-    if (file.size > 50 * 1024 * 1024) { toastError(`${file.name} 超过 50MB`); continue }
-    if (referenceFiles.value.length >= 4) { toastError('最多上传 4 张参考图'); break }
-    referenceFiles.value.push(file)
-  }
-  syncReferencePreviews()
+  addReferenceFileList(picked)
+}
+function hasDraggedFiles(event: DragEvent): boolean {
+  return Array.from(event.dataTransfer?.types || []).includes('Files')
+}
+function onReferenceDragEnter(event: DragEvent): void {
+  if (!hasDraggedFiles(event)) return
+  referenceDragDepth += 1
+  referenceDragging.value = true
+}
+function onReferenceDragOver(event: DragEvent): void {
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+}
+function onReferenceDragLeave(event: DragEvent): void {
+  if (!hasDraggedFiles(event)) return
+  referenceDragDepth = Math.max(0, referenceDragDepth - 1)
+  if (referenceDragDepth === 0) referenceDragging.value = false
+}
+function onReferenceDrop(event: DragEvent): void {
+  referenceDragDepth = 0
+  referenceDragging.value = false
+  const files = Array.from(event.dataTransfer?.files || [])
+  if (files.length) addReferenceFileList(files)
 }
 
 function removeReference(index: number): void {
@@ -292,6 +329,10 @@ onBeforeUnmount(() => { cancelWorkshopTaskPolls(); revokeReferencePreviews() })
 .up-createupload__preview figcaption { padding: 5px 7px; overflow: hidden; color: hsl(var(--muted-foreground)); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .up-createupload__remove { position: absolute; top: 4px; right: 4px; padding: 2px 6px; border: 0; border-radius: 999px; background: hsl(0 0% 0% / 0.62); color: #fff; font-size: 10px; cursor: pointer; }
 .up-createupload__empty { margin: 0; padding: 14px 0 4px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
+.up-createupload__label small { margin-left: 4px; color: hsl(var(--muted-foreground)); font-size: 10px; font-weight: 500; }
+.up-createupload__drop { margin: 8px 0 0; color: hsl(var(--muted-foreground)); font-size: 10px; text-align: center; }
+.up-createupload.is-dragging { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.12); box-shadow: 0 0 0 3px hsl(var(--primary) / 0.12); }
+.up-createupload.is-dragging .up-createupload__empty { color: hsl(var(--primary)); font-weight: 600; }
 .up-creategrid { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(320px, 0.95fr); align-items: start; gap: 14px; }
 .up-createform { display: flex; flex-direction: column; gap: 14px; padding: 20px; }
 .up-createfrom { display: flex; gap: 12px; align-items: center; padding: 10px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--muted) / 0.3); }

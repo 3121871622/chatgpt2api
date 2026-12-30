@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "倾梦GPT · 网页图片反推提示词",
+  "version": "1.0.0",
+  "description": "右键网页上的图片，上传到倾梦GPT反推提示词，并在图像工坊中预填结果（不会自动生成）。",
+  "permissions": ["contextMenus", "notifications", "storage"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "倾梦GPT 图片反推",
+    "default_popup": "popup.html",
+    "default_icon": "icons/icon128.png"
+  },
+  "icons": {
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://free.317ak.cc/user/*", "http://free.317ak.cc/user/*"],
+      "js": ["gateway-content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

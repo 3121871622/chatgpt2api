@@ -3143,8 +3143,7 @@ body:has(.up-canvaslib) {
   align-items: center;
   gap: 1px;
   min-width: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+  overflow: visible;
 }
 
 .up-topnav__nav::-webkit-scrollbar {
@@ -3174,6 +3173,67 @@ body:has(.up-canvaslib) {
 
 .up-toplink.is-active {
   background: hsl(var(--primary) / 0.1);
+  color: hsl(var(--primary));
+  font-weight: 650;
+}
+
+.up-navmore {
+  position: relative;
+  flex: none;
+}
+
+.up-toplink--more {
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-body);
+  cursor: pointer;
+}
+
+.up-navmore__menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 70;
+  width: 216px;
+  padding: 6px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 12px;
+  background: hsl(var(--card));
+  box-shadow: var(--shadow-floating);
+}
+
+.up-navmore__group + .up-navmore__group {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px solid hsl(var(--border));
+}
+
+.up-navmore__title {
+  margin: 2px 8px 4px;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+
+.up-navmore__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  color: hsl(var(--foreground));
+  font-size: 13px;
+  text-decoration: none;
+}
+
+.up-navmore__item:hover {
+  background: hsl(var(--muted));
+}
+
+.up-navmore__item.is-active {
+  background: hsl(var(--primary) / .1);
   color: hsl(var(--primary));
   font-weight: 650;
 }
@@ -3255,6 +3315,47 @@ body:has(.up-canvaslib) {
   background: hsl(var(--primary) / 0.1);
   color: hsl(var(--primary));
   font-weight: 650;
+}
+
+.up-mobilenav__groupbtn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: hsl(var(--foreground));
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.up-mobilenav__groupbtn:hover,
+.up-mobilenav__groupbtn.is-active {
+  background: hsl(var(--muted));
+}
+
+.up-mobilenav__sub {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 2px 0 4px 9px;
+  border-left: 1px solid hsl(var(--border));
+  margin-left: 11px;
+}
+
+.up-mobilenav__subtitle {
+  margin: 7px 10px 2px;
+  color: hsl(var(--muted-foreground));
+  font-family: var(--font-mono);
+  font-size: 9px;
+  letter-spacing: .08em;
 }
 
 .up-mobilenav__foot {

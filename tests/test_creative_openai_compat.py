@@ -409,6 +409,40 @@ def test_openai_chat_success_uses_channel(tmp_path, monkeypatch):
     assert "base_url" not in body
 
 
+def test_openai_describe_image_uses_multimodal_chat_and_rejects_external_url(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="describe test")
+    client = _client(ctx)
+    captured: list[object] = []
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(request)
+        return _FakeResponse(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": '{"reply":"已观察图片","prompt":"一只猫坐在窗边"}'}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    response = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "/images/2026/12/30/ref.png"},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["prompt"] == "一只猫坐在窗边"
+    body = json.loads(captured[0].data.decode())
+    content = body["messages"][-1]["content"]
+    assert isinstance(content, list)
+    assert any(part.get("type") == "image_url" and "/images/2026/12/30/ref.png" in part["image_url"]["url"] for part in content)
+
+    bad = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "https://evil.example.test/x.png"},
+    )
+    assert bad.status_code == 400
+    assert "/images/" in bad.json()["detail"]["error"]
+
+
 def _make_handler(ctx, model: str = "seedream-5.5", operation: str = "image.generate"):
     decision = _catalog(ctx).resolve_for_invoke(ctx.user["id"], operation, model)
     return creative_invocation_service.handler_for(

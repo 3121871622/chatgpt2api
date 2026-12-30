@@ -399,6 +399,13 @@ export const workshopApi = {
       data,
       timeout: 120_000,
     }),
+  describeImage: (data: { model: string; image_url: string }) =>
+    request<{ reply?: string; prompt?: string; model?: string; image_url?: string }>({
+      url: '/api/user/workshop/describe',
+      method: 'POST',
+      data,
+      timeout: 180_000,
+    }),
 }
 
 export const billingApi = {

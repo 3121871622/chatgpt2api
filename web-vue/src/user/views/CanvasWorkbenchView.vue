@@ -91,6 +91,7 @@
           <button v-if="canGroupSelection" type="button" class="up-btn up-btn--sm" title="打组 (Ctrl+G)" @click="groupSelected">分组</button>
           <button v-if="selectedGroups.length" type="button" class="up-btn up-btn--sm" title="解组 (Ctrl+Shift+G)" @click="ungroupSelected">解组</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer">查看原图</a>
@@ -244,6 +245,7 @@
           <button type="button" class="up-btn up-btn--sm" aria-label="放大" @click="zoomBy(1.18)">＋</button>
           <button type="button" class="up-btn up-btn--sm" :aria-pressed="showMinimap" @click="showMinimap = !showMinimap">小地图</button>
           <button type="button" class="up-btn up-btn--sm" @click="shortcutsOpen = true">快捷键</button>
+          <button type="button" class="up-btn up-btn--sm" @click="mcpGuideOpen = true">MCP 接入</button>
         </div>
 
         <div v-if="showMinimap && doc.nodes.length" ref="minimapRef" class="up-cwork__minimap" aria-label="画布缩略图（点击或拖动定位）" @pointerdown.stop="startMinimapPan">
@@ -267,6 +269,7 @@
           <div class="up-cwork__contexttitle">{{ contextNode.title }}</div>
           <button v-if="contextNode.type === 'text' || contextNode.type === 'image'" type="button" role="menuitem" @click="closeContextMenu(); openSelectedGenerator()">{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedExpand()">扩图</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
           <button type="button" role="menuitem" @click="closeContextMenu(); copySelected()">复制</button>
@@ -399,6 +402,56 @@
         </div>
       </div>
     </AppDialog>
+
+    <AppDialog :open="mcpGuideOpen" title="MCP 接入：让外部 Agent 读写画布" eyebrow="CANVAS MCP" width="680px" @close="mcpGuideOpen = false">
+      <div class="up-cwork__mcpguide">
+        <p>在支持 <strong>Streamable HTTP</strong> 的 MCP 客户端（如 Claude Code / Codex 等）中配置下面的服务器，即可让 Agent 查看画布、添加文本/图片节点、连线、上传参考图。</p>
+        <ol>
+          <li>打开 <RouterLink :to="{ name: 'keys' }" class="up-link" @click="mcpGuideOpen = false">用户端 → API 密钥</RouterLink>，新建一条专用密钥（必须是绑定你账号的用户 key；管理员/旧无 owner key 会被拒绝）。</li>
+          <li>在 MCP 客户端里使用以下 URL，并把 <code>Authorization: Bearer &lt;用户端 API 密钥&gt;</code> 放进请求头。</li>
+          <li>先让 Agent 调 <code>list_canvases</code> → <code>read_canvas</code>；所有节点 id 都来自读回结果，不要手编。</li>
+        </ol>
+        <div class="up-cwork__mcprow">
+          <span>MCP URL</span>
+          <code>{{ mcpEndpoint }}</code>
+          <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpEndpoint, 'url')">{{ mcpCopied === 'url' ? '已复制' : '复制' }}</button>
+        </div>
+        <div class="up-cwork__mcprow">
+          <span>配置示例（mcpServers）</span>
+          <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
+        </div>
+        <pre>{{ mcpConfigText }}</pre>
+        <p><strong>可用工具（8 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference。</p>
+        <p class="up-field__hint">安全边界：只读写你自己画布的 canvas_documents；写入带 revision 冲突保护；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）；不调用生图模型、不扣费；每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+      </div>
+    </AppDialog>
+
+    <AppDialog :open="promptReverseOpen" title="图片反推提示词" eyebrow="IMAGE → PROMPT" width="660px" @close="promptReverseOpen = false">
+      <div class="up-cwork__reverse">
+        <div class="up-cwork__reversesource">
+          <img :src="promptReverseSource" alt="待反推的图片" />
+        </div>
+        <p class="up-field__hint">用文本/视觉模型观察这张图片，反推一段可直接用于生图的提示词。按所选模型的 token 用量计费；失败不扣费。</p>
+        <label class="up-cwork__reversemodel">文本 / 视觉模型
+          <select v-model="assistantModel" class="up-input" aria-label="反推提示词所用的文本模型" :disabled="promptReverseBusy || promptReverseLoadingModels">
+            <option v-for="item in assistantModels" :key="item.model" :value="item.model">{{ item.display_name || item.model }}</option>
+          </select>
+        </label>
+        <p v-if="promptReverseLoadingModels" class="up-field__hint">正在读取文本模型…</p>
+        <p v-if="promptReverseError" class="up-cwork__reverseerror" role="alert">{{ promptReverseError }}</p>
+        <div v-if="promptReversePrompt" class="up-cwork__reverseresult">
+          <label for="canvas-reverse-prompt">反推提示词（可编辑）</label>
+          <textarea id="canvas-reverse-prompt" v-model="promptReversePrompt" class="up-textarea" rows="6" />
+          <p v-if="promptReverseReply" class="up-field__hint">{{ promptReverseReply }}</p>
+        </div>
+      </div>
+      <template #footer>
+        <button type="button" class="up-btn" @click="promptReverseOpen = false">关闭</button>
+        <button v-if="promptReversePrompt" type="button" class="up-btn" @click="copyPromptReverse">复制提示词</button>
+        <button v-if="promptReversePrompt" type="button" class="up-btn up-btn--primary" @click="applyPromptReverse">用此提示词编辑</button>
+        <button type="button" class="up-btn up-btn--primary" :disabled="promptReverseBusy || promptReverseLoadingModels || !assistantModel" @click="runPromptReverse">{{ promptReverseBusy ? '正在反推…' : '开始反推' }}</button>
+      </template>
+    </AppDialog>
   </div>
 </template>
 
@@ -407,7 +460,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
-import { assetsApi, errorMessage, workshopApi } from '../api'
+import { assetsApi, billingApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
 import {
@@ -484,9 +537,30 @@ const nodeQuery = ref('')
 const sidebarOpen = ref(false)
 const showMinimap = ref(true)
 const shortcutsOpen = ref(false)
+const mcpGuideOpen = ref(false)
+const mcpCopied = ref('')
 const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null)
 let minimapPointerId: number | null = null
+const mcpEndpoint = computed(() => `${window.location.origin}/api/user/canvas/mcp`)
+const mcpConfigText = computed(() => JSON.stringify({
+  mcpServers: {
+    'qingmeng-canvas': {
+      type: 'http',
+      url: mcpEndpoint.value,
+      headers: { Authorization: 'Bearer 用户端API密钥' },
+    },
+  },
+}, null, 2))
+async function copyMcpText(value: string, key: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(value)
+    mcpCopied.value = key
+    window.setTimeout(() => { if (mcpCopied.value === key) mcpCopied.value = '' }, 1800)
+  } catch {
+    toastError('复制失败，请手动选择并复制')
+  }
+}
 const selectedIds = ref<string[]>([])
 const selectedEdgeId = ref('')
 const undoStack = ref<string[]>([])
@@ -526,6 +600,14 @@ const assistantModels = ref<CreativeCatalogItem[]>([])
 const assistantModel = ref('')
 const assistantLoadingModels = ref(false)
 const assistantHistory = ref<Array<{ role: 'user' | 'assistant'; content: string }>>([])
+const promptReverseOpen = ref(false)
+const promptReverseSource = ref('')
+const promptReverseNodeId = ref('')
+const promptReversePrompt = ref('')
+const promptReverseReply = ref('')
+const promptReverseError = ref('')
+const promptReverseBusy = ref(false)
+const promptReverseLoadingModels = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
 const genRefInput = ref<HTMLInputElement | null>(null)
 const uploadingImage = ref(false)
@@ -1687,6 +1769,7 @@ async function generateForNode(): Promise<void> {
   node.metadata.count = genCount.value
   node.metadata.generationType = isEdit ? 'edit' : 'generation'
   if (isEdit) node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
+  node.metadata.generationStartedAt = Date.now()
   node.metadata.status = 'loading'
   node.metadata.errorDetails = ''
   try {
@@ -1729,6 +1812,7 @@ async function generateForNode(): Promise<void> {
       current.nodes.push(imageNode)
       current.connections.push({ id: makeCanvasId('edge'), fromNodeId: node.id, toNodeId: imageNode.id })
       node.metadata.status = 'success'
+      delete node.metadata.generationStartedAt
       selectedIds.value = [imageNode.id]
       generatorNodeId.value = imageNode.id
       genPrompt.value = prompt
@@ -1743,6 +1827,7 @@ async function generateForNode(): Promise<void> {
       }
       node.metadata.primaryImageId = images[0].id
       node.metadata.status = 'success'
+      delete node.metadata.generationStartedAt
       if (isEdit) {
         const nextReferences = referenceUrlsForNode(node)
         generatorReferenceUrls.value = nextReferences
@@ -1752,6 +1837,7 @@ async function generateForNode(): Promise<void> {
     }
   } catch (err) {
     node.metadata.status = 'error'
+    delete node.metadata.generationStartedAt
     node.metadata.errorDetails = errorMessage(err, '生成失败，请稍后重试')
     genError.value = node.metadata.errorDetails
     toastError(node.metadata.errorDetails)
@@ -1759,6 +1845,20 @@ async function generateForNode(): Promise<void> {
     genBusy.value = false
   }
 }
+
+watch(
+  () => selectedActionNode.value?.id || '',
+  (id) => {
+    if (!generatorNodeId.value || !id || id === generatorNodeId.value) {
+      if (!id && generatorNodeId.value) closeGenerator()
+      return
+    }
+    const node = selectedActionNode.value
+    if (!node) return
+    if (node.type === 'text' || node.type === 'image') void openGenerator(node)
+    else closeGenerator()
+  },
+)
 
 function assistantContextText(): string {
   const nodes = assistantContextNodes()
@@ -1824,6 +1924,77 @@ async function askCanvasAssistant(): Promise<void> {
     assistantBusy.value = false
   }
 }
+
+async function openPromptReverseFromSelection(): Promise<void> {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url) return
+  promptReverseSource.value = url
+  promptReverseNodeId.value = node.id
+  promptReversePrompt.value = ''
+  promptReverseReply.value = ''
+  promptReverseError.value = ''
+  promptReverseBusy.value = false
+  promptReverseOpen.value = true
+  if (assistantModels.value.length) {
+    if (!assistantModel.value) assistantModel.value = assistantModels.value[0]?.model || ''
+    return
+  }
+  promptReverseLoadingModels.value = true
+  try {
+    const items = await ensureCreativeCatalog('chat.complete')
+    assistantModels.value = items
+    if (!assistantModel.value || !items.some((item) => item.model === assistantModel.value)) assistantModel.value = items[0]?.model || ''
+    if (!items.length) promptReverseError.value = '当前没有可用的文本模型，暂不能反推提示词'
+  } catch (err) {
+    promptReverseError.value = errorMessage(err, '文本模型目录加载失败')
+  } finally {
+    promptReverseLoadingModels.value = false
+  }
+}
+
+async function runPromptReverse(): Promise<void> {
+  if (promptReverseBusy.value) return
+  if (!assistantModel.value) { promptReverseError.value = '当前没有可用的文本模型'; return }
+  promptReverseBusy.value = true
+  promptReverseError.value = ''
+  promptReversePrompt.value = ''
+  promptReverseReply.value = ''
+  try {
+    const result = await workshopApi.describeImage({
+      model: assistantModel.value,
+      image_url: absoluteImageUrl(promptReverseSource.value),
+    })
+    promptReversePrompt.value = result.prompt || ''
+    promptReverseReply.value = result.reply || ''
+    if (!promptReversePrompt.value) promptReverseError.value = '当前模型没有返回可用的反推提示词，请换一个支持图片输入的模型重试'
+  } catch (err) {
+    promptReverseError.value = errorMessage(err, '反推提示词失败，请稍后重试')
+  } finally {
+    promptReverseBusy.value = false
+  }
+}
+
+async function copyPromptReverse(): Promise<void> {
+  if (!promptReversePrompt.value.trim()) return
+  try {
+    await navigator.clipboard.writeText(promptReversePrompt.value.trim())
+    toastSuccess('已复制反推提示词')
+  } catch {
+    toastError('复制失败，请手动选择并复制')
+  }
+}
+
+async function applyPromptReverse(): Promise<void> {
+  const text = promptReversePrompt.value.trim()
+  const node = doc.value?.nodes.find((item) => item.id === promptReverseNodeId.value)
+  if (!text || !node) return
+  promptReverseOpen.value = false
+  await openGenerator(node)
+  genPrompt.value = text
+  toastSuccess('已填入生成提示词，可继续调整后生成')
+}
+
 function insertAssistantPrompt(): void {
   const text = assistantPrompt.value.trim()
   if (!text) return
@@ -1892,7 +2063,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value) return
+  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -1944,6 +2115,72 @@ function onKeyDown(event: KeyboardEvent): void {
   }
 }
 
+function recoverNodeFromUsage(current: CanvasDocument, node: CanvasNodeData, previewUrl: string, callId: string): void {
+  const image = { id: makeCanvasId('img'), url: previewUrl }
+  if (node.type === 'image') {
+    node.metadata.images = [...nodeImages(node), image]
+    node.metadata.primaryImageId = image.id
+  } else if (node.type === 'text') {
+    const imageNode = createCanvasNode('image', node.position.x + node.width + 80, node.position.y)
+    imageNode.title = '生成图片（已恢复）'
+    imageNode.metadata = {
+      prompt: String(node.metadata.prompt || ''),
+      model: node.metadata.model,
+      size: node.metadata.size,
+      quality: node.metadata.quality,
+      count: node.metadata.count,
+      generationType: node.metadata.generationType || 'generation',
+      references: node.metadata.references || [],
+      status: 'success',
+      images: [image],
+      primaryImageId: image.id,
+    }
+    current.nodes.push(imageNode)
+    current.connections.push({ id: makeCanvasId('edge'), fromNodeId: node.id, toNodeId: imageNode.id })
+  }
+  node.metadata.status = 'success'
+  node.metadata.errorDetails = ''
+  node.metadata.recoveredFromCallId = callId
+  delete node.metadata.generationStartedAt
+}
+
+/**
+ * After a reload, a node persisted with status=loading has no in-memory
+ * request left. Reconcile it against the user's recent call log: attach the
+ * latest matching successful preview, otherwise stop the misleading spinner.
+ */
+async function settleStaleLoading(current: CanvasDocument): Promise<void> {
+  const stale = current.nodes.filter((node) => node.metadata?.status === 'loading')
+  if (!stale.length) return
+  let usageItems: Awaited<ReturnType<typeof billingApi.usage>>['items'] = []
+  try { usageItems = (await billingApi.usage(40)).items || [] } catch { /* fall through to actionable error */ }
+  if (doc.value !== current) return
+  const used = new Set<string>()
+  let recovered = 0
+  for (const node of stale) {
+    const startedAt = Number(node.metadata.generationStartedAt) || Date.parse(current.updatedAt) || 0
+    const match = usageItems.find((item) => {
+      const callId = String(item.call_id || '')
+      if (!callId || used.has(callId) || !item.preview_image_url) return false
+      if (!['success', 'partial_success'].includes(String(item.outcome || ''))) return false
+      if (node.metadata.model && item.model && item.model !== node.metadata.model) return false
+      const at = Date.parse(String(item.started_at || item.created_at || ''))
+      return !Number.isFinite(at) || !startedAt || at >= startedAt - 120_000
+    })
+    if (match?.preview_image_url && match.call_id) {
+      used.add(String(match.call_id))
+      recoverNodeFromUsage(current, node, match.preview_image_url, String(match.call_id))
+      recovered += 1
+    } else {
+      node.metadata.status = 'error'
+      node.metadata.errorDetails = '页面刷新或切换后没有收到生成结果，已停止「生成中」。如果调用日志已显示成功，请重新编辑或以该结果图继续。'
+      delete node.metadata.generationStartedAt
+    }
+  }
+  if (recovered) toastSuccess(`已从调用日志恢复 ${recovered} 个未完成的生成节点`)
+  scheduleSave()
+}
+
 async function loadDoc(): Promise<void> {
   loading.value = true
   ready = false
@@ -1963,6 +2200,7 @@ async function loadDoc(): Promise<void> {
   loading.value = false
   await nextTick()
   ready = true
+  if (doc.value?.nodes.some((node) => node.metadata?.status === 'loading')) void settleStaleLoading(doc.value)
 }
 function onVisibility(): void {
   if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
@@ -2153,6 +2391,22 @@ onMounted(() => {
 .up-cwork__shortcutgrid > span:nth-child(odd) { color: hsl(var(--foreground)); font-weight: 600; }
 .up-cwork__shortcutgrid > span:nth-child(even) { color: hsl(var(--muted-foreground)); }
 .up-cwork__shortcuts kbd { display: inline-block; padding: 1px 5px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: hsl(var(--muted) / .5); box-shadow: 0 1px 0 hsl(var(--foreground) / .08); font-family: inherit; font-size: 11px; font-weight: 500; }
+.up-cwork__mcpguide { display: flex; flex-direction: column; gap: 10px; font-size: 12px; line-height: 1.65; }
+.up-cwork__mcpguide p { margin: 0; }
+.up-cwork__mcpguide ol { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 20px; }
+.up-cwork__mcpguide code { padding: 1px 5px; border: 1px solid hsl(var(--border)); border-radius: 4px; background: hsl(var(--muted) / .4); font-family: var(--font-mono); font-size: 11px; }
+.up-cwork__mcprow { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.up-cwork__mcprow > span { min-width: 100px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-cwork__mcprow > code { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; padding: 5px 7px; }
+.up-cwork__mcpguide pre { margin: 0; padding: 10px; overflow: auto; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .35); font-family: var(--font-mono); font-size: 11px; line-height: 1.5; }
+.up-cwork__reverse { display: flex; flex-direction: column; gap: 10px; }
+.up-cwork__reversesource { display: flex; justify-content: center; overflow: hidden; max-height: 180px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .35); }
+.up-cwork__reversesource img { display: block; max-width: 100%; max-height: 180px; object-fit: contain; }
+.up-cwork__reversemodel { display: flex; flex-direction: column; gap: 5px; color: hsl(var(--foreground)); font-size: 12px; font-weight: 600; }
+.up-cwork__reverseerror { margin: 0; padding: 7px 9px; border-radius: 7px; background: hsl(var(--destructive) / .09); color: hsl(var(--destructive)); font-size: 12px; }
+.up-cwork__reverseresult { display: flex; flex-direction: column; gap: 5px; }
+.up-cwork__reverseresult > label { color: hsl(var(--foreground)); font-size: 12px; font-weight: 600; }
+.up-cwork__reverseresult textarea { width: 100%; resize: vertical; }
 @media (max-width: 900px) {
   .up-cwork { height: calc(100dvh - 64px); min-height: 0; }
   .up-cwork__side { position: absolute; inset: 0 auto 0 0; width: min(84vw, 300px); transform: translateX(-102%); transition: transform .18s ease; }

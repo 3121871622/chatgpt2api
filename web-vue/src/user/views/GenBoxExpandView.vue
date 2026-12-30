@@ -70,8 +70,28 @@
         <div class="up-sectionhead"><div><p class="up-kicker">OUTPAINT CANVAS</p><h2>扩展预览</h2></div></div>
         <div v-if="!previewUrl" class="up-genboxexpand__empty"><UiIcon name="image" :size="28" /><span>选好底图、方向和幅度后，这里会出现带扩展区域的画布。</span></div>
         <template v-else>
-          <div class="up-genboxexpand__canvas"><img :src="previewUrl" alt="扩图画布预览" /></div>
-          <p class="up-field__hint">中间是原图，外圈是新扩展出的区域（模糊背景只用于占位、提示模型补全）。</p>
+          <div class="up-genboxexpand__canvas" :class="{ 'is-dragging': placementDragging }">
+            <img
+              ref="previewImageRef"
+              :src="previewUrl"
+              alt="扩图画布预览"
+              draggable="false"
+              @pointerdown="startSourcePlacementDrag"
+              @pointermove="onSourcePlacementMove"
+              @pointerup="endSourcePlacementDrag"
+              @pointercancel="endSourcePlacementDrag"
+              @dragstart.prevent
+            />
+          </div>
+          <div class="up-genboxexpand__placement">
+            <label>原图缩放
+              <input type="range" min="50" max="300" step="1" :value="sourceZoomPercent" aria-label="原图缩放" @input="onSourceZoomInput" />
+              <span>{{ sourceZoomPercent }}%</span>
+            </label>
+            <button type="button" class="up-btn up-btn--sm" @click="resetSourceTransform(); void refreshExpanded()">居中适配</button>
+            <span v-if="sourceCropped" class="up-genboxexpand__cropflag">已裁切主体</span>
+          </div>
+          <p class="up-field__hint">拖动预览中的原图可移动；滑杆可放大/缩小（50%–300%）；拖出目标画布边界即为裁切。外圈模糊背景仅用于占位、提示模型补全。</p>
           <div v-if="resultUrl" class="up-genboxexpand__result">
             <p class="up-kicker">RESULT</p>
             <img :src="resultUrl" alt="扩图结果" />
@@ -158,6 +178,10 @@ const sourcePreview = ref('')
 const sourceName = ref('')
 const sourceWidth = ref(0)
 const sourceHeight = ref(0)
+const sourceCenter = ref({ x: 0, y: 0 })
+const sourceZoom = ref(1)
+const placementDragging = ref(false)
+const previewImageRef = ref<HTMLImageElement | null>(null)
 const previewUrl = ref('')
 const expandedFile = ref<File | null>(null)
 const expandedWidth = ref(0)
@@ -167,6 +191,9 @@ const running = ref(false)
 const error = ref('')
 let sourceObjectUrl = ''
 let previewObjectUrl = ''
+let placementDrag: { pointerId: number; startX: number; startY: number; originX: number; originY: number; scaleX: number; scaleY: number } | null = null
+let previewRun = 0
+let previewRaf = 0
 const {
   items: imageModels,
   loading: imageModelsLoading,
@@ -187,6 +214,7 @@ interface ExpandExpectation extends PixelSize {
   sourceWidth: number
   sourceHeight: number
   sourceUrl: string
+  placement: PixelRect
 }
 
 interface ExpandResultCheck {
@@ -227,6 +255,37 @@ const targetSize = computed(() => {
   if (expandMode.value === 'preset') return expandPresetSize(presetRatio.value, presetTier.value)
   return computeExpandedTarget({ width: sourceWidth.value, height: sourceHeight.value }, direction.value, percent.value)
 })
+const fitSourceScale = computed(() => {
+  if (!sourceWidth.value || !sourceHeight.value) return 1
+  return Math.min(1, targetSize.value.width / sourceWidth.value, targetSize.value.height / sourceHeight.value)
+})
+const sourcePlacementRect = computed<PixelRect>(() => {
+  const width = Math.max(1, Math.round(sourceWidth.value * fitSourceScale.value * sourceZoom.value))
+  const height = Math.max(1, Math.round(sourceHeight.value * fitSourceScale.value * sourceZoom.value))
+  return {
+    x: Math.round(sourceCenter.value.x - width / 2),
+    y: Math.round(sourceCenter.value.y - height / 2),
+    width,
+    height,
+  }
+})
+const sourceZoomPercent = computed(() => Math.round(sourceZoom.value * 100))
+const sourceCropped = computed(() => {
+  const placement = sourcePlacementRect.value
+  return placement.x < 0 || placement.y < 0 || placement.x + placement.width > targetSize.value.width || placement.y + placement.height > targetSize.value.height
+})
+
+function resetSourceTransform(): void {
+  const target = targetSize.value
+  const source = { width: sourceWidth.value, height: sourceHeight.value }
+  if (source.width > 0 && source.height > 0) {
+    const placement = sourcePlacement(target, source)
+    sourceCenter.value = { x: placement.x + placement.width / 2, y: placement.y + placement.height / 2 }
+  } else {
+    sourceCenter.value = { x: target.width / 2, y: target.height / 2 }
+  }
+  sourceZoom.value = 1
+}
 
 const CHECK_LOAD_TIMEOUT_MS = 10000
 
@@ -370,6 +429,7 @@ async function runResultCheck(url: string, expectation: ExpandExpectation, token
           { width: expectation.width, height: expectation.height },
           actual,
           { width: expectation.sourceWidth, height: expectation.sourceHeight },
+          expectation.placement,
         )
         const sourceSample = rects ? sampleCheckImage(sourceImage, rects.source, CENTER_SAMPLE_EDGE) : null
         const resultSample = rects ? sampleCheckImage(loaded.image, rects.output, CENTER_SAMPLE_EDGE) : null
@@ -541,10 +601,7 @@ function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: stri
   ctx.restore()
   ctx.fillStyle = 'rgba(250, 245, 235, 0.16)'
   ctx.fillRect(0, 0, width, height)
-  const placement = sourcePlacement(
-    { width, height },
-    { width: source.naturalWidth, height: source.naturalHeight },
-  )
+  const placement = sourcePlacementRect.value
   ctx.drawImage(source, placement.x, placement.y, placement.width, placement.height)
   return new Promise((resolve) => {
     canvas.toBlob((blob) => {
@@ -556,11 +613,14 @@ function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: stri
 
 async function refreshExpanded(): Promise<void> {
   if (!sourcePreview.value) return
+  const token = ++previewRun
   const image = new Image()
   image.src = sourcePreview.value
   try { await image.decode() } catch { return }
+  if (token !== previewRun) return
   const built = await drawExpanded(image)
   if (!built) return
+  if (token !== previewRun) { URL.revokeObjectURL(built.url); return }
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
   previewObjectUrl = built.url
   previewUrl.value = built.url
@@ -570,6 +630,63 @@ async function refreshExpanded(): Promise<void> {
   resultUrl.value = ''
   resultExpectation.value = null
   invalidateResultCheck()
+}
+
+function scheduleRefreshExpanded(): void {
+  if (previewRaf) return
+  previewRaf = window.requestAnimationFrame(() => {
+    previewRaf = 0
+    void refreshExpanded()
+  })
+}
+
+function onSourceZoomInput(event: Event): void {
+  const value = Number((event.target as HTMLInputElement).value) / 100
+  sourceZoom.value = Math.min(3, Math.max(.5, Number.isFinite(value) ? value : 1))
+  scheduleRefreshExpanded()
+}
+
+function startSourcePlacementDrag(event: PointerEvent): void {
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  const image = previewImageRef.value
+  const target = targetSize.value
+  if (!image || !sourceWidth.value || !sourceHeight.value || !target.width || !target.height) return
+  const rect = image.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return
+  placementDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    originX: sourceCenter.value.x,
+    originY: sourceCenter.value.y,
+    scaleX: target.width / rect.width,
+    scaleY: target.height / rect.height,
+  }
+  placementDragging.value = true
+  event.preventDefault()
+  try { (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId) } catch { /* pointer capture optional */ }
+}
+
+function onSourcePlacementMove(event: PointerEvent): void {
+  const drag = placementDrag
+  const target = targetSize.value
+  if (!drag || drag.pointerId !== event.pointerId) return
+  sourceCenter.value = {
+    x: Math.min(target.width, Math.max(0, drag.originX + (event.clientX - drag.startX) * drag.scaleX)),
+    y: Math.min(target.height, Math.max(0, drag.originY + (event.clientY - drag.startY) * drag.scaleY)),
+  }
+  scheduleRefreshExpanded()
+}
+
+function endSourcePlacementDrag(event: PointerEvent): void {
+  if (!placementDrag || placementDrag.pointerId !== event.pointerId) return
+  placementDrag = null
+  placementDragging.value = false
+  if (previewRaf) {
+    window.cancelAnimationFrame(previewRaf)
+    previewRaf = 0
+    void refreshExpanded()
+  }
 }
 
 async function applySourceFile(file: File): Promise<void> {
@@ -586,6 +703,7 @@ async function applySourceFile(file: File): Promise<void> {
   try { await image.decode() } catch { return }
   sourceWidth.value = image.naturalWidth
   sourceHeight.value = image.naturalHeight
+  resetSourceTransform()
   await refreshExpanded()
 }
 async function pickFile(event: Event): Promise<void> {
@@ -614,7 +732,7 @@ async function loadSourceFromRoute(): Promise<void> {
 }
 onMounted(() => { void loadSourceFromRoute() })
 
-watch([expandMode, presetRatio, presetTier, direction, percent], () => { void refreshExpanded() })
+watch([expandMode, presetRatio, presetTier, direction, percent], () => { resetSourceTransform(); void refreshExpanded() })
 
 async function generate(): Promise<void> {
   if (running.value || fitCropBusy.value || !expandedFile.value) return
@@ -627,6 +745,7 @@ async function generate(): Promise<void> {
     sourceWidth: sourceWidth.value,
     sourceHeight: sourceHeight.value,
     sourceUrl: sourcePreview.value,
+    placement: { ...sourcePlacementRect.value },
   }
   running.value = true
   error.value = ''
@@ -663,6 +782,8 @@ function saveResult(force = false): void {
 
 onBeforeUnmount(() => {
   validationRun += 1
+  previewRun += 1
+  if (previewRaf) window.cancelAnimationFrame(previewRaf)
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
   if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
 })
@@ -691,7 +812,12 @@ onBeforeUnmount(() => {
 .up-genboxexpand__presets button.is-selected span { color: hsl(var(--primary)); }
 .up-genboxexpand__foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .up-genboxexpand__canvas { border: 1px solid hsl(var(--border)); border-radius: 8px; overflow: hidden; background: hsl(var(--muted)); }
-.up-genboxexpand__canvas img { width: 100%; max-height: 600px; object-fit: contain; display: block; }
+.up-genboxexpand__canvas img { width: 100%; max-height: 600px; object-fit: contain; display: block; cursor: grab; touch-action: none; user-select: none; }
+.up-genboxexpand__canvas.is-dragging img { cursor: grabbing; }
+.up-genboxexpand__placement { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+.up-genboxexpand__placement label { display: flex; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-genboxexpand__placement input[type="range"] { width: 120px; accent-color: hsl(var(--primary)); }
+.up-genboxexpand__cropflag { padding: 2px 6px; border-radius: 999px; background: hsl(var(--tone-warning-foreground) / .12); color: hsl(var(--tone-warning-foreground)); font-size: 10px; font-weight: 600; }
 .up-genboxexpand__result { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
 .up-genboxexpand__result img { width: 100%; max-height: 600px; object-fit: contain; border-radius: 8px; display: block; }
 .up-genboxexpand__results { display: flex; gap: 6px; flex-wrap: wrap; }

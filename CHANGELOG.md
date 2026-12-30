@@ -8,6 +8,18 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.49] 2026-12-30 22:45 — 用户反馈修复：栏目折叠 / 工坊拖拽10图 / 画布选中同步与卡住恢复 / MCP入口 / 扩图主图变换 / 反推提示词+浏览器插件
+
+- **导航减负**：顶栏只保留 7 个主入口（概览/模型广场/创意工坊/图像工坊/对话画师/无限画布/我的资产）+「更多」折叠菜单；更多菜单分「记录与系统」（任务历史/调用日志/监控/审计日志）与「账户与设置」（API密钥/钱包/套餐/邀请新人/个人资料），路由全部保留；手机抽屉增加可折叠「更多 · 记录与设置」，当前子路由自动展开。
+- **创意工坊图片编辑**：`WorkshopCreateView` 上传区支持整块拖拽进入/悬停/离开/放置；拖入文件与「选择图片」走同一校验；参考图上限4→**10张**，标题显示 `x/10`，拖拽高亮与继续添加提示；仍限单张 50MB + PNG/JPG/WebP/GIF。
+- **画布编辑面板跟随选中**：生成/编辑面板打开时，用户点选另一张文本/图片节点会自动切换到该节点的提示词、参考图、模型和尺寸，不再需要重新点「编辑」；多选/选空/选分组则关闭面板。另在选中图片工具栏和右键菜单新增「反推提示词」。
+- **画布“一直生成中”排查修复**：根因是刷新/离页后前端请求已丢失但 `metadata.status=loading` 被持久化，页面不再有 in-memory 请求来收尾（与图片大小无关）。现在记录 `generationStartedAt`；每次载入带 loading 节点的画布时调用 `billingApi.usage(40)`，按模型/时间/成功结果匹配 `preview_image_url`：命中则把结果图追加回图片节点（文本节点会新建图片节点并连线）并清 loading，未命中则置为可操作的错误态（不再永久转圈）；带成功/失败最终态会清除定时标记。
+- **画布 MCP 可见入口**：画布缩放条新增「MCP 接入」按钮，AppDialog 里给出 URL、`mcpServers` 配置（可复制）、8 个工具、用户端 API 密钥入口、revision/图片URL/限流/审计边界，解决「只有 docs 页面看不到」的问题；另保留 `docs/canvas-mcp.md`。
+- **扩图主图可移动/缩放/裁切**：`GenBoxExpandView` 预览现在可拖动原图改变位置（pointer capture）、滑杆原图缩放 50%–300%、「居中适配」复位，拖出目标边界即裁切并显示「已裁切主体」；`sourcePlacementRect` 参与扩展画布绘制，`centerSampleRects` 增加 placement override，生成时把当时 placement 写入 expectation，中心区抽检按实际位置计算，不再假设居中。
+- **图片反推提示词**：新增 `POST /api/user/workshop/describe`（Cookie 用户会话 + CSRF，走既有 `chat.complete` / `LoggedCall` 文本 token 计费，失败不扣费）——仅接受本站 `/images/` 图（拒绝外链 SSRF），构造 `text + image_url` 多模态消息，要求返回 JSON `{reply,prompt}`，提示词约 80–260 字；返回 prompt/reply。前端新增 `workshopApi.describeImage`；画布弹层可选文本/视觉模型、可编辑反推结果、复制或「用此提示词编辑」自动填入生成面板。
+- **浏览器插件（Edge/Chrome Manifest V3，未上商店）**：`browser-extension/qingmeng-prompt-reverse/`：网页图片右键「用倾梦GPT反推提示词」→ background 抓取图片字节暂存 chrome.storage → 打开用户端 → 内容脚本在同源会话下 `auth/status` 取 CSRF → upload → catalog 取首个 chat.complete 模型 → describe → 跳 `#/genbox?prompt=...` 预填（不自动提交/不自动生成）；GenBoxView 监听 `route.query.prompt` 预填，注明按 token 计费与失败提示；`popup.html` 有安装/使用说明，README 记录权限边界。
+- **测试/验证**：`tsc --noEmit`、`npm run build` 通过；`tests/test_creative_openai_compat.py` 新增反推 route 测试（验证 multimodal content、只接受本站 `/images/`）并通过；`test_creative_openai_compat.py + test_user_workshop.py + test_creative_catalog.py + test_user_canvas_mcp.py` **37 passed**；esbuild 后断言 centerSampleRects 自定义 placement（位移/缩放/超出边界 null/2048 结果映射）通过。线上 1440 浏览器：导航 7 主项+2组9项更多菜单；创意工坊拖拽12文件→10个预览、`参考图 * 10/10`、拖拽高亮；画布选 A 打开面板后仅 pointerdown 选择 B → 面板自动变为「节点B 红猫」及其提示词+参考图1/10，无需点编辑；MCP 弹层显示 URL/配置/工具；反推提示词选 GPT-6 成功返回189字 prompt 并可「用此提示词编辑」回填；扩图1K 1024×1024 拖出边界→`已裁切主体`、缩放200%、居中适配复位100%且无裁切；0 JS异常/0 console error。390 手机：汉堡抽屉只展示7主入口，点「更多·记录与设置」后展开2组9项。loading 恢复真实验收：真实任务 gpt-image-2 于22:49:53生成成功（call f6405d28c5ba4906）；seed `status=loading` 后刷新，状态约2秒内变 success，图片1→2张、primary正确、`recoveredFromCallId=f6405d28c5ba4906`；0 JS异常/0 console error。截图 `migration_20261220/verify_249_*.png`。上线 `qingmeng-gpt:2.8.49`（image/digest `sha256:4c196f15ddc48709ecda0e077e47b8fbc8c87635b2210c75c1c10f67376c8b85`，DB快照 `/root/qingmeng_before_329.sql.gz` 55,304,689B，备份 tag `qingmeng/qingmeng-gpt:2.8.49-pre-210-20261230-144357`）。
+
 ## [2.8.48] 2026-12-29 11:40 — GenBox B1：严格扩图 9画幅×1K/2K/4K 预设
 
 - 新模块 `web-vue/src/user/genboxExpandPresets.ts`：按 GenBox README（commit `1ff26be…`）逐项录入9画幅（1:1/16:9/9:16/4:3/3:4/3:2/2:3/21:9/9:21）×1K/2K/4K的精确像素（共27组；例如1:1=1024/2048/2880、16:9=1168×656/2048×1152/3840×2160等）。

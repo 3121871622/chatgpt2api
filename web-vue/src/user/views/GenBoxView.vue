@@ -194,6 +194,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppDialog from '../components/AppDialog.vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import PageHead from '../components/PageHead.vue'
@@ -213,6 +214,15 @@ type CompareRun = { model: string; prompt: string; status: 'running' | 'done' | 
 const MAX_COMPARE = 4
 const INTERRUPTED_RUN_ERROR = '页面刷新导致中断，可点重试'
 const prompt = ref('')
+const route = useRoute()
+watch(
+  () => route.query.prompt,
+  (value) => {
+    const incoming = String(Array.isArray(value) ? value[0] || '' : value || '').trim()
+    if (incoming) prompt.value = incoming.slice(0, 10000)
+  },
+  { immediate: true },
+)
 const size = ref('')
 const count = ref(1)
 const quality = ref('auto')

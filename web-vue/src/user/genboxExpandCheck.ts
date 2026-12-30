@@ -110,9 +110,12 @@ export function centerSampleRects(
   expectedTarget: PixelSize,
   actualResult: PixelSize,
   source: PixelSize,
+  placementOverride?: PixelRect | null,
 ): { source: PixelRect; output: PixelRect } | null {
   if (!validPixelSize(expectedTarget) || !validPixelSize(actualResult) || !validPixelSize(source)) return null
-  const placement = sourcePlacement(expectedTarget, source)
+  // When the user dragged/scaled the source inside the target, verify against
+  // that same placement instead of assuming the default centred fit.
+  const placement = validPixelSize(placementOverride) ? placementOverride : sourcePlacement(expectedTarget, source)
   if (!validPixelSize(placement)) return null
   const sourceCrop = centerCrop({ x: 0, y: 0, width: source.width, height: source.height })
   const scaleX = placement.width / source.width
