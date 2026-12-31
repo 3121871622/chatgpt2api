@@ -130,7 +130,10 @@ function reload(): void { void ensureCanvasDocumentsLoaded(true) }
 async function createNew(): Promise<void> {
   const doc = createCanvasDocument(`画布 ${canvasDocuments.value.length + 1}`)
   canvasDocuments.value = [doc, ...canvasDocuments.value]
-  await saveCanvasDocuments(canvasDocuments.value)
+  if (!await saveCanvasDocuments(canvasDocuments.value)) {
+    toastError(canvasDocumentsError.value || '新建画布保存失败，请稍后重试')
+    return
+  }
   toastSuccess('已新建画布')
   void router.push({ name: 'canvas-project', params: { id: doc.id } })
 }
@@ -227,7 +230,11 @@ onMounted(async () => {
   node.metadata.content = prefill
   doc.nodes.push(node)
   canvasDocuments.value = [doc, ...canvasDocuments.value]
-  if (await saveCanvasDocuments()) toastSuccess('提示词已带入新画布')
+  if (!await saveCanvasDocuments()) {
+    toastError(canvasDocumentsError.value || '提示词已带入，但新画布保存失败，请稍后重试')
+    return
+  }
+  toastSuccess('提示词已带入新画布')
   void router.push({ name: 'canvas-project', params: { id: doc.id } })
 })
 </script>

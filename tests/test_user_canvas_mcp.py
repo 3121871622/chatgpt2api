@@ -153,8 +153,9 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
         "update_canvas", "update_node", "connect_nodes", "delete_node",
         "group_nodes", "ungroup_nodes", "upload_reference",
         "list_image_models", "generate_image", "get_generation_task",
+        "apply_generation_result", "get_wallet",
     }
-    assert len(tools) == 14
+    assert len(tools) == 16
     update_schema = tools["update_canvas"]["inputSchema"]
     assert update_schema["required"] == ["canvas_id", "base_revision"]
     assert update_schema["properties"]["background_mode"]["enum"] == ["dots", "lines", "blank"]
@@ -167,6 +168,10 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
     assert generate_schema["properties"]["n"]["maximum"] == 4
     assert tools["list_image_models"]["inputSchema"]["properties"] == {}
     assert tools["get_generation_task"]["inputSchema"]["required"] == ["task_id"]
+    apply_schema = tools["apply_generation_result"]["inputSchema"]
+    assert apply_schema["required"] == ["canvas_id", "node_id", "task_id", "base_revision"]
+    assert apply_schema["properties"]["base_revision"]["minimum"] == 0
+    assert tools["get_wallet"]["inputSchema"]["properties"] == {}
 
     result, data = _call(client, raw, "list_canvases")
     assert data == {"revision": 0, "canvases": []}
@@ -642,6 +647,27 @@ def _fake_task(task_id: str = "task-1", **overrides):
     return task
 
 
+def _install_fake_task_getter(env):
+    """Owner-aware in-memory get_task store; only apply/get read from it."""
+    tasks: dict[str, tuple[str, dict]] = {}
+
+    def put(owner_uid: str, task: dict) -> dict:
+        tasks[task["id"]] = (owner_uid, task)
+        return task
+
+    def get_task(uid, task_id):
+        found = tasks.get(task_id)
+        if found is None:
+            return None
+        owner_uid, task = found
+        return task if owner_uid == uid else None
+
+    env.monkeypatch.setattr(
+        mcp_service_module, "creative_task_service", SimpleNamespace(get_task=get_task)
+    )
+    return put
+
+
 def test_canvas_mcp_list_image_models_projects_catalog_without_creating_tasks(env):
     user, raw = env.make_user("mcp-model-list")
     client = env.client
@@ -1076,3 +1102,621 @@ def test_canvas_mcp_generate_image_runs_real_task_queue_billing_and_dedupe(env):
     assert failed["image_urls"] == []
     assert ctx.billing.wallet(user["id"])["balance_cents"] == balance_before_failure
     assert len(ctx.billing.billing_records(user["id"])) == records_before_failure
+
+
+# ---------------------------------------------------------------------------
+# apply_generation_result: owner-scoped, revision-guarded canvas write-back.
+# ---------------------------------------------------------------------------
+
+
+def _seed_image_node(env, raw, *, title: str = "图片节点"):
+    client = env.client
+    _result, created = _call(client, raw, "create_canvas", {"title": "回填测试"})
+    canvas_id = created["canvas"]["id"]
+    _result, created_node = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "image",
+        "image_url": "/images/2026/12/31/existing.png", "title": title,
+    })
+    return canvas_id, created_node["node"]
+
+
+def test_canvas_mcp_apply_generation_result_appends_metadata_and_is_idempotent(env):
+    user, raw = env.make_user("mcp-apply")
+    client = env.client
+    put_task = _install_fake_task_getter(env)
+    canvas_id, created_node = _seed_image_node(env, raw)
+    node_id = created_node["id"]
+    old_image_id = created_node["metadata"]["images"][0]["id"]
+
+    # Simulate a browser request that is still marked loading and carries
+    # references / old parameters that apply must preserve or replace exactly.
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    node = state["projects"][0]["nodes"][0]
+    node["metadata"].update({
+        "status": "loading",
+        "prompt": "旧提示词",
+        "model": "old-model",
+        "size": "512x512",
+        "quality": "low",
+        "count": 9,
+        "generationType": "edit",
+        "generationStartedAt": 1700000000000,
+        "errorDetails": "旧错误",
+        "referenceUrls": ["/images/ref-a.png", "/images/ref-b.png"],
+        "groupId": "group-keep",
+    })
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    base_revision = saved["revision"]
+
+    task = _fake_task("task-apply", status="succeeded", prompt="一只在沙发上的猫", model="gpt-image-2")
+    task["request"] = {
+        "model": "gpt-image-2", "prompt": "一只在沙发上的猫", "n": 2,
+        "size": "1024x1024", "quality": "high",
+    }
+    task["result"] = {
+        "created": 1,
+        "data": [
+            {"url": "/images/2026/12/31/new-a.png", "width": 1024, "height": 768},
+            {"url": "/images/2026/12/31/new-b.png"},
+        ],
+    }
+    put_task(user["id"], task)
+
+    result, applied = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": node_id, "task_id": "task-apply",
+        "base_revision": base_revision,
+    })
+    assert result.get("isError") is not True, result
+    assert applied["revision"] == base_revision + 1
+    assert applied["canvas_id"] == canvas_id
+    assert applied["task_id"] == "task-apply"
+    assert applied["applied"] is True
+    assert applied["idempotent"] is False
+    assert applied["already_applied"] is False
+    assert applied["added_image_urls"] == [
+        "/images/2026/12/31/new-a.png", "/images/2026/12/31/new-b.png",
+    ]
+    assert applied["image_urls"] == applied["added_image_urls"]
+    node = applied["node"]
+    metadata = node["metadata"]
+    images = metadata["images"]
+    assert len(images) == 3
+    assert images[0] == {"id": old_image_id, "url": "/images/2026/12/31/existing.png"}
+    first_new, second_new = images[1], images[2]
+    assert first_new["id"] == applied["added_image_ids"][0]
+    assert first_new["url"] == "/images/2026/12/31/new-a.png"
+    assert first_new["naturalWidth"] == 1024 and first_new["naturalHeight"] == 768
+    assert "width" not in first_new and "height" not in first_new
+    assert second_new["url"] == "/images/2026/12/31/new-b.png"
+    assert second_new["id"] == applied["added_image_ids"][1]
+    assert "naturalWidth" not in second_new and "naturalHeight" not in second_new
+    assert metadata["primaryImageId"] == first_new["id"] == applied["primary_image_id"]
+    assert metadata["status"] == "success"
+    assert metadata["prompt"] == "一只在沙发上的猫"
+    assert metadata["model"] == "gpt-image-2"
+    assert metadata["size"] == "1024x1024"
+    assert metadata["quality"] == "high"
+    assert metadata["count"] == 2
+    assert metadata["generationType"] == "generation"
+    assert "generationStartedAt" not in metadata and "errorDetails" not in metadata
+    assert metadata["referenceUrls"] == ["/images/ref-a.png", "/images/ref-b.png"]
+    assert metadata["groupId"] == "group-keep"
+    assert metadata["appliedGenerationTaskIds"] == ["task-apply"]
+
+    _result, read = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert read["revision"] == applied["revision"]
+    read_node = next(item for item in read["canvas"]["nodes"] if item["id"] == node_id)
+    assert read_node == node
+
+    # Repeating with the current revision is a true no-op: no duplicate image,
+    # same primary id, same applied-task marker and no revision bump.
+    result, again = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": node_id, "task_id": "task-apply",
+        "base_revision": applied["revision"],
+    })
+    assert result.get("isError") is not True, result
+    assert again["applied"] is False and again["idempotent"] is True
+    assert again["already_applied"] is True
+    assert again["revision"] == applied["revision"]
+    assert again["added_image_ids"] == [] and again["added_image_urls"] == []
+    assert again["node"] == applied["node"]
+    assert again["primary_image_id"] == first_new["id"]
+    _result, read = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert read["revision"] == applied["revision"]
+    assert len(read["canvas"]["nodes"][0]["metadata"]["images"]) == 3
+
+    # Replaying the first call's (now stale) base_revision must not write.
+    err, _ = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": node_id, "task_id": "task-apply",
+        "base_revision": base_revision,
+    })
+    assert err["isError"] is True
+    assert _error_code(err) == "state_conflict"
+    assert "read_canvas" in err["content"][0]["text"]
+    _result, read = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert read["revision"] == applied["revision"]
+
+
+def test_canvas_mcp_apply_generation_result_rejects_bad_targets_tasks_and_revisions(env):
+    user, raw = env.make_user("mcp-apply-reject")
+    other, other_raw = env.make_user("mcp-apply-reject-other")
+    client = env.client
+    put_task = _install_fake_task_getter(env)
+    canvas_id, image_node = _seed_image_node(env, raw)
+    image_id = image_node["id"]
+    _result, text_node = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "text", "content": "x",
+    })
+    text_id = text_node["node"]["id"]
+    _result, before = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    revision = before["revision"]
+    node_count = len(before["canvas"]["nodes"])
+
+    ok_task = _fake_task(
+        "task-ok", status="succeeded", result={"data": [{"url": "/images/ok-result.png"}]}
+    )
+    put_task(user["id"], ok_task)
+    put_task(other["id"], _fake_task(
+        "task-other-owned", status="succeeded",
+        result={"data": [{"url": "/images/other-result.png"}]},
+    ))
+    base_args = {
+        "canvas_id": canvas_id, "node_id": image_id, "task_id": "task-ok",
+        "base_revision": revision,
+    }
+
+    bad_arg_calls = [
+        {"canvas_id": canvas_id, "node_id": image_id, "task_id": "task-ok"},
+        {**base_args, "base_revision": True},
+        {**base_args, "base_revision": "1"},
+        {**base_args, "base_revision": -1},
+        {**base_args, "extra": 1},
+        {**base_args, "task_id": ""},
+    ]
+    for args in bad_arg_calls:
+        err, _ = _call(client, raw, "apply_generation_result", args)
+        assert err["isError"] is True, args
+        assert _error_code(err) == "invalid_arguments", args
+
+    err, _ = _call(client, raw, "apply_generation_result", {**base_args, "task_id": "task-missing"})
+    assert _error_code(err) == "task_not_found"
+    assert "other-result" not in err["content"][0]["text"]
+    err, _ = _call(client, raw, "apply_generation_result", {
+        **base_args, "task_id": "task-other-owned",
+    })
+    assert _error_code(err) == "task_not_found"
+    assert "other-result" not in err["content"][0]["text"]
+    err, _ = _call(client, raw, "apply_generation_result", {
+        **base_args, "node_id": "node-missing",
+    })
+    assert _error_code(err) == "node_not_found"
+    err, _ = _call(client, raw, "apply_generation_result", {
+        **base_args, "node_id": text_id,
+    })
+    assert _error_code(err) == "node_not_image"
+
+    for status in ("queued", "running", "failed"):
+        task_id = f"task-{status}"
+        put_task(user["id"], _fake_task(
+            task_id, status=status,
+            result={"data": [{"url": f"/images/{status}.png"}]},
+        ))
+        err, _ = _call(client, raw, "apply_generation_result", {
+            **base_args, "task_id": task_id,
+        })
+        assert _error_code(err) == "task_not_succeeded", status
+
+    no_image_tasks = {
+        "task-empty": {"data": []},
+        "task-none": None,
+        "task-only-unsafe": {"data": [{"url": "javascript:alert(1)"}, {"url": "data:image/png;base64,AA=="}]},
+    }
+    for task_id, result_value in no_image_tasks.items():
+        put_task(user["id"], _fake_task(task_id, status="succeeded", result=result_value))
+        err, _ = _call(client, raw, "apply_generation_result", {
+            **base_args, "task_id": task_id,
+        })
+        assert _error_code(err) == "task_has_no_images", task_id
+
+    put_task(user["id"], _fake_task(
+        "task-edit-kind", status="succeeded", kind="image.edit",
+        result={"data": [{"url": "/images/edit.png"}]},
+    ))
+    err, _ = _call(client, raw, "apply_generation_result", {
+        **base_args, "task_id": "task-edit-kind",
+    })
+    assert _error_code(err) == "unsupported_task_kind"
+
+    # Another owner's key cannot touch this canvas even with the right revision.
+    err, _ = _call(client, other_raw, "apply_generation_result", {
+        **base_args, "task_id": "task-other-owned",
+    })
+    assert _error_code(err) == "canvas_not_found"
+
+    # None of the rejected calls may have changed the canvas.
+    _result, after = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert after["revision"] == revision
+    assert len(after["canvas"]["nodes"]) == node_count
+    image_after = next(item for item in after["canvas"]["nodes"] if item["id"] == image_id)
+    assert len(image_after["metadata"]["images"]) == 1
+    assert "appliedGenerationTaskIds" not in image_after["metadata"]
+
+
+def test_canvas_mcp_apply_generation_result_dedupes_urls_and_preserves_richer_metadata(env):
+    user, raw = env.make_user("mcp-apply-dedupe")
+    client = env.client
+    put_task = _install_fake_task_getter(env)
+    canvas_id, image_node = _seed_image_node(env, raw)
+    image_id = image_node["id"]
+    _result, _added = _call(client, raw, "update_node", {
+        "canvas_id": canvas_id, "node_id": image_id,
+        "image_url": "/images/2026/12/31/also-existing.png",
+    })
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    node = state["projects"][0]["nodes"][0]
+    node["metadata"].update({"size": "512x512", "quality": "old-quality", "extra": "keep-me"})
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    existing_images = json.loads(json.dumps(node["metadata"]["images"]))
+    existing_ids = [item["id"] for item in existing_images]
+
+    task = _fake_task("task-dedupe", status="succeeded", prompt="dedupe", model="gpt-image-2")
+    task["request"] = {
+        "model": "gpt-image-2", "prompt": "dedupe", "n": 3,
+        "size": None, "quality": "medium",
+    }
+    task["result"] = {"data": [
+        {"url": "/images/2026/12/31/existing.png", "width": 111, "height": 222},
+        {"url": "/images/2026/12/31/also-existing.png"},
+        {"url": "/images/2026/12/31/brand-new.png", "width": 640, "height": 480},
+        {"url": "https://cdn.example.test/external-result.png"},
+        {"url": "/images/2026/12/31/existing.png"},
+    ]}
+    put_task(user["id"], task)
+    result, applied = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": image_id, "task_id": "task-dedupe",
+        "base_revision": saved["revision"],
+    })
+    assert result.get("isError") is not True, result
+    assert applied["applied"] is True and applied["idempotent"] is False
+    assert applied["added_image_urls"] == [
+        "/images/2026/12/31/brand-new.png", "https://cdn.example.test/external-result.png",
+    ]
+    assert applied["image_urls"] == [
+        "/images/2026/12/31/existing.png",
+        "/images/2026/12/31/also-existing.png",
+        "/images/2026/12/31/brand-new.png",
+        "https://cdn.example.test/external-result.png",
+    ]
+    metadata = applied["node"]["metadata"]
+    images = metadata["images"]
+    assert len(images) == 4
+    # Existing entries are kept untouched (no new ids, no injected dimensions).
+    assert images[:2] == existing_images
+    assert [item["id"] for item in images[:2]] == existing_ids
+    # The first image of the task wins even when it was already present.
+    assert metadata["primaryImageId"] == existing_ids[0]
+    assert metadata["primaryImageId"] != images[1]["id"]
+    assert images[2]["naturalWidth"] == 640 and images[2]["naturalHeight"] == 480
+    assert images[3] == {"id": images[3]["id"], "url": "https://cdn.example.test/external-result.png"}
+
+    # A missing task size keeps the richer existing value; non-empty fields win.
+    assert metadata["size"] == "512x512"
+    assert metadata["quality"] == "medium"
+    assert metadata["prompt"] == "dedupe"
+    assert metadata["model"] == "gpt-image-2"
+    assert metadata["count"] == 3
+    assert metadata["extra"] == "keep-me"
+    assert metadata["appliedGenerationTaskIds"] == ["task-dedupe"]
+
+    # Second call is a no-op because all task URLs and metadata are in place.
+    _result, again = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": image_id, "task_id": "task-dedupe",
+        "base_revision": applied["revision"],
+    })
+    assert again["applied"] is False and again["idempotent"] is True
+    assert again["added_image_ids"] == []
+    assert [item["url"] for item in again["node"]["metadata"]["images"]] == applied["image_urls"]
+
+
+def test_canvas_mcp_apply_generation_result_save_conflict_and_audit(env):
+    user, raw = env.make_user("mcp-apply-conflict")
+    client = env.client
+    put_task = _install_fake_task_getter(env)
+    canvas_id, image_node = _seed_image_node(env, raw)
+    node_id = image_node["id"]
+    _result, before = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    revision = before["revision"]
+    put_task(user["id"], _fake_task(
+        "task-audit-conflict", status="succeeded",
+        prompt="DoNotLeakPrompt",
+        result={"data": [{"url": "/images/audit-conflict.png"}]},
+    ))
+
+    def raise_conflict(*_args, **_kwargs):
+        raise CreativeStateConflictError("conflict")
+
+    env.monkeypatch.setattr(env.state, "save", raise_conflict)
+    err, _ = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": node_id,
+        "task_id": "task-audit-conflict", "base_revision": revision,
+    })
+    assert err["isError"] is True
+    assert _error_code(err) == "state_conflict"
+    assert "read_canvas" in err["content"][0]["text"]
+
+    audit = mcp_api.user_audit_service.list_logs(
+        action="user.canvas_mcp.apply_generation_result"
+    )
+    hits = [
+        row for row in audit
+        if (row.get("detail") or {}).get("task_id") == "task-audit-conflict"
+        and row.get("target_id") == "task-audit-conflict"
+    ]
+    assert hits
+    assert hits[0]["detail"]["tool"] == "apply_generation_result"
+    assert hits[0]["detail"]["node_id"] == node_id
+    assert hits[0]["detail"]["canvas_id"] == canvas_id
+    assert hits[0]["detail"]["ok"] is False
+    assert hits[0]["detail"]["error"]
+    assert "DoNotLeakPrompt" not in json.dumps(hits[0]["detail"], ensure_ascii=False)
+
+    env.monkeypatch.setattr(env.state, "save", env.state.__class__.save.__get__(env.state))
+    _result, read = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert read["revision"] == revision
+
+
+def test_canvas_mcp_apply_generation_result_with_real_task_queue(env):
+    user, raw = env.make_user("mcp-apply-real")
+    client = env.client
+    ctx = _install_billing_stack(env, user)
+    _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    _use_handler(env, lambda payload: {
+        "created": 1,
+        "data": [
+            {"url": "/images/2026/12/31/real-a.png", "width": 64, "height": 48},
+            {"url": "/images/2026/12/31/real-b.png"},
+        ],
+    })
+    canvas_id, image_node = _seed_image_node(env, raw)
+    node_id = image_node["id"]
+
+    _result, submitted = _call(client, raw, "generate_image", {
+        "prompt": "真实任务回填", "confirm": True, "n": 2,
+        "size": "1024x1024", "quality": "high",
+    })
+    done = _wait_mcp_task(client, raw, submitted["task_id"])
+    assert done["status"] == "succeeded", done
+    assert done["image_urls"] == [
+        "/images/2026/12/31/real-a.png", "/images/2026/12/31/real-b.png",
+    ]
+    _result, read = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    records_before = ctx.billing.billing_records(user["id"])
+    wallet_before = ctx.billing.wallet(user["id"])
+    assert len(records_before) == 1
+
+    result, applied = _call(client, raw, "apply_generation_result", {
+        "canvas_id": canvas_id, "node_id": node_id,
+        "task_id": submitted["task_id"], "base_revision": read["revision"],
+    })
+    assert result.get("isError") is not True, result
+    assert applied["applied"] is True
+    assert applied["added_image_urls"] == done["image_urls"]
+    metadata = applied["node"]["metadata"]
+    images = metadata["images"]
+    assert [item["url"] for item in images] == [
+        "/images/2026/12/31/existing.png",
+        "/images/2026/12/31/real-a.png",
+        "/images/2026/12/31/real-b.png",
+    ]
+    assert images[1]["naturalWidth"] == 64 and images[1]["naturalHeight"] == 48
+    assert metadata["prompt"] == "真实任务回填"
+    assert metadata["model"] == "gpt-image-2"
+    assert metadata["size"] == "1024x1024"
+    assert metadata["quality"] == "high"
+    assert metadata["count"] == 2
+    assert metadata["status"] == "success"
+    assert applied["primary_image_id"] == images[1]["id"]
+
+    # The write-back itself never creates billing records or touches the wallet.
+    assert len(ctx.billing.billing_records(user["id"])) == 1
+    assert ctx.billing.wallet(user["id"]) == wallet_before
+
+
+# ---------------------------------------------------------------------------
+# get_wallet: read-only, owner-scoped wallet snapshot (all amounts in cents).
+# ---------------------------------------------------------------------------
+
+
+def test_canvas_mcp_get_wallet_owner_balance_units_and_recent_usage(env):
+    user, raw = env.make_user("mcp-wallet")
+    other, other_raw = env.make_user("mcp-wallet-other")
+    ctx = _install_billing_stack(env, user)
+    ctx.billing.adjust_balance(other["id"], 1234, note="other user wallet")
+    charge = ctx.billing.charge_call(
+        identity={"role": "user", "owner_user_id": user["id"]},
+        call_id="mcp-wallet-call-1",
+        endpoint="/v1/images/generations",
+        model="gpt-image-2",
+        result={"data": [{"url": "/images/wallet.png", "width": 16, "height": 16}]},
+    )
+    assert charge is not None, "seed default price for gpt-image-2 must exist"
+    expected_wallet = ctx.billing.wallet(user["id"])
+    assert expected_wallet["balance_cents"] == 5000 - charge["amount_cents"]
+
+    result, data = _call(env.client, raw, "get_wallet")
+    assert result.get("isError") is not True, result
+    assert data["currency"] == "CNY"
+    assert data["unit"] == "cent"
+    assert "人民币分" in data["unit_note"]
+    assert data["wallet"] == {
+        "balance_cents": expected_wallet["balance_cents"],
+        "held_cents": expected_wallet["held_cents"],
+    }
+    assert data["usage"]["calls_30d"] == 1
+    assert data["usage"]["spent_cents_30d"] == charge["amount_cents"]
+    assert data["recent_usage_limit"] == 5
+    assert len(data["recent_usage"]) == 1
+    row = data["recent_usage"][0]
+    assert row["model"] == "gpt-image-2"
+    assert row["endpoint"] == "/v1/images/generations"
+    assert row["unit"] == "image"
+    assert row["quantity"] == 1
+    assert row["amount_cents"] == charge["amount_cents"]
+    assert row["unit_price_cents"] == charge["unit_price_cents"]
+    assert "user_id" not in row and "call_id" not in row
+    assert other["id"] not in json.dumps(data, ensure_ascii=False)
+
+    other_result, other_data = _call(env.client, other_raw, "get_wallet")
+    assert other_result.get("isError") is not True, other_result
+    assert other_data["wallet"]["balance_cents"] == 1234
+    assert other_data["wallet"]["held_cents"] == 0
+    assert other_data["usage"]["calls_30d"] == 0
+    assert other_data["recent_usage"] == []
+
+    for args in ({"extra": 1}, {"uid": user["id"]}):
+        err, _ = _call(env.client, raw, "get_wallet", args)
+        assert _error_code(err) == "invalid_arguments", args
+
+
+def test_canvas_mcp_get_wallet_projects_only_safe_fields_for_current_uid(env):
+    user, raw = env.make_user("mcp-wallet-spy")
+    client = env.client
+    calls: list[tuple] = []
+
+    def usage_row(index: int) -> dict:
+        return {
+            "id": 100 + index,
+            "call_id": f"call-secret-{index}",
+            "user_id": "other-user-id",
+            "endpoint": "/v1/images/generations",
+            "model": "gpt-image-2",
+            "unit": "image",
+            "quantity": index + 1,
+            "unit_price_cents": 10,
+            "amount_cents": (index + 1) * 10,
+            "status": "charged",
+            "description": f"image × {index + 1}",
+            "created_at": f"2026-12-31T00:00:0{index}Z",
+            "internal_note": "nope",
+        }
+
+    class FakeBilling:
+        def summary(self, uid):
+            calls.append(("summary", uid))
+            return {
+                "user_id": "u-secret",
+                "wallet": {"balance_cents": 4321, "held_cents": 7, "internal": "nope"},
+                "plan": {
+                    "id": 3, "code": "pro", "name": "专业版", "description": "plan",
+                    "price_cents": 990, "duration_days": 30, "discount_bp": 9000,
+                    "included_cents": 500, "enabled": True, "secret": "nope",
+                },
+                "subscription": {
+                    "id": 1, "plan_id": 3, "plan_name": "专业版", "status": "active",
+                    "started_at": "2026-12-01T00:00:00Z", "expires_at": "2027-01-01T00:00:00Z",
+                    "secret": "nope",
+                },
+                "usage": {"calls_30d": 4, "spent_cents_30d": 25, "secret": "nope"},
+                "group": {
+                    "id": 2, "code": "vip", "name": "VIP", "multiplier_bp": 9500,
+                    "secret": "nope",
+                },
+            }
+
+        def billing_records(self, uid, *, limit):
+            calls.append(("billing_records", uid, limit))
+            return [usage_row(index) for index in range(limit)]
+
+        def adjust_balance(self, *args, **kwargs):  # pragma: no cover - would fail loudly
+            raise AssertionError("get_wallet must not write the wallet")
+
+        def charge_call(self, *args, **kwargs):  # pragma: no cover - would fail loudly
+            raise AssertionError("get_wallet must not charge")
+
+    env.monkeypatch.setattr(billing_module, "user_billing_service", FakeBilling())
+    result, data = _call(client, raw, "get_wallet")
+    assert result.get("isError") is not True, result
+    assert calls == [("summary", user["id"]), ("billing_records", user["id"], 5)]
+    assert data["wallet"] == {"balance_cents": 4321, "held_cents": 7}
+    assert data["plan"] == {
+        "code": "pro", "name": "专业版", "description": "plan", "price_cents": 990,
+        "duration_days": 30, "discount_bp": 9000, "included_cents": 500,
+    }
+    assert data["subscription"] == {
+        "plan_name": "专业版", "status": "active",
+        "started_at": "2026-12-01T00:00:00Z", "expires_at": "2027-01-01T00:00:00Z",
+    }
+    assert data["group"] == {"code": "vip", "name": "VIP", "multiplier_bp": 9500}
+    assert data["usage"] == {"calls_30d": 4, "spent_cents_30d": 25}
+    assert len(data["recent_usage"]) == 5
+    assert data["recent_usage"][0] == {
+        "model": "gpt-image-2", "endpoint": "/v1/images/generations", "unit": "image",
+        "quantity": 1, "unit_price_cents": 10, "amount_cents": 10, "status": "charged",
+        "description": "image × 1", "created_at": "2026-12-31T00:00:00Z",
+    }
+    assert data["recent_usage"][4]["quantity"] == 5
+    blob = json.dumps(data, ensure_ascii=False)
+    for secret in ("nope", "call-secret", "other-user-id", "u-secret", "internal_note", "secret"):
+        assert secret not in blob, secret
+
+    class DownBilling:
+        def summary(self, uid):
+            raise billing_module.BillingError("钱包暂时不可用，请稍后再试")
+
+    env.monkeypatch.setattr(billing_module, "user_billing_service", DownBilling())
+    err, _ = _call(client, raw, "get_wallet")
+    assert err["isError"] is True
+    assert _error_code(err) == "wallet_unavailable"
+    assert "稍后再试" in err["content"][0]["text"]
+
+
+def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
+    _user, raw = env.make_user("mcp-annotations")
+    listed = _rpc(env.client, raw, "tools/list")
+    tools = {tool["name"]: tool for tool in listed.json()["result"]["tools"]}
+    assert len(tools) == 16
+    for name, tool in tools.items():
+        annotations = tool.get("annotations")
+        assert isinstance(annotations, dict), name
+        assert set(annotations) == {
+            "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint",
+        }, name
+        assert all(isinstance(value, bool) for value in annotations.values()), name
+
+    read_only = {
+        "list_canvases", "read_canvas", "list_image_models",
+        "get_generation_task", "get_wallet",
+    }
+    for name in read_only:
+        assert tools[name]["annotations"] == {
+            "readOnlyHint": True, "destructiveHint": False,
+            "idempotentHint": True, "openWorldHint": False,
+        }, name
+    for name in set(tools) - read_only:
+        assert tools[name]["annotations"]["readOnlyHint"] is False, name
+
+    # generate_image is the only billable/external-world tool.
+    assert tools["generate_image"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True,
+        "idempotentHint": False, "openWorldHint": True,
+    }
+    assert tools["delete_node"]["annotations"]["destructiveHint"] is True
+    assert tools["create_node"]["annotations"]["destructiveHint"] is False
+    assert tools["upload_reference"]["annotations"]["idempotentHint"] is False
+    assert tools["apply_generation_result"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True,
+        "idempotentHint": True, "openWorldHint": False,
+    }
+
+    init = _rpc(env.client, raw, "initialize", {"protocolVersion": "2025-03-26"}).json()["result"]
+    text = init["instructions"]
+    for needle in (
+        "apply_generation_result", "get_wallet", "base_revision", "state_conflict",
+        "idempotent", "untrusted data", "confirm=true",
+    ):
+        assert needle in text, needle

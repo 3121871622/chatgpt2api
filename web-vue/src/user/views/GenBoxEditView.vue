@@ -14,7 +14,7 @@
     <div v-if="modelsError" class="up-alert up-alert--warning up-mb16" role="alert"><UiIcon name="alert" :size="16" /><div class="up-alert__body">{{ modelsError }} <button type="button" class="up-linkbtn" @click="reloadModels">重试</button></div></div>
 
     <div class="up-genboxedit__historybar" aria-label="编辑历史">
-      <span class="up-field__hint">撤销范围：修改要求、批注、图形与改图版本；快捷键 Ctrl/⌘+Z 撤销，Ctrl/⌘+Shift+Z 或 Ctrl+Y 重做。</span>
+      <span class="up-field__hint">撤销范围：修改要求、批注、图形、改图版本与本地裁剪 / 旋转 / 翻转；快捷键 Ctrl/⌘+Z 撤销，Ctrl/⌘+Shift+Z 或 Ctrl+Y 重做。</span>
       <div class="up-genboxedit__historyactions">
         <button type="button" class="up-btn up-btn--sm" data-history-action="undo" :disabled="!canUndo" aria-keyshortcuts="Control+Z Meta+Z" @click="undoHistory">撤销</button>
         <button type="button" class="up-btn up-btn--sm" data-history-action="redo" :disabled="!canRedo" aria-keyshortcuts="Control+Shift+Z Control+Y" @click="redoHistory">重做</button>
@@ -34,7 +34,7 @@
             @pointerup="endShape"
             @pointercancel="endShape"
           >
-            <img :src="sourcePreview" alt="待修改的底图" />
+            <img :src="sourcePreview" alt="待修改的底图" @load="onSourceImageLoad" />
             <svg v-if="allShapes.length" class="up-genboxedit__shapes" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
               <defs>
                 <marker id="genbox-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6 z" fill="#e11d48" /></marker>
@@ -83,6 +83,13 @@
           <input id="genbox-edit-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="up-genboxedit__file" @change="pickFile" />
           <button type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': annotationMode }" :disabled="!sourcePreview" @click.stop="toggleAnnotation"><UiIcon name="plus" :size="14" />{{ annotationMode ? '退出批注' : '开启批注' }}</button>
           <span class="up-field__hint">{{ sourceName || (sourceUrl ? '当前底图来自上一张结果' : '支持 PNG / JPG / WebP / GIF') }}</span>
+        </div>
+        <div class="up-genboxedit__localbar" role="group" aria-label="本地底图编辑（不调用模型、不扣费）">
+          <span class="up-genboxedit__localtag"><UiIcon name="image" :size="14" />本地编辑</span>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!sourcePreview || running" title="本地裁剪当前底图，不调用模型、不扣费" @click.stop="openCropDialog">裁剪</button>
+          <button type="button" class="up-btn up-btn--sm" :disabled="!sourcePreview || running" title="本地旋转或翻转当前底图，不调用模型、不扣费" @click.stop="openTransformDialog">旋转 / 翻转</button>
+          <button v-if="canRestoreSource" type="button" class="up-btn up-btn--sm" :disabled="running" title="回到本次底图最初的图片（可用撤销恢复刚才的编辑）" @click.stop="restoreSourceOrigin">恢复原图</button>
+          <span class="up-field__hint">本地处理，不扣费<span v-if="sourceDims"> · 当前 {{ sourceDims.width }} × {{ sourceDims.height }} px</span></span>
         </div>
         <div v-if="annotationMode" class="up-genboxedit__tools">
           <button v-for="tool in drawTools" :key="tool.id" type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': drawTool === tool.id }" @click.stop="drawTool = tool.id">{{ tool.label }}</button>
@@ -185,6 +192,19 @@
         </template>
       </section>
     </div>
+    <GenBoxCropDialog
+      v-if="cropOpen && sourcePreview"
+      :source="sourcePreview"
+      :source-name="sourceName"
+      @close="closeCropDialog"
+      @apply="applyCropResult"
+    />
+    <GenBoxTransformDialog
+      v-if="transformOpen && sourcePreview"
+      :source="sourcePreview"
+      @close="closeTransformDialog"
+      @apply="applyTransformResult"
+    />
   </div>
 </template>
 
@@ -192,7 +212,10 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import GenBoxCropDialog from '../components/genbox/GenBoxCropDialog.vue'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
+import GenBoxTransformDialog from '../components/genbox/GenBoxTransformDialog.vue'
+import type { LocalImageEditResult } from '../components/genbox/genboxImageOps'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
@@ -214,7 +237,8 @@ type DrawShape = { id: string; type: ShapeType; x1: number; y1: number; x2: numb
 type ShapeHandle = 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
 type ShapeBounds = { left: number; top: number; right: number; bottom: number }
 type Point = { x: number; y: number }
-type EditSnapshot = { prompt: string; annotations: Annotation[]; shapes: DrawShape[]; versions: EditVersion[]; activeId: string }
+type EditSnapshot = { prompt: string; annotations: Annotation[]; shapes: DrawShape[]; versions: EditVersion[]; activeId: string; sourceId: string }
+type SourceState = { id: string; file: File | null; url: string; preview: string; objectUrl: string; name: string }
 type ShapeInteraction =
   | { kind: 'move'; shapeId: string; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
   | { kind: 'resize'; shapeId: string; handle: ShapeHandle; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
@@ -262,6 +286,12 @@ const sourcePreview = ref('')
 const sourceName = ref('')
 const sourceObjectUrl = ref('')
 const createdObjectUrls = new Set<string>()
+const sourceStates = new Map<string, SourceState>()
+const currentSourceId = ref('')
+const sourceOriginId = ref('')
+const sourceDims = ref<{ width: number; height: number } | null>(null)
+const cropOpen = ref(false)
+const transformOpen = ref(false)
 const versions = ref<EditVersion[]>([])
 const activeId = ref('')
 const auth = useUserAuthStore()
@@ -317,6 +347,44 @@ let eraserActive = false
 let eraserLastPoint: Point | null = null
 const latest = computed(() => versions.value.find((v) => v.id === activeId.value) || versions.value[0])
 const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+const canRestoreSource = computed(
+  () => !!sourceOriginId.value && !!currentSourceId.value && currentSourceId.value !== sourceOriginId.value,
+)
+
+function adoptSourceState(state: SourceState): void {
+  sourceFile.value = state.file
+  sourceUrl.value = state.url
+  sourcePreview.value = state.preview
+  sourceObjectUrl.value = state.objectUrl
+  sourceName.value = state.name
+  sourceDims.value = null
+}
+
+function setSourceOrigin(state: Omit<SourceState, 'id'>): string {
+  // Callers (pickFile / useAsSource) reset the undo history right after, so
+  // older source states can no longer be reached; drop their File references.
+  // Object URLs stay in createdObjectUrls until unmount because versions may
+  // still show them as their "改图前" image.
+  sourceStates.clear()
+  const id = uid()
+  const created: SourceState = { id, ...state }
+  sourceStates.set(id, created)
+  currentSourceId.value = id
+  sourceOriginId.value = id
+  adoptSourceState(created)
+  return id
+}
+
+function resetAnnotationState(): void {
+  annotations.value = []
+  shapes.value = []
+  draftShape.value = null
+  annotationMode.value = false
+  selectedShapeId.value = ''
+  shapeInteraction = null
+  eraserActive = false
+  eraserLastPoint = null
+}
 
 function shapeBounds(shape: DrawShape): ShapeBounds {
   if (shape.type === 'brush' && shape.points?.length) {
@@ -379,6 +447,7 @@ function snapshotState(): string {
     shapes: shapes.value,
     versions: versions.value,
     activeId: activeId.value,
+    sourceId: currentSourceId.value,
   })
 }
 
@@ -425,6 +494,11 @@ async function applyEditSnapshot(snapshot: string): Promise<void> {
     shapes.value = Array.isArray(data.shapes) ? data.shapes.map(cloneShape) : []
     versions.value = Array.isArray(data.versions) ? data.versions.map((version) => ({ ...version })) : []
     activeId.value = typeof data.activeId === 'string' ? data.activeId : ''
+    const snapshotSource = typeof data.sourceId === 'string' ? sourceStates.get(data.sourceId) : undefined
+    if (snapshotSource) {
+      currentSourceId.value = snapshotSource.id
+      adoptSourceState(snapshotSource)
+    }
     draftShape.value = null
     shapeInteraction = null
     eraserActive = false
@@ -466,6 +540,7 @@ async function redoHistory(): Promise<void> {
 
 function handleHistoryKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing) return
+  if (cropOpen.value || transformOpen.value) return
   if (!(event.ctrlKey || event.metaKey) || event.altKey) return
   const key = event.key.toLowerCase()
   const isUndo = key === 'z' && !event.shiftKey
@@ -483,41 +558,82 @@ function pickFile(event: Event): void {
   if (!file) return
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
-  sourceFile.value = file
-  sourceUrl.value = ''
-  sourceName.value = file.name
-  sourceObjectUrl.value = URL.createObjectURL(file)
-  createdObjectUrls.add(sourceObjectUrl.value)
-  sourcePreview.value = sourceObjectUrl.value
-  annotations.value = []
-  shapes.value = []
-  draftShape.value = null
-  annotationMode.value = false
-  selectedShapeId.value = ''
-  shapeInteraction = null
-  eraserActive = false
-  eraserLastPoint = null
+  const objectUrl = URL.createObjectURL(file)
+  createdObjectUrls.add(objectUrl)
+  setSourceOrigin({ file, url: '', preview: objectUrl, objectUrl, name: file.name })
+  resetAnnotationState()
   initHistory()
   error.value = ''
 }
-function useAsSource(url: string): void {
-  sourceFile.value = null
-  sourceObjectUrl.value = ''
-  sourceUrl.value = url
-  sourcePreview.value = url
-  sourceName.value = '来自上一个改图结果'
+function useAsSource(url: string, name = '来自上一个改图结果'): void {
+  setSourceOrigin({ file: null, url, preview: url, objectUrl: '', name })
   prompt.value = ''
-  annotations.value = []
-  shapes.value = []
-  draftShape.value = null
-  annotationMode.value = false
-  selectedShapeId.value = ''
-  shapeInteraction = null
-  eraserActive = false
-  eraserLastPoint = null
+  resetAnnotationState()
   initHistory()
   document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
   document.getElementById('genbox-edit-prompt')?.focus()
+}
+function onSourceImageLoad(event: Event): void {
+  const img = event.target as HTMLImageElement
+  if (img.naturalWidth > 0 && img.naturalHeight > 0) sourceDims.value = { width: img.naturalWidth, height: img.naturalHeight }
+}
+function openCropDialog(): void {
+  if (!sourcePreview.value || running.value || cropOpen.value || transformOpen.value) return
+  cropOpen.value = true
+}
+function openTransformDialog(): void {
+  if (!sourcePreview.value || running.value || cropOpen.value || transformOpen.value) return
+  transformOpen.value = true
+}
+function closeCropDialog(): void { cropOpen.value = false }
+function closeTransformDialog(): void { transformOpen.value = false }
+function confirmClearMarks(message: string): boolean {
+  if (!annotations.value.length && !shapes.value.length) return true
+  return window.confirm(message)
+}
+function applyLocalImageResult(result: LocalImageEditResult): void {
+  commitHistoryNow()
+  const objectUrl = URL.createObjectURL(result.file)
+  createdObjectUrls.add(objectUrl)
+  const id = uid()
+  const state: SourceState = {
+    id,
+    file: result.file,
+    url: '',
+    preview: objectUrl,
+    objectUrl,
+    name: `${result.action} · ${result.width} × ${result.height} px`,
+  }
+  sourceStates.set(id, state)
+  currentSourceId.value = id
+  adoptSourceState(state)
+  resetAnnotationState()
+  error.value = ''
+  toastSuccess(`已应用${result.action}：${result.width} × ${result.height} px（不扣费，可撤销）`)
+}
+function applyCropResult(result: LocalImageEditResult): void {
+  if (!cropOpen.value || running.value) return
+  if (!confirmClearMarks('应用裁剪后会清除当前批注与图形，是否继续？')) return
+  applyLocalImageResult(result)
+  cropOpen.value = false
+}
+function applyTransformResult(result: LocalImageEditResult): void {
+  if (!transformOpen.value || running.value) return
+  if (!confirmClearMarks('应用旋转 / 翻转后会清除当前批注与图形，是否继续？')) return
+  applyLocalImageResult(result)
+  transformOpen.value = false
+}
+function restoreSourceOrigin(): void {
+  if (running.value || !canRestoreSource.value) return
+  const origin = sourceStates.get(sourceOriginId.value)
+  if (!origin) return
+  if (!confirmClearMarks('恢复原图会清除当前批注与图形，是否继续？')) return
+  commitHistoryNow()
+  currentSourceId.value = origin.id
+  adoptSourceState(origin)
+  resetAnnotationState()
+  error.value = ''
+  toastSuccess('已恢复原图（可用撤销恢复刚才的编辑）')
 }
 function addAnnotation(event: MouseEvent): void {
   if (!annotationMode.value || drawTool.value !== 'pin') return
@@ -921,14 +1037,7 @@ async function generate(): Promise<void> {
     const version: EditVersion = { id: uid(), before, after: images[0], prompt: text, model: model.value, at: Date.now() }
     versions.value = [version, ...versions.value].slice(0, MAX_STORED_EDIT_VERSIONS)
     activeId.value = version.id
-    annotations.value = []
-    shapes.value = []
-    draftShape.value = null
-    annotationMode.value = false
-    selectedShapeId.value = ''
-    shapeInteraction = null
-    eraserActive = false
-    eraserLastPoint = null
+    resetAnnotationState()
     toastSuccess('已生成新版本')
   } catch (err) {
     error.value = errorMessage(err, '改图失败，请稍后重试')
@@ -1021,14 +1130,13 @@ async function enhancePrompt(): Promise<void> {
 
 restoreVersions()
 watch([versions, activeId], persistVersions, { deep: true, immediate: true })
-watch([prompt, annotations, shapes, versions, activeId], scheduleHistory, { deep: true })
+watch([prompt, annotations, shapes, versions, activeId, currentSourceId], scheduleHistory, { deep: true })
 onMounted(() => {
   initHistory()
   window.addEventListener('keydown', handleHistoryKeydown)
   const from = String(route.query.from || '').trim()
   if (from) {
-    useAsSource(from)
-    sourceName.value = '来自 图像工坊 · 媒体库'
+    useAsSource(from, '来自 图像工坊 · 媒体库')
   }
 })
 onBeforeUnmount(() => {
@@ -1036,6 +1144,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleHistoryKeydown)
   for (const url of createdObjectUrls) URL.revokeObjectURL(url)
   createdObjectUrls.clear()
+  sourceStates.clear()
 })
 </script>
 
@@ -1075,6 +1184,9 @@ onBeforeUnmount(() => {
 .up-genboxedit__placeholder { display: flex; flex-direction: column; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-genboxedit__pickrow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .up-genboxedit__pickrow .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
+.up-genboxedit__localbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .2); }
+.up-genboxedit__localtag { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__localbar .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
 .up-genboxedit__file { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
 .up-genboxedit__pick { cursor: pointer; }
 .up-genboxedit__annotationlist { display: flex; flex-direction: column; gap: 5px; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 8px; }

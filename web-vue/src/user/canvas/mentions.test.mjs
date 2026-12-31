@@ -166,13 +166,12 @@ test('resolve: excludes the generator node, empty nodes and title-less tokens', 
   assert.equal(mentions.resolveMentionPrompt('@空的 呢', nodeSet).text, '@空的 呢')
   assert.equal(mentions.resolveMentionPrompt('@不存在', nodeSet).text, '@不存在')
 })
-test('resolve: regex-special titles, multiline content, duplicates pick the first node', () => {
+test('resolve: regex-special titles and multiline content', () => {
   assert.equal(
     mentions.resolveMentionPrompt('看@A+B (1) 效果', nodeSet).text,
     '看【引用节点「A+B (1)」】\n特殊标题 效果',
   )
   assert.equal(mentions.resolveMentionPrompt('@多行', nodeSet).text, '【引用节点「多行」】\n第一行\n第二行')
-  assert.equal(mentions.resolveMentionPrompt('@同名', [dupA, dupB]).text, '【引用节点「同名」】\n一')
 })
 test('resolve: inserted content is never re-scanned', () => {
   const result = mentions.resolveMentionPrompt('@甲', nodeSet)
@@ -248,6 +247,153 @@ test('flow: an image token stays in the resolved prompt while its image is attac
   const result = mentions.resolveMentionPrompt(inserted.value, [cat, pic])
   assert.equal(result.text, '参考 @参考图 A ')
   assert.equal(result.resolved, 0)
+})
+
+// ------------------------------------------ QA 251: duplicate-title disambiguation
+const dupCandidates = mentions.canvasMentionCandidates([dupA, dupB], { query: '同名' })
+const crossText = textNode('t-cross-a', '同名图', '文字正文')
+const crossImage = imageNode('i-cross-b', '同名图', ['/images/cross.png'])
+
+test('disambiguate: duplicate titles get #id tokens instead of first-node wins', () => {
+  assert.equal(dupCandidates.length, 2)
+  assert.deepEqual(dupCandidates.map((item) => item.ambiguous), [true, true])
+  assert.deepEqual(dupCandidates.map((item) => item.token), ['@同名#up-a', '@同名#up-b'])
+  assert.equal(dupCandidates[0].idSuffix, 'up-a')
+  assert.deepEqual(mentions.mentionTokenAt('@同名#up-b', 8), { query: '同名#up-b', start: 0, end: 8 })
+  const legacy = mentions.resolveMentionPrompt('@同名', [dupA, dupB])
+  assert.equal(legacy.text, '@同名')
+  assert.equal(legacy.resolved, 0)
+})
+test('disambiguate: suffixed token picks the exact duplicate and handles punctuation', () => {
+  const result = mentions.resolveMentionPrompt('看@同名#up-b，和@同名#up-a。', [dupA, dupB])
+  assert.equal(result.text, '看【引用节点「同名」】\n二，和【引用节点「同名」】\n一。')
+  assert.equal(result.resolved, 2)
+  assert.deepEqual(result.resolvedTitles, ['同名', '同名'])
+})
+test('disambiguate: filtering matches title + id for duplicated candidates', () => {
+  assert.deepEqual(
+    mentions.canvasMentionCandidates([dupA, dupB], { query: '同名#up-b' }).map((item) => item.id),
+    ['t-dup-b'],
+  )
+  assert.deepEqual(
+    mentions.canvasMentionCandidates([dupA, dupB], { query: 'up-a' }).map((item) => item.id),
+    ['t-dup-a'],
+  )
+})
+test('disambiguate: a title shared across text/image suffixes both; image token stays literal', () => {
+  const list = mentions.canvasMentionCandidates([crossText, crossImage], { query: '同名图' })
+  const textItem = list.find((item) => item.type === 'text')
+  const imageItem = list.find((item) => item.type === 'image')
+  assert.ok(textItem && imageItem)
+  assert.equal(textItem.ambiguous, true)
+  assert.equal(imageItem.ambiguous, true)
+  assert.notEqual(textItem.token, imageItem.token)
+  assert.equal(
+    mentions.resolveMentionPrompt(`${textItem.token} `, [crossText, crossImage]).text,
+    '【引用节点「同名图」】\n文字正文 ',
+  )
+  assert.equal(mentions.resolveMentionPrompt(`${imageItem.token} `, [crossText, crossImage]).resolved, 0)
+  assert.equal(mentions.resolveMentionPrompt('@同名图 ', [crossText, crossImage]).text, '@同名图 ')
+})
+test('disambiguate: renaming a duplicate to a unique title restores @标题; old id token still resolves', () => {
+  const renamed = textNode('t-dup-b', '改名', '二')
+  const list = mentions.canvasMentionCandidates([dupA, renamed])
+  assert.deepEqual(list.map((item) => item.token), ['@同名', '@改名'])
+  assert.equal(list.some((item) => item.ambiguous), false)
+  assert.equal(mentions.resolveMentionPrompt('@同名 ', [dupA, renamed]).text, '【引用节点「同名」】\n一 ')
+  const old = mentions.resolveMentionPrompt('@同名#up-b ', [dupA, renamed])
+  assert.equal(old.resolved, 1)
+  assert.equal(old.text, '【引用节点「改名」】\n二 ')
+  assert.equal(mentions.resolveMentionPrompt('@改名 ', [dupA, renamed]).resolved, 1)
+})
+test('disambiguate: renaming into an existing title makes the bare token unsafe again', () => {
+  const renamedEar = textNode('t-ear', '猫', '尖耳朵')
+  const nodes = [cat, renamedEar]
+  const list = mentions.canvasMentionCandidates(nodes)
+  assert.equal(list.every((item) => item.ambiguous), true)
+  assert.equal(mentions.resolveMentionPrompt('@猫 ', nodes).resolved, 0)
+  const catItem = list.find((item) => item.id === 't-cat')
+  const earItem = list.find((item) => item.id === 't-ear')
+  assert.equal(
+    mentions.resolveMentionPrompt(`${catItem.token} `, nodes).text,
+    '【引用节点「猫」】\n一只白猫\n坐在窗边 ',
+  )
+  assert.equal(mentions.resolveMentionPrompt(`${earItem.token} `, nodes).text, '【引用节点「猫」】\n尖耳朵 ')
+})
+test('disambiguate: normalized titles (case/width/whitespace) count as duplicates', () => {
+  const normA = textNode('t-norm-a', '文本 节点', '一')
+  const normB = textNode('t-norm-b', '文本  节点 ', '二')
+  const list = mentions.canvasMentionCandidates([normA, normB], { query: '文本 节点' })
+  assert.equal(list.length, 2)
+  assert.equal(list.every((item) => item.ambiguous), true)
+  assert.ok(list.some((item) => item.token.includes('#rm-a')))
+  assert.equal(mentions.canvasMentionCandidates([normA, normB], { query: 'rm-b' }).length, 1)
+  assert.equal(mentions.resolveMentionPrompt('@文本 节点 ', [normA, normB]).resolved, 0)
+  const full = textNode('t-full', 'ＣＡＴ', '全角')
+  const half = textNode('t-half', 'cat', '半角')
+  assert.equal(mentions.canvasMentionCandidates([full, half], { query: 'cat' }).length, 2)
+  assert.equal(mentions.resolveMentionPrompt('@cat ', [full, half]).resolved, 0)
+})
+test('disambiguate: colliding short suffixes are extended; an ambiguous suffix is not resolved', () => {
+  const a = textNode('id-abcd', '撞名', 'A')
+  const b = textNode('x-abcd', '撞名', 'B')
+  const list = mentions.canvasMentionCandidates([a, b])
+  assert.deepEqual(list.map((item) => item.idSuffix), ['d-abcd', 'x-abcd'])
+  assert.equal(mentions.resolveMentionPrompt('@撞名#abcd ', [a, b]).resolved, 0)
+  assert.equal(mentions.resolveMentionPrompt(`${list[1].token} `, [a, b]).text, '【引用节点「撞名」】\nB ')
+})
+test('disambiguate: unknown or malformed suffix tokens stay literal (no title fallback)', () => {
+  assert.equal(mentions.resolveMentionPrompt('@猫#zzzz ', [cat]).text, '@猫#zzzz ')
+  assert.equal(mentions.resolveMentionPrompt('@同名#up-x ', [dupA, dupB]).text, '@同名#up-x ')
+  assert.equal(mentions.resolveMentionPrompt('@猫#zz ', [cat]).text, '@猫#zz ')
+})
+test('disambiguate: legacy no-id tokens still work while the title is unique', () => {
+  const result = mentions.resolveMentionPrompt('@猫 和 @猫耳 ', [cat, ear])
+  assert.equal(result.resolved, 2)
+  assert.equal(result.text, '【引用节点「猫」】\n一只白猫\n坐在窗边 和 【引用节点「猫耳」】\n尖耳朵 ')
+})
+test('disambiguate: suffixed tokens still go through per-reference and total length budgets', () => {
+  const a = textNode('t-perf-a', '长同名', '甲'.repeat(30))
+  const b = textNode('t-perf-b', '长同名', '乙'.repeat(30))
+  const list = mentions.canvasMentionCandidates([a, b])
+  const tokenB = list.find((item) => item.id === 't-perf-b').token
+  const result = mentions.resolveMentionPrompt(`${tokenB} 尾`, [a, b], { perReferenceLimit: 10 })
+  assert.equal(result.resolved, 1)
+  assert.equal(result.truncated, true)
+  assert.equal(result.text, `【引用节点「长同名」】\n${'乙'.repeat(9)}… 尾`)
+  const tight = mentions.resolveMentionPrompt(`${tokenB} 尾`, [a, b], { totalLimit: 13 })
+  assert.equal(tight.text, '【引用节点「长同名」】\n… 尾')
+})
+test('disambiguate: a suffixed token inside inserted content is not re-scanned', () => {
+  const node = textNode('t-rec-a', '递归甲', '再看 @递归甲#ec-a 无效')
+  const result = mentions.resolveMentionPrompt('@递归甲#ec-a', [node])
+  assert.equal(result.resolved, 1)
+  assert.equal(result.text, '【引用节点「递归甲」】\n再看 @递归甲#ec-a 无效')
+})
+
+// ------------------------------------------ QA 251 P2: caret inside an old token
+test('p2: mentionReplaceEnd replaces the whole token when the caret sits in its middle', () => {
+  const value = '前@文本节点后'
+  assert.deepEqual(mentions.mentionTokenAt(value, 3), { query: '文', start: 1, end: 3 })
+  const token = mentions.canvasMentionCandidates([textNode('t-node', '文本节点', '正文')])[0].token
+  const replaceEnd = mentions.mentionReplaceEnd(value, 3, [token])
+  assert.equal(replaceEnd, 6)
+  const inserted = mentions.insertMentionToken(value, 1, replaceEnd, token.slice(1))
+  assert.equal(inserted.value, '前@文本节点 后')
+  assert.equal(inserted.caret, 7)
+})
+test('p2: suffixed/spaced token tails are covered; trailing punctuation is not eaten', () => {
+  const dupTokenA = dupCandidates[0].token
+  const dupTokenB = dupCandidates[1].token
+  const value = '改@同名#up-a的'
+  assert.deepEqual(mentions.mentionTokenAt(value, 3), { query: '同', start: 1, end: 3 })
+  assert.equal(mentions.mentionReplaceEnd(value, 3, [dupTokenA, dupTokenB]), 9)
+  const spaced = textNode('t-space', '参考图 A', '正文')
+  const spacedToken = mentions.canvasMentionCandidates([spaced])[0].token
+  assert.equal(spacedToken, '@参考图 A')
+  assert.equal(mentions.mentionReplaceEnd('看@参考图 A的', 3, [spacedToken]), 7)
+  assert.equal(mentions.mentionReplaceEnd('@文本节点，继续', 2, ['@文本节点']), 5)
+  assert.equal(mentions.mentionReplaceEnd('hello', 2, []), 2)
 })
 
 console.log(`\n${passed} assertions passed`)

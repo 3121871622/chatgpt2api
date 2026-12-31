@@ -14,6 +14,7 @@
         <p class="up-field__hint">{{ result.width }} × {{ result.height }} px · 已保存到「我的资产」</p>
         <a :href="result.url" target="_blank" rel="noopener noreferrer" class="up-link">打开原图</a>
         <button type="button" class="up-link" @click="useResultAsSource">继续超分这张</button>
+        <button v-if="applyLabel" type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="busy" @click="applyResult">{{ applyLabel }}</button>
       </div>
     </div>
     <template #footer>
@@ -32,14 +33,26 @@ import { toastSuccess } from '../../toast'
 import AppDialog from '../AppDialog.vue'
 import UiIcon from '../UiIcon.vue'
 
-const props = defineProps<{ source: string }>()
-const emit = defineEmits<{ (event: 'close'): void }>()
+interface UpscaleResult {
+  url: string
+  width: number
+  height: number
+  /** The URL that was actually sent to the upscaler (may be a chained result). */
+  source: string
+  factor: 2 | 4
+}
+
+const props = withDefaults(defineProps<{ source: string; applyLabel?: string }>(), { applyLabel: '' })
+const emit = defineEmits<{
+  (event: 'close'): void
+  (event: 'apply', payload: UpscaleResult): void
+}>()
 
 const currentSource = ref(props.source)
 const factor = ref<2 | 4>(2)
 const busy = ref(false)
 const error = ref('')
-const result = ref<{ url: string; width: number; height: number } | null>(null)
+const result = ref<UpscaleResult | null>(null)
 
 function requestClose(): void {
   if (!busy.value) emit('close')
@@ -57,21 +70,25 @@ async function run(): Promise<void> {
   busy.value = true
   error.value = ''
   result.value = null
+  const requestSource = currentSource.value
+  const requestFactor = factor.value
   try {
-    const response = await fetch(currentSource.value, { credentials: 'include' })
+    const response = await fetch(requestSource, { credentials: 'include' })
     if (!response.ok) throw new Error('无法读取当前图片，请先在媒体库中确认该图片仍可访问')
     const blob = await response.blob()
     if (!blob.type.startsWith('image/')) throw new Error('当前地址不是可读取的图片文件')
     const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : 'png'
     const form = new FormData()
     form.append('image', new File([blob], `genbox-upscale.${extension}`, { type: blob.type }))
-    const responseResult = await workshopApi.upscale(form, factor.value)
+    const responseResult = await workshopApi.upscale(form, requestFactor)
     const item = responseResult.data?.[0]
     if (!item?.url) throw new Error('超分结果缺少图片地址')
     result.value = {
       url: item.url,
       width: Number(item.width) || 0,
       height: Number(item.height) || 0,
+      source: requestSource,
+      factor: requestFactor,
     }
     toastSuccess('超分完成，已保存到「我的资产」')
   } catch (err) {
@@ -79,6 +96,12 @@ async function run(): Promise<void> {
   } finally {
     busy.value = false
   }
+}
+
+/** Only the explicit click hands the result to the host (Canvas); nothing is auto-applied. */
+function applyResult(): void {
+  if (busy.value || !result.value) return
+  emit('apply', { ...result.value })
 }
 </script>
 

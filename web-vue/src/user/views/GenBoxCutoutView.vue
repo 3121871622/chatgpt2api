@@ -2,6 +2,7 @@
   <div class="up-view up-genboxcutout">
     <PageHead eyebrow="图像工坊 · 抠图" title="图像工坊 · 抠图">
       <template #actions>
+        <RouterLink v-if="returnToCanvas" :to="returnRoute" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回画布</RouterLink>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
         <RouterLink to="/genbox/edit" class="up-btn">精准改图</RouterLink>
         <RouterLink to="/genbox/expand" class="up-btn">扩图</RouterLink>
@@ -43,8 +44,17 @@
         </div>
         <div class="up-genboxcutout__resultrow">
           <span class="up-field__hint">{{ resultInfo }}</span>
+          <button
+            v-if="resultUrl && returnToCanvas"
+            type="button"
+            class="up-btn up-btn--sm up-btn--primary"
+            :disabled="inserting || !canvasId"
+            :title="canvasId ? '把透明结果上传为本站图片后插回原画布' : '请从画布内的「抠图」入口进入'"
+            @click="insertToCanvas"
+          >{{ inserting ? '正在插回画布…' : '插回画布' }}</button>
           <a v-if="resultUrl" class="up-btn up-btn--sm up-btn--primary" :href="resultUrl" :download="downloadName">下载透明 PNG</a>
         </div>
+        <p v-if="returnToCanvas && !canvasId" class="up-field__hint">缺少返回画布标识；请从画布选中图片后点「抠图」进入本页。</p>
         <div v-if="resultUrl" class="up-genboxcutout__reuse">
           <span class="up-genboxcutout__reuselabel">对透明结果继续</span>
           <GenBoxImageActions :url="resultUrl" />
@@ -55,10 +65,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
+import { errorMessage, workshopApi } from '../api'
+import { CANVAS_CUTOUT_HANDOFF_KEY } from '../canvas/imageTools'
+import type { CanvasCutoutHandoff } from '../canvas/imageTools'
 
 const MAX_SIDE = 1024
 const tolerance = ref(30)
@@ -69,16 +83,21 @@ const resultInfo = ref('')
 const bgColor = ref('')
 const error = ref('')
 const processing = ref(false)
+const inserting = ref(false)
 let sourceObjectUrl = ''
 let resultObjectUrl = ''
 let runToken = 0
 const downloadName = computed(() => `${(sourceName.value || 'image').replace(/\.[^.]+$/, '')}-cutout.png`)
 
-function pickFile(event: Event): void {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
+const route = useRoute()
+const router = useRouter()
+const returnToCanvas = computed(() => String(route.query.return || '') === 'canvas')
+const canvasId = computed(() => String(route.query.canvas || '').trim())
+const returnRoute = computed(() => canvasId.value
+  ? { name: 'canvas-project', params: { id: canvasId.value } }
+  : { name: 'canvas-library' })
+
+function applySourceFile(file: File): void {
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
@@ -88,6 +107,87 @@ function pickFile(event: Event): void {
   error.value = ''
   void runCutout()
 }
+
+function pickFile(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  applySourceFile(file)
+}
+
+/**
+ * Deep link from Canvas: `?from=<same-origin image>&return=canvas&canvas=<id>`.
+ * Only the current origin (or a blob:/data: URL from this document) is read;
+ * external URLs are never fetched here.
+ */
+async function loadSourceFromRoute(): Promise<void> {
+  const raw = String(route.query.from || '').trim()
+  if (!raw) return
+  try {
+    let href = raw
+    if (!/^(blob:|data:)/i.test(raw)) {
+      const resolved = new URL(raw, window.location.origin)
+      if (resolved.origin !== window.location.origin) throw new Error('仅支持读取本站画布内的图片，不使用外链抓取')
+      href = resolved.href
+    }
+    const response = await fetch(href, { credentials: 'include' })
+    if (!response.ok) throw new Error('无法读取画布图片')
+    const blob = await response.blob()
+    if (!blob.type.startsWith('image/')) throw new Error('画布图片格式不是图片')
+    if (blob.size > 50 * 1024 * 1024) throw new Error('图片不能超过 50MB')
+    const ext = (blob.type.split('/')[1] || 'png').replace('jpeg', 'jpg')
+    applySourceFile(new File([blob], `canvas-image.${ext}`, { type: blob.type }))
+  } catch (err) {
+    error.value = errorMessage(err, '无法从画布读取图片')
+  }
+}
+
+/**
+ * One-time Canvas handoff: upload the local cutout PNG to a durable /images/
+ * URL, stash {canvasId, url} in sessionStorage, then go back to the canvas.
+ * The canvas consumes the entry once and creates a real image node (undoable).
+ */
+async function insertToCanvas(): Promise<void> {
+  if (inserting.value || !resultUrl.value) return
+  if (!canvasId.value) {
+    error.value = '缺少要返回的画布，请从画布内选中图片后点「抠图」进入本页'
+    return
+  }
+  inserting.value = true
+  error.value = ''
+  try {
+    const response = await fetch(resultUrl.value)
+    if (!response.ok) throw new Error('无法读取抠图结果')
+    const blob = await response.blob()
+    if (!blob.type.startsWith('image/')) throw new Error('抠图结果不是图片文件')
+    const base = (sourceName.value || 'canvas').replace(/\.[^.]+$/, '') || 'canvas'
+    const form = new FormData()
+    form.append('image', new File([blob], `${base}-cutout.png`, { type: blob.type }))
+    const uploaded = await workshopApi.uploadImage(form)
+    if (!uploaded?.url) throw new Error('抠图结果上传后没有返回图片地址')
+    const handoff: CanvasCutoutHandoff = {
+      canvasId: canvasId.value,
+      url: uploaded.url,
+      width: Number(uploaded.width) || 0,
+      height: Number(uploaded.height) || 0,
+      sourceUrl: String(route.query.from || ''),
+      at: Date.now(),
+    }
+    try {
+      sessionStorage.setItem(CANVAS_CUTOUT_HANDOFF_KEY, JSON.stringify(handoff))
+    } catch {
+      throw new Error('浏览器存储不可用，无法把抠图结果带回画布')
+    }
+    await router.push({ name: 'canvas-project', params: { id: canvasId.value } })
+  } catch (err) {
+    error.value = errorMessage(err, '插回画布失败，请稍后重试')
+  } finally {
+    inserting.value = false
+  }
+}
+
+onMounted(() => { void loadSourceFromRoute() })
 
 function colorDistance(r: number, g: number, b: number, cr: number, cg: number, cb: number): number {
   return Math.sqrt((r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2)

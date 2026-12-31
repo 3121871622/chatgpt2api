@@ -485,6 +485,38 @@ def test_describe_rejects_oversized_image_before_reading(tmp_path, monkeypatch):
     assert "20MB" in response.json()["detail"]["error"]
 
 
+def test_describe_rate_limit_does_not_apply_to_assistant(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="describe rate limit test")
+    client = _client(ctx)
+    monkeypatch.setenv("QINGMENG_WORKSHOP_DESCRIBE_RATE_LIMIT", "1")
+    monkeypatch.setattr(user_workshop_api, "_describe_rate_calls", {})
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_byte_size", lambda rel: len(_ONE_PIXEL_PNG))
+    monkeypatch.setattr(user_workshop_api.image_storage_service, "get_bytes", lambda rel: _ONE_PIXEL_PNG)
+
+    def fake_urlopen(request, timeout=None):
+        return _FakeResponse(json.dumps({
+            "choices": [{"message": {"role": "assistant", "content": '{"reply":"已观察图片","prompt":"一只猫"}'}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    first = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "/images/2026/12/30/ref.png"},
+    )
+    assert first.status_code == 200, first.text
+    assistant = client.post("/api/user/workshop/assistant", json={"model": "deepseek-chat", "message": "一只猫"})
+    assert assistant.status_code == 200, assistant.text
+    limited = client.post(
+        "/api/user/workshop/describe",
+        json={"model": "deepseek-chat", "image_url": "/images/2026/12/30/ref.png"},
+    )
+    assert limited.status_code == 429
+    assert limited.json()["detail"]["code"] == "describe_rate_limited"
+
+
 def _make_handler(ctx, model: str = "seedream-5.5", operation: str = "image.generate"):
     decision = _catalog(ctx).resolve_for_invoke(ctx.user["id"], operation, model)
     return creative_invocation_service.handler_for(

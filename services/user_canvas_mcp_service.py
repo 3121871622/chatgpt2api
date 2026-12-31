@@ -14,11 +14,15 @@ The image-generation tools only expose the existing creative task queue:
 ``creative_task_service.create_task`` after an explicit ``confirm=true``.  The
 task worker reuses ``run_workshop_generate_core`` (LoggedCall billing, content
 review, channel dispatch); this module never charges the wallet itself.
+``apply_generation_result`` writes one successful, owner-scoped task result
+back into an existing image node (revision-guarded, deduplicated by URL).
+``get_wallet`` is a read-only projection of that same user's wallet snapshot.
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import json
 import math
 import uuid
 from datetime import datetime, timezone
@@ -27,8 +31,10 @@ from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 
+from services import user_billing_service as billing_module
 from services.creative_catalog_service import IMAGE_GENERATE, creative_catalog_service
 from services.creative_task_service import CreativeTaskError, creative_task_service
+from services.user_billing_service import BillingError, NotFoundError
 from services.user_creative_state_service import (
     CreativeStateConflictError,
     CreativeStateError,
@@ -52,6 +58,8 @@ MAX_IMAGE_SIZE_ARG = 64
 MAX_IMAGE_QUALITY_ARG = 16
 MAX_IMAGES_PER_TASK = 4
 MAX_TASK_ID = 64
+MAX_APPLIED_TASK_IDS = 50
+WALLET_RECENT_USAGE_LIMIT = 5
 _BASE64_RESULT_KEYS = {"b64_json", "b64", "base64", "data_base64"}
 
 
@@ -228,8 +236,21 @@ def _is_public_result_url(value: object) -> bool:
     return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
 
 
-def _image_result_urls(result: object) -> list[str]:
-    """Extract image URLs from the shapes generate handlers return."""
+def _image_dimension(value: object) -> int | None:
+    """Keep a positive, bounded pixel size from an upstream result, else None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)  # providers sometimes encode 16 as "16"
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0 or number > 1_000_000:
+        return None
+    return int(number)
+
+
+def _image_result_items(result: object) -> list[dict[str, Any]]:
+    """Extract ordered image entries from the shapes generate handlers return."""
     if not isinstance(result, dict):
         return []
     raw_items: list[object] = []
@@ -247,13 +268,15 @@ def _image_result_urls(result: object) -> list[str]:
     if isinstance(result.get("url"), str):
         raw_items.append(result["url"])
 
-    urls: list[str] = []
+    items: list[dict[str, Any]] = []
     seen: set[str] = set()
     for item in raw_items:
+        raw_width = raw_height = None
         if isinstance(item, str):
             raw = item
         elif isinstance(item, dict):
             raw = item.get("url")
+            raw_width, raw_height = item.get("width"), item.get("height")
         else:
             continue
         if not isinstance(raw, str):
@@ -262,8 +285,20 @@ def _image_result_urls(result: object) -> list[str]:
         if candidate in seen or not _is_public_result_url(candidate):
             continue
         seen.add(candidate)
-        urls.append(candidate)
-    return urls
+        entry: dict[str, Any] = {"url": candidate}
+        width = _image_dimension(raw_width)
+        height = _image_dimension(raw_height)
+        if width is not None:
+            entry["width"] = width
+        if height is not None:
+            entry["height"] = height
+        items.append(entry)
+    return items
+
+
+def _image_result_urls(result: object) -> list[str]:
+    """URL list view used by task snapshots (order preserved, duplicates removed)."""
+    return [item["url"] for item in _image_result_items(result)]
 
 
 def _mcp_error_from_http(exc: HTTPException) -> CanvasMcpError:
@@ -300,6 +335,13 @@ def _mcp_error_from_task(exc: CreativeTaskError) -> CanvasMcpError:
 def _safe_price(value: object) -> int:
     try:
         return max(0, int(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _int_value(value: object) -> int:
+    try:
+        return int(value or 0)
     except (TypeError, ValueError):
         return 0
 
@@ -538,7 +580,70 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "apply_generation_result",
+        "description": (
+            "把一个已成功（status=succeeded）且属于当前账号的生图任务结果回填到一个已有的 image 节点："
+            "把 task 的 image_urls 追加到 node.metadata.images（按 URL 去重，保留已有图片），把第一张设为主图，"
+            "并从任务写入 prompt/model/size/quality/count、status=success、generationType=generation；"
+            "清掉 generationStartedAt/errorDetails，保留 referenceUrls 等已有字段。"
+            "必须给 base_revision（最近一次 read_canvas/list_canvases 或上次成功写入返回的 revision）；"
+            "不一致返回 state_conflict，此时先 read_canvas 再试。"
+            "只接受当前账号自己的画布/任务；非 image 节点、未成功或没有图片 URL 的任务都会被拒绝且不写入。"
+            "重复调用同一个 task_id 不会重复加图；状态无变化时不会增加 revision。"
+            "本工具只回填结果，不创建任务、不重试、不扣费。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "node_id": {"type": "string"},
+                "task_id": {"type": "string", "maxLength": MAX_TASK_ID},
+                "base_revision": {"type": "integer", "minimum": 0},
+            },
+            "required": ["canvas_id", "node_id", "task_id", "base_revision"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_wallet",
+        "description": (
+            "只读查看当前账号自己的钱包摘要：balance_cents 可用余额、held_cents 冻结金额、币种 CNY、"
+            "当前套餐/订阅、近 30 天调用/消费统计，以及最近 5 条消费记录摘要。"
+            "所有 *_cents 字段单位均为人民币分（1 元 = 100 分）；不返回其他账号数据或内部字段。"
+            "只读、不扣费，也不会修改余额；可在调用 generate_image 前先了解余额。"
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
+
+# MCP ToolAnnotations hints (all four standard hint fields on every tool).
+# destructiveHint=true: the call can delete/overwrite existing state or spend
+# balance (ordinary writes are still explicit tool calls; only generate_image
+# has a confirm gate).  idempotentHint=true: retrying the same arguments has no
+# additional environment effect (repeat calls may return a duplicate/no-op
+# error or state_conflict instead of applying twice).
+_TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
+    "list_canvases": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "read_canvas": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "create_canvas": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "update_canvas": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "create_node": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "update_node": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    "connect_nodes": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "delete_node": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "group_nodes": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "ungroup_nodes": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "upload_reference": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "list_image_models": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "generate_image": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "get_generation_task": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "apply_generation_result": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "get_wallet": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+}
+
+for _tool_definition in TOOL_DEFINITIONS:
+    _tool_definition["annotations"] = dict(_TOOL_ANNOTATIONS[_tool_definition["name"]])
 
 
 class UserCanvasMcpService:
@@ -1163,6 +1268,256 @@ class UserCanvasMcpService:
             raise CanvasMcpError("任务不存在", "task_not_found", 404)
         return self._generation_task_view(task)
 
+    def apply_generation_result(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Append one successful owner-scoped generation task to an image node.
+
+        The write is a real canvas save guarded by the caller's latest
+        revision.  Re-applying the same task never duplicates its images and
+        is a no-op (no revision bump) when the node already reflects it.
+        """
+        _reject_unknown_args(args, {"canvas_id", "node_id", "task_id", "base_revision"})
+        if "base_revision" not in args or args.get("base_revision") is None:
+            raise CanvasMcpError(
+                "缺少参数 base_revision（先用 read_canvas 获取 revision）", "invalid_arguments"
+            )
+        base_revision = _non_negative_int(args["base_revision"], "base_revision")
+        task_id = _text(args.get("task_id"), "task_id", max_length=MAX_TASK_ID, required=True)
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        node = self._node(canvas, args.get("node_id"))
+        if base_revision != revision:
+            raise CanvasMcpError(
+                f"画布版本不一致（state_conflict）：base_revision={base_revision}，"
+                f"当前 revision={revision}；请先重新 read_canvas，再重试本次修改",
+                "state_conflict",
+                409,
+            )
+        node_type = str(node.get("type") or "")
+        if node_type != "image":
+            raise CanvasMcpError(
+                f"apply_generation_result 只能写入 image 节点（{node.get('id')} 的 type={node_type or 'unknown'}）",
+                "node_not_image",
+            )
+        try:
+            task = creative_task_service.get_task(uid, task_id)
+        except CreativeTaskError as exc:
+            raise _mcp_error_from_task(exc) from exc
+        if task is None:
+            raise CanvasMcpError("任务不存在", "task_not_found", 404)
+        if str(task.get("kind") or "") != "image.generate":
+            raise CanvasMcpError(
+                "该任务不是 image.generate 生图任务，不能回填到画布", "unsupported_task_kind"
+            )
+        status = str(task.get("status") or "")
+        if status != "succeeded":
+            raise CanvasMcpError(
+                f"只有 succeeded 的生图任务才能回填（当前 status={status or 'unknown'}）；"
+                "请继续用 get_generation_task 轮询；失败或未完成的任务不会写入画布",
+                "task_not_succeeded",
+                409,
+            )
+        view = self._generation_task_view(task)
+        items = _image_result_items(view.get("result"))
+        if not items:
+            items = [
+                {"url": url}
+                for url in (view.get("image_urls") or [])
+                if isinstance(url, str) and url
+            ]
+        if not items:
+            raise CanvasMcpError(
+                "该任务没有可回填的图片 URL（image_urls 为空），未写入画布",
+                "task_has_no_images",
+                409,
+            )
+
+        metadata = node.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+            node["metadata"] = metadata
+        before = json.dumps(node, ensure_ascii=False, sort_keys=True, default=str)
+        images = metadata.get("images") if isinstance(metadata.get("images"), list) else []
+        by_url: dict[str, dict[str, Any]] = {}
+        for raw_image in images:
+            if isinstance(raw_image, dict):
+                url_key = str(raw_image.get("url") or "")
+                if url_key and url_key not in by_url:
+                    by_url[url_key] = raw_image
+        raw_applied = metadata.get("appliedGenerationTaskIds")
+        applied_ids = (
+            [item for item in raw_applied if isinstance(item, str)]
+            if isinstance(raw_applied, list)
+            else []
+        )
+        already_applied = task_id in applied_ids
+        added_ids: list[str] = []
+        added_urls: list[str] = []
+        for item in items:
+            url = item["url"]
+            if url in by_url:
+                continue
+            image: dict[str, Any] = {"id": _new_id("img"), "url": url}
+            # The browser's CanvasImageResult normalizer keeps naturalWidth /
+            # naturalHeight (not width/height) on each image entry.
+            width = item.get("width")
+            height = item.get("height")
+            if width is not None:
+                image["naturalWidth"] = width
+            if height is not None:
+                image["naturalHeight"] = height
+            images.append(image)
+            by_url[url] = image
+            added_ids.append(str(image["id"]))
+            added_urls.append(url)
+
+        # Like a browser generation result, the first image of this task
+        # becomes the node's primary image.
+        first_image = by_url.get(items[0]["url"])
+        primary_id = ""
+        if isinstance(first_image, dict):
+            primary_id = str(first_image.get("id") or "")
+            if not primary_id:
+                primary_id = _new_id("img")
+                first_image["id"] = primary_id
+        metadata["images"] = images
+        if primary_id:
+            metadata["primaryImageId"] = primary_id
+        # Only non-empty task fields overwrite node metadata: an unknown
+        # upstream size must not downgrade what the node already knows.
+        prompt_value = str(view.get("prompt") or "").strip()
+        if prompt_value:
+            metadata["prompt"] = prompt_value
+        model_value = str(view.get("model") or "").strip()
+        if model_value:
+            metadata["model"] = model_value
+        size_value = view.get("size")
+        if isinstance(size_value, str) and size_value.strip():
+            metadata["size"] = size_value.strip()
+        quality_value = str(view.get("quality") or "").strip()
+        if quality_value:
+            metadata["quality"] = quality_value
+        try:
+            count_value = int(view.get("n") or 1)
+        except (TypeError, ValueError):
+            count_value = 1
+        metadata["count"] = count_value if count_value > 0 else 1
+        metadata["generationType"] = "generation"
+        metadata["status"] = "success"
+        metadata.pop("generationStartedAt", None)
+        metadata.pop("errorDetails", None)
+        applied_ids = [item for item in applied_ids if item != task_id]
+        applied_ids.append(task_id)
+        metadata["appliedGenerationTaskIds"] = applied_ids[-MAX_APPLIED_TASK_IDS:]
+
+        after = json.dumps(node, ensure_ascii=False, sort_keys=True, default=str)
+        changed = before != after
+        saved_revision = revision
+        if changed:
+            canvas["updatedAt"] = _now_iso()
+            saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "canvas_id": str(canvas.get("id") or ""),
+            "task_id": task_id,
+            "node": node,
+            "applied": changed,
+            "idempotent": not changed,
+            "already_applied": already_applied,
+            "added_image_ids": added_ids,
+            "added_image_urls": added_urls,
+            "primary_image_id": primary_id,
+            "image_urls": [item["url"] for item in items],
+        }
+
+    # ----------------------------------------------------------- wallet (read-only)
+    def get_wallet(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Owner-scoped read-only wallet snapshot.  All amounts are CNY cents."""
+        _reject_unknown_args(args, set())
+        billing = billing_module.user_billing_service
+        try:
+            summary = billing.summary(uid)
+            records = billing.billing_records(uid, limit=WALLET_RECENT_USAGE_LIMIT)
+        except NotFoundError as exc:
+            raise CanvasMcpError("钱包账号不存在", "wallet_not_found", 404) from exc
+        except BillingError as exc:
+            raise CanvasMcpError(
+                str(exc).strip()[:500] or "钱包信息暂时不可用", "wallet_unavailable", 400
+            ) from exc
+        if not isinstance(summary, dict):
+            summary = {}
+        raw_wallet = summary.get("wallet") if isinstance(summary.get("wallet"), dict) else {}
+        raw_plan = summary.get("plan") if isinstance(summary.get("plan"), dict) else None
+        raw_subscription = (
+            summary.get("subscription") if isinstance(summary.get("subscription"), dict) else None
+        )
+        raw_group = summary.get("group") if isinstance(summary.get("group"), dict) else None
+        raw_usage = summary.get("usage") if isinstance(summary.get("usage"), dict) else {}
+
+        plan = None
+        if raw_plan is not None:
+            plan = {
+                "code": str(raw_plan.get("code") or ""),
+                "name": str(raw_plan.get("name") or ""),
+                "description": str(raw_plan.get("description") or ""),
+                "price_cents": _int_value(raw_plan.get("price_cents")),
+                "duration_days": _int_value(raw_plan.get("duration_days")),
+                "discount_bp": _int_value(raw_plan.get("discount_bp")),
+                "included_cents": _int_value(raw_plan.get("included_cents")),
+            }
+        subscription = None
+        if raw_subscription is not None:
+            subscription = {
+                "plan_name": str(raw_subscription.get("plan_name") or ""),
+                "status": str(raw_subscription.get("status") or ""),
+                "started_at": str(raw_subscription.get("started_at") or ""),
+                "expires_at": str(raw_subscription.get("expires_at") or ""),
+            }
+        group = None
+        if raw_group is not None:
+            group = {
+                "code": str(raw_group.get("code") or ""),
+                "name": str(raw_group.get("name") or ""),
+                "multiplier_bp": _int_value(raw_group.get("multiplier_bp")),
+            }
+        recent_usage: list[dict[str, Any]] = []
+        if isinstance(records, list):
+            for row in records[:WALLET_RECENT_USAGE_LIMIT]:
+                if not isinstance(row, dict):
+                    continue
+                # Explicit allow-list: never return user_id / call_id / internal ids.
+                recent_usage.append({
+                    "model": str(row.get("model") or ""),
+                    "endpoint": str(row.get("endpoint") or ""),
+                    "unit": str(row.get("unit") or ""),
+                    "quantity": _int_value(row.get("quantity")),
+                    "unit_price_cents": _int_value(row.get("unit_price_cents")),
+                    "amount_cents": _int_value(row.get("amount_cents")),
+                    "status": str(row.get("status") or ""),
+                    "description": str(row.get("description") or ""),
+                    "created_at": str(row.get("created_at") or ""),
+                })
+        return {
+            "currency": "CNY",
+            "unit": "cent",
+            "unit_note": (
+                "所有 *_cents 字段单位均为人民币分（1 元 = 100 分）；"
+                "balance_cents 为可用余额，held_cents 为冻结金额。"
+            ),
+            "wallet": {
+                "balance_cents": _int_value(raw_wallet.get("balance_cents")),
+                "held_cents": _int_value(raw_wallet.get("held_cents")),
+            },
+            "plan": plan,
+            "subscription": subscription,
+            "group": group,
+            "usage": {
+                "calls_30d": _int_value(raw_usage.get("calls_30d")),
+                "spent_cents_30d": _int_value(raw_usage.get("spent_cents_30d")),
+            },
+            "recent_usage": recent_usage,
+            "recent_usage_limit": WALLET_RECENT_USAGE_LIMIT,
+        }
+
     # ---------------------------------------------------------------- dispatch
     def call_tool(self, uid: str, name: object, arguments: object, *, base_url: str = "") -> dict[str, Any]:
         if not isinstance(name, str) or name not in {item["name"] for item in TOOL_DEFINITIONS}:
@@ -1201,6 +1556,10 @@ class UserCanvasMcpService:
             return self.generate_image(uid, args, base_url=base_url)
         if name == "get_generation_task":
             return self.get_generation_task(uid, args)
+        if name == "apply_generation_result":
+            return self.apply_generation_result(uid, args)
+        if name == "get_wallet":
+            return self.get_wallet(uid, args)
         raise CanvasMcpError(f"未知工具：{name}", "unknown_tool", 404)
 
 

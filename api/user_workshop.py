@@ -603,7 +603,6 @@ def create_router() -> APIRouter:
         uid = str(user.get("id") or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail={"error": "请先登录"})
-        _check_describe_rate_limit(uid)
         message = str(body.message or "").strip()
         if not message:
             raise HTTPException(status_code=400, detail={"error": "请输入你想画的内容"})
@@ -665,6 +664,7 @@ def create_router() -> APIRouter:
         uid = str(user.get("id") or "").strip()
         if not uid:
             raise HTTPException(status_code=401, detail={"error": "请先登录"})
+        _check_describe_rate_limit(uid)
         raw_url = str(body.image_url or "").strip()
         base_url = resolve_image_base_url(request)
         parsed = urlsplit(raw_url)

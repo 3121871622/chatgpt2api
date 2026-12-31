@@ -91,6 +91,9 @@
           <button v-if="canGroupSelection" type="button" class="up-btn up-btn--sm" title="打组 (Ctrl+G)" @click="groupSelected">分组</button>
           <button v-if="selectedGroups.length" type="button" class="up-btn up-btn--sm" title="解组 (Ctrl+Shift+G)" @click="ungroupSelected">解组</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地 2×/4× 超分，不扣费" @click="openSelectedUpscale">超分</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="cutoutOpening" title="本地纯色背景抠图，不扣费" @click="openSelectedCutout">{{ cutoutOpening ? '打开中…' : '抠图' }}</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地矩形裁剪，不扣费" @click="openSelectedCrop">裁剪</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
@@ -306,6 +309,9 @@
           <button v-if="contextNode.type === 'text' || contextNode.type === 'image'" type="button" role="menuitem" @click="closeContextMenu(); openSelectedGenerator()">{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
           <button v-if="contextNode.metadata.status === 'error'" type="button" role="menuitem" @click="retryGenerationForNode(contextNode); closeContextMenu()">↻ 重试生成</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedExpand()">扩图</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedUpscale()">超分</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="cutoutOpening" @click="closeContextMenu(); openSelectedCutout()">抠图</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedCrop()">裁剪</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
@@ -389,13 +395,13 @@
               >
                 <span class="up-cwork__mentionicon" aria-hidden="true">{{ candidate.type === 'image' ? '▧' : 'T' }}</span>
                 <span class="up-cwork__mentiontext">
-                  <strong>@{{ candidate.title }}</strong>
+                  <strong>{{ candidate.token }}</strong>
                   <small>{{ candidate.excerpt }}</small>
                 </span>
-                <span class="up-cwork__mentionkind">{{ candidate.type === 'image' ? '参考图' : '文本' }}</span>
+                <span class="up-cwork__mentionkind">{{ candidate.type === 'image' ? '参考图' : '文本' }}{{ candidate.ambiguous ? ' · 同名' : '' }}</span>
               </button>
             </div>
-            <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。</p>
+            <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。同名节点自动加 #短ID 精确引用。</p>
           </div>
           <p v-if="genLoadingModels" class="up-cwork__genhint">正在读取图像模型…</p>
           <p v-else-if="!genModels.length" class="up-cwork__genhint">{{ genError || creativeCatalogEmptyMessage(genOperation) }}</p>
@@ -520,8 +526,8 @@
           <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
         </div>
         <pre>{{ mcpConfigText }}</pre>
-        <p><strong>可用工具（14 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）。</p>
-        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；图片只接受本站 /images/ URL；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格，仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，任务终态后再次调用 generate_image 会新计费，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+        <p><strong>可用工具（16 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）、apply_generation_result（成功任务回填已有 image 节点，需 base_revision，按 task_id 幂等，不扣费）、get_wallet（只读余额/冻结/近30天用量/最近5条消费，单位分）。</p>
+        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas / apply_generation_result 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；调用方传入的 image_url / reference_url 只接受本站 /images/（任务结果 URL 除外）；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格，仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，成功后用 apply_generation_result 回填，任务终态后再次调用 generate_image 会新计费，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
       </div>
     </AppDialog>
 
@@ -551,6 +557,32 @@
         <button type="button" class="up-btn up-btn--primary" :disabled="promptReverseBusy || promptReverseLoadingModels || !assistantModel" @click="runPromptReverse">{{ promptReverseBusy ? '正在反推…' : '开始反推' }}</button>
       </template>
     </AppDialog>
+
+    <AppDialog :open="conflictDialogOpen" title="画布保存冲突" eyebrow="CANVAS CONFLICT" width="540px" @close="closeConflictDialog">
+      <div class="up-cwork__conflict">
+        <p>云端画布已被另一标签页或 MCP 更新，本次修改暂未覆盖云端，但已保存在本机冲突草稿中。</p>
+        <p>「载入云端最新」会丢弃本机冲突草稿并读取云端版本；「用本机覆盖云端」会用你当前的画布覆盖云端最新修改（包括其他标签页或 MCP 刚写入的改动）。</p>
+      </div>
+      <template #footer>
+        <button type="button" class="up-btn" :disabled="conflictBusy" @click="closeConflictDialog">取消</button>
+        <button type="button" class="up-btn" :disabled="conflictBusy" @click="resolveConflict('cloud')">载入云端最新</button>
+        <button type="button" class="up-btn up-btn--primary" :disabled="conflictBusy" @click="resolveConflict('local')">用本机覆盖云端</button>
+      </template>
+    </AppDialog>
+
+    <GenBoxUpscaleDialog
+      v-if="upscaleOpen"
+      :source="upscaleSource"
+      apply-label="用于当前画布"
+      @close="upscaleOpen = false"
+      @apply="applyUpscaleResult"
+    />
+    <CanvasCropDialog
+      v-if="cropOpen"
+      :source="cropSource"
+      @close="cropOpen = false"
+      @apply="applyCropResult"
+    />
   </div>
 </template>
 
@@ -559,6 +591,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
+import CanvasCropDialog from '../components/canvas/CanvasCropDialog.vue'
+import GenBoxUpscaleDialog from '../components/genbox/GenBoxUpscaleDialog.vue'
 import { assetsApi, billingApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
@@ -577,15 +611,24 @@ import {
   appendMentionReferenceUrls,
   canvasMentionCandidates,
   insertMentionToken,
+  mentionReplaceEnd,
   mentionTokenAt,
   resolveMentionPrompt,
   type CanvasMentionCandidate,
 } from '../canvas/mentions'
 import {
+  CANVAS_CUTOUT_HANDOFF_KEY,
+  applyImageToolToNode,
+  canvasCutoutQuery,
+  parseCanvasCutoutHandoff,
+} from '../canvas/imageTools'
+import type { CropPixelRect } from '../canvas/imageTools'
+import {
   canvasDocuments,
   canvasDocumentsError,
   canvasDocumentsStatus,
   ensureCanvasDocumentsLoaded,
+  resolveCanvasConflict,
   saveCanvasDocuments,
 } from '../canvas/store'
 import type { CanvasConnection, CanvasDocument, CanvasNodeData } from '../canvas/types'
@@ -731,6 +774,17 @@ const promptReverseReply = ref('')
 const promptReverseError = ref('')
 const promptReverseBusy = ref(false)
 const promptReverseLoadingModels = ref(false)
+const conflictDialogOpen = ref(false)
+const conflictBusy = ref(false)
+const upscaleOpen = ref(false)
+const upscaleSource = ref('')
+const upscaleSourceImageId = ref('')
+const upscaleTargetNodeId = ref('')
+const cropOpen = ref(false)
+const cropSource = ref('')
+const cropSourceImageId = ref('')
+const cropTargetNodeId = ref('')
+const cutoutOpening = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
 const genRefInput = ref<HTMLInputElement | null>(null)
 const uploadingImage = ref(false)
@@ -785,7 +839,7 @@ const selectedImageDownloadName = computed(() => {
 const saveLabel = computed(() => {
   if (canvasDocumentsStatus.value === 'saving') return '正在保存…'
   if (canvasDocumentsStatus.value === 'error') return '保存失败，点击重试'
-  if (canvasDocumentsStatus.value === 'conflict') return '云端已更新，请刷新'
+  if (canvasDocumentsStatus.value === 'conflict') return '画布冲突，点击处理'
   return '已保存'
 })
 const surfaceStyle = computed(() => ({
@@ -1090,7 +1144,12 @@ function pickMentionCandidate(candidate: CanvasMentionCandidate): void {
   if (!node) return
   const value = genPrompt.value
   const start = Math.max(0, Math.min(value.length, mentionStart.value))
-  const end = Math.max(start, Math.min(value.length, mentionEnd.value))
+  const caretEnd = Math.max(start, Math.min(value.length, mentionEnd.value))
+  // A caret parked in the middle of an existing token must replace its whole
+  // tail (including #suffix / spaced titles), not leave "@new token oldtail".
+  const knownTokens = canvasMentionCandidates(doc.value?.nodes || [], { excludeId: generatorNodeId.value })
+    .map((item) => item.token)
+  const end = Math.max(start, mentionReplaceEnd(value, caretEnd, knownTokens))
   if (candidate.type === 'image') {
     if (!candidate.previewUrl) {
       toastError(`「${candidate.title}」还没有可用的图片，未添加参考图`)
@@ -1118,7 +1177,8 @@ function pickMentionCandidate(candidate: CanvasMentionCandidate): void {
       void reloadModelsAfterMentionEdit()
     }
   }
-  const insertion = insertMentionToken(value, start, end, candidate.title)
+  const tokenBody = candidate.token.startsWith('@') ? candidate.token.slice(1) : candidate.token
+  const insertion = insertMentionToken(value, start, end, tokenBody)
   genPrompt.value = insertion.value
   mentionDismissed = true
   closeMentionList()
@@ -1331,12 +1391,14 @@ function snapNodePosition(node: CanvasNodeData, x: number, y: number): { x: numb
 function takeSnapshot(): string {
   return doc.value ? JSON.stringify(doc.value) : ''
 }
-function remember(): void {
-  const snapshot = takeSnapshot()
+function rememberSnapshot(snapshot: string): void {
   if (!snapshot) return
   undoStack.value.push(snapshot)
   if (undoStack.value.length > 50) undoStack.value.shift()
   redoStack.value = []
+}
+function remember(): void {
+  rememberSnapshot(takeSnapshot())
 }
 function applySnapshot(snapshot: string): void {
   doc.value = JSON.parse(snapshot) as CanvasDocument
@@ -1372,7 +1434,7 @@ function openContextMenuAt(node: CanvasNodeData, clientX: number, clientY: numbe
   let y = clientY - (rect?.top || 0)
   if (rect) {
     x = Math.min(Math.max(8, x), Math.max(8, rect.width - 228))
-    y = Math.min(Math.max(8, y), Math.max(8, rect.height - 330))
+    y = Math.min(Math.max(8, y), Math.max(8, rect.height - 430))
   }
   contextMenu.value = { nodeId: node.id, x, y }
 }
@@ -2158,6 +2220,162 @@ function openSelectedExpand(): void {
   if (!url) return
   void router.push({ path: '/genbox/expand', query: { from: absoluteImageUrl(url) } })
 }
+
+// --------------------------------------- image tools: upscale / cutout / crop
+
+function openSelectedUpscale(): void {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image') return
+  upscaleTargetNodeId.value = node.id
+  upscaleSourceImageId.value = activeImageId(node)
+  upscaleSource.value = absoluteImageUrl(url)
+  upscaleOpen.value = true
+}
+
+/** Called only from the upscale dialog's explicit 「用于当前画布」 click. */
+function applyUpscaleResult(result: { url: string; width: number; height: number; source: string; factor: 2 | 4 }): void {
+  upscaleOpen.value = false
+  const node = doc.value?.nodes.find((item) => item.id === upscaleTargetNodeId.value)
+  if (!node || node.type !== 'image') {
+    toastError('目标图片节点已不存在，超分结果未写入画布')
+    return
+  }
+  // Normalize the recorded source so a chained result (relative /images/ URL)
+  // and a later reopen (absolute URL) share the same dedupe key.
+  const sourceUrl = absoluteImageUrl(result.source || upscaleSource.value)
+  const before = takeSnapshot()
+  const outcome = applyImageToolToNode(node, {
+    tool: 'upscale',
+    resultUrl: result.url,
+    sourceUrl,
+    sourceImageId: sourceUrl === upscaleSource.value ? upscaleSourceImageId.value : undefined,
+    naturalWidth: result.width || undefined,
+    naturalHeight: result.height || undefined,
+    prompt: String(node.metadata.prompt || ''),
+    factor: result.factor,
+  })
+  if (!outcome.applied) {
+    toastSuccess('这张超分结果已在当前节点里，未重复追加')
+    return
+  }
+  rememberSnapshot(before)
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  toastSuccess(`已把超分结果加入当前节点${result.width && result.height ? `（${result.width} × ${result.height}）` : ''}`)
+}
+
+function openSelectedCrop(): void {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image') return
+  cropTargetNodeId.value = node.id
+  cropSourceImageId.value = activeImageId(node)
+  cropSource.value = absoluteImageUrl(url)
+  cropOpen.value = true
+}
+
+/** Called only after the crop dialog has uploaded the PNG the user confirmed. */
+function applyCropResult(result: { url: string; width: number; height: number; sourceUrl: string; rect: CropPixelRect }): void {
+  cropOpen.value = false
+  const node = doc.value?.nodes.find((item) => item.id === cropTargetNodeId.value)
+  if (!node || node.type !== 'image') {
+    toastError('目标图片节点已不存在，裁剪结果未写入画布')
+    return
+  }
+  const before = takeSnapshot()
+  const outcome = applyImageToolToNode(node, {
+    tool: 'crop',
+    resultUrl: result.url,
+    sourceUrl: result.sourceUrl || cropSource.value,
+    sourceImageId: cropSourceImageId.value,
+    naturalWidth: result.width || undefined,
+    naturalHeight: result.height || undefined,
+    prompt: String(node.metadata.prompt || ''),
+    rect: result.rect,
+  })
+  if (!outcome.applied) {
+    toastSuccess('相同选区的裁剪结果已在当前节点里，未重复追加')
+    return
+  }
+  rememberSnapshot(before)
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  toastSuccess(`已把裁剪结果加入当前节点（${result.width} × ${result.height}）`)
+}
+
+/**
+ * Cutout is a separate page, so a blob:/data: source has to become a durable
+ * same-origin URL first (the in-memory blob would not survive a reload there).
+ */
+async function prepareCutoutSource(url: string): Promise<string> {
+  if (!/^(blob:|data:)/i.test(url)) return absoluteImageUrl(url)
+  const response = await fetch(url)
+  if (!response.ok) throw new Error('无法读取当前图片，请重新上传后再试')
+  const blob = await response.blob()
+  if (!blob.type.startsWith('image/')) throw new Error('当前内容不是可读取的图片文件')
+  if (blob.size > 50 * 1024 * 1024) throw new Error('图片不能超过 50MB')
+  const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : 'png'
+  const form = new FormData()
+  form.append('image', new File([blob], `canvas-source.${extension}`, { type: blob.type }))
+  const uploaded = await workshopApi.uploadImage(form)
+  if (!uploaded?.url) throw new Error('图片上传后没有返回可用的地址')
+  return absoluteImageUrl(uploaded.url)
+}
+
+async function openSelectedCutout(): Promise<void> {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image' || cutoutOpening.value) return
+  const startedWorkspace = workspaceId.value
+  cutoutOpening.value = true
+  try {
+    const source = await prepareCutoutSource(url)
+    if (workspaceId.value !== startedWorkspace) return
+    await router.push({ path: '/genbox/cutout', query: canvasCutoutQuery(startedWorkspace, source) })
+  } catch (err) {
+    toastError(errorMessage(err, '无法打开抠图页，请稍后重试'))
+  } finally {
+    cutoutOpening.value = false
+  }
+}
+
+/**
+ * Consume the one-shot cutout → canvas handoff written by GenBoxCutoutView.
+ * Only the original canvas consumes it; the entry is removed before insertion
+ * so a later reload can never insert the same result twice.
+ */
+function consumeCutoutHandoff(): void {
+  const current = doc.value
+  if (!current) return
+  let raw: string | null = null
+  try { raw = sessionStorage.getItem(CANVAS_CUTOUT_HANDOFF_KEY) } catch { return }
+  if (!raw) return
+  const handoff = parseCanvasCutoutHandoff(raw)
+  if (!handoff) {
+    try { sessionStorage.removeItem(CANVAS_CUTOUT_HANDOFF_KEY) } catch { /* storage may be unavailable */ }
+    return
+  }
+  if (handoff.canvasId !== current.id) return
+  try { sessionStorage.removeItem(CANVAS_CUTOUT_HANDOFF_KEY) } catch { /* storage may be unavailable */ }
+  const node = addNode('image')
+  if (!node) return
+  node.title = '抠图结果'
+  node.metadata.status = 'success'
+  node.metadata.images = [{
+    id: makeCanvasId('img'),
+    url: handoff.url,
+    ...(handoff.width ? { naturalWidth: handoff.width } : {}),
+    ...(handoff.height ? { naturalHeight: handoff.height } : {}),
+  }]
+  node.metadata.primaryImageId = node.metadata.images[0].id
+  node.metadata.source = 'cutout'
+  if (handoff.sourceUrl) node.metadata.cutoutSourceUrl = handoff.sourceUrl
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  toastSuccess('已把抠图结果插入当前画布，可继续编辑或撤销')
+}
+
 function retryReferenceUrlsForNode(node: CanvasNodeData): string[] {
   if (node.metadata.generationType === 'generation') return []
   const refs = (node.metadata.references || []).map((reference) => reference.url).filter(Boolean)
@@ -2232,11 +2450,14 @@ async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } 
     }
   }
 }
-async function generateForNode(expectedNodeId = ''): Promise<void> {
+async function generateForNode(expectedNodeId?: string): Promise<void> {
   const current = doc.value
   const node = generatorNode.value
   if (!current || !node || genBusy.value) return
-  if (expectedNodeId && node.id !== expectedNodeId) return
+  // The template calls this with a MouseEvent; only a string (from retry)
+  // narrows the target. Treat any non-string argument as "current node".
+  const expectedId = typeof expectedNodeId === 'string' ? expectedNodeId : ''
+  if (expectedId && node.id !== expectedId) return
   const visiblePrompt = genPrompt.value.trim()
   if (!visiblePrompt) { genError.value = '请先输入提示词'; return }
   if (!genModel.value) { genError.value = '当前没有可用的图像模型'; return }
@@ -2574,7 +2795,26 @@ function scheduleSave(): void {
 }
 function retrySave(): void {
   if (canvasDocumentsStatus.value === 'error') void persist()
-  else if (canvasDocumentsStatus.value === 'conflict') toastError('云端画布已更新；本次修改未覆盖云端，请刷新页面合并后再保存')
+  else if (canvasDocumentsStatus.value === 'conflict') conflictDialogOpen.value = true
+}
+function closeConflictDialog(): void {
+  if (!conflictBusy.value) conflictDialogOpen.value = false
+}
+async function resolveConflict(mode: 'cloud' | 'local'): Promise<void> {
+  if (conflictBusy.value) return
+  if (mode === 'local' && !window.confirm('这会用本机版本覆盖云端最新修改（包括其他标签页或 MCP 刚写入的改动），继续吗？')) return
+  conflictBusy.value = true
+  try {
+    const ok = await resolveCanvasConflict(mode)
+    if (!ok) {
+      toastError(canvasDocumentsError.value || '处理画布冲突失败，请稍后重试')
+      return
+    }
+    conflictDialogOpen.value = false
+    window.location.reload()
+  } finally {
+    conflictBusy.value = false
+  }
 }
 async function persist(): Promise<void> {
   if (saveTimer !== null) {
@@ -2619,7 +2859,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value) return
+  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -2791,6 +3031,9 @@ async function loadDoc(): Promise<void> {
   }
   loading.value = true
   ready = false
+  upscaleOpen.value = false
+  cropOpen.value = false
+  cutoutOpening.value = false
   selectedIds.value = []
   selectedEdgeId.value = ''
   undoStack.value = []
@@ -2807,6 +3050,7 @@ async function loadDoc(): Promise<void> {
   loading.value = false
   await nextTick()
   ready = true
+  consumeCutoutHandoff()
   if (doc.value?.nodes.some((node) => node.metadata?.status === 'loading')) void settleStaleLoading(doc.value)
 }
 function onVisibility(): void {

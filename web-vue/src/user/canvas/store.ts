@@ -7,6 +7,7 @@ import type { CanvasDocument, CanvasDocumentsState } from './types'
 
 /** Local mirror is only a read-through cache; the owner-scoped cloud state is authoritative. */
 const CACHE_KEY = 'qm_canvas_documents_v1'
+const CONFLICT_KEY = 'qm_canvas_documents_conflict_v1'
 const LEGACY = {
   projects: 'qm_workshop_canvas_projects_v1',
   rounds: 'qm_workshop_canvas_rounds_v1',
@@ -36,6 +37,41 @@ function readLocalDocs(uid: string): CanvasDocument[] {
 
 function writeLocalDocs(uid: string, docs: CanvasDocument[]): void {
   try { writeCreativeItem(CACHE_KEY, JSON.stringify({ version: 1, projects: docs } satisfies CanvasDocumentsState), uid) } catch { /* cache is best-effort */ }
+}
+
+type CanvasDocumentsConflictDraft = {
+  baseRevision: number | null
+  projects: CanvasDocument[]
+  at: number
+}
+
+function readConflictDraft(uid: string): CanvasDocumentsConflictDraft | null {
+  const raw = readCreativeItem(CONFLICT_KEY, uid)
+  if (!raw) return null
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null
+    if (!parsed || typeof parsed !== 'object') return null
+    const projects = normalizeCanvasDocumentsState(parsed).projects
+    return {
+      baseRevision: typeof parsed.baseRevision === 'number' ? parsed.baseRevision : null,
+      projects,
+      at: Number(parsed.at) || 0,
+    }
+  } catch {
+    return null
+  }
+}
+
+function writeConflictDraft(uid: string, draft: CanvasDocumentsConflictDraft): void {
+  try {
+    writeCreativeItem(CONFLICT_KEY, JSON.stringify({ version: 1, ...draft }), uid)
+  } catch {
+    /* the regular local cache below still has the latest draft */
+  }
+}
+
+function clearConflictDraft(uid: string): void {
+  try { writeCreativeItem(CONFLICT_KEY, '', uid) } catch { /* best-effort */ }
 }
 
 async function fetchLegacy(uid: string): Promise<CanvasDocument[]> {
@@ -100,6 +136,18 @@ export async function ensureCanvasDocumentsLoaded(force = false): Promise<void> 
           loaded = localDocs
         }
       }
+      const conflictDraft = readConflictDraft(uid)
+      if (conflictDraft) {
+        // Never replace an unresolved 409 draft with the cloud copy on page
+        // load: that was the "follow the refresh hint and lose edits" trap.
+        // Keep the draft in view until the user explicitly picks a resolution.
+        canvasDocuments.value = conflictDraft.projects
+        canvasDocumentsRevision.value = conflictDraft.baseRevision
+        canvasDocumentsStatus.value = 'conflict'
+        canvasDocumentsError.value = '检测到未保存的画布冲突草稿：云端已有更新。请点击保存状态按钮，选择载入云端或覆盖保存。'
+        canvasDocumentsMessage.value = canvasDocumentsError.value
+        return
+      }
       canvasDocuments.value = loaded
       canvasDocumentsRevision.value = revision
       canvasDocumentsStatus.value = 'saved'
@@ -140,6 +188,7 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
           canvasDocumentsRevision.value ?? undefined,
         )
         canvasDocumentsRevision.value = Number(response.revision) || canvasDocumentsRevision.value
+        clearConflictDraft(uid)
         canvasDocumentsStatus.value = 'saved'
         canvasDocumentsMessage.value = '已保存'
         canvasDocumentsError.value = ''
@@ -149,8 +198,13 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
         lastError = err
         const status = errorStatus(err)
         if (status === 409) {
+          writeConflictDraft(uid, {
+            baseRevision: canvasDocumentsRevision.value,
+            projects: next,
+            at: Date.now(),
+          })
           canvasDocumentsStatus.value = 'conflict'
-          canvasDocumentsError.value = '云端画布已在另一标签页或 MCP 更新；本次修改未覆盖云端，请刷新后合并再保存'
+          canvasDocumentsError.value = '云端画布已在另一标签页或 MCP 更新；本次修改未覆盖云端，已保存为冲突草稿。请点击保存状态按钮处理。'
           canvasDocumentsMessage.value = canvasDocumentsError.value
           writeLocalDocs(uid, next)
           return false
@@ -167,6 +221,45 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
     return false
   } finally {
     canvasDocumentsSaving.value = false
+  }
+}
+
+/**
+ * Explicit user choice for a 409 conflict. `cloud` discards the local draft
+ * and adopts the latest server state; `local` first fetches the latest
+ * revision and then saves the local draft over it. This is the only path
+ * allowed to overwrite newer cloud state, and it requires a click/confirm.
+ */
+export async function resolveCanvasConflict(mode: 'cloud' | 'local'): Promise<boolean> {
+  const auth = useUserAuthStore()
+  const uid = auth.user?.id || ''
+  if (!uid) return false
+  try {
+    const response = await creativeStateApi.get('canvas_documents')
+    const cloudRevision = Number(response?.revision) || 0
+    const cloud = response?.exists ? normalizeCanvasDocumentsState(response.state).projects : []
+    if (mode === 'cloud') {
+      canvasDocuments.value = cloud
+      canvasDocumentsRevision.value = cloudRevision
+      canvasDocumentsStatus.value = 'saved'
+      canvasDocumentsError.value = ''
+      canvasDocumentsMessage.value = '已载入云端最新版本，本地冲突草稿已丢弃'
+      writeLocalDocs(uid, cloud)
+      clearConflictDraft(uid)
+      return true
+    }
+    const draft = readConflictDraft(uid)
+    const local = draft?.projects || canvasDocuments.value
+    canvasDocuments.value = local
+    // Use the fresh revision only for this explicit overwrite request.
+    canvasDocumentsRevision.value = cloudRevision
+    const ok = await saveCanvasDocuments(local)
+    if (ok) canvasDocumentsMessage.value = '已用本机版本覆盖云端'
+    return ok
+  } catch (err) {
+    canvasDocumentsError.value = errorMessage(err, '处理画布冲突失败，请稍后重试')
+    canvasDocumentsMessage.value = canvasDocumentsError.value
+    return false
   }
 }
 

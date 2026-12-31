@@ -4,6 +4,8 @@
 JSON-RPC 2.0 端点读写自己的无限画布，并在用户明确同意后提交真实的文生图任务。
 画布工具只操作 `canvas_documents`；生图工具复用页面同一套创作任务队列 /
 `LoggedCall` 计费 / 内容审核 / 钱包预检链，桥接本身不另设计费逻辑、不绕过审核或钱包。
+`apply_generation_result` 把成功的生图结果回填到画布节点；`get_wallet` 只读当前用户的
+钱包余额与近期消费摘要（不修改余额）。
 
 ## 连接
 
@@ -42,7 +44,8 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 ```
 
 客户端会先发 `initialize`（返回 `qingmeng-canvas` serverInfo、`tools` 能力与使用说明，
-其中说明 `generate_image` 的 `confirm=true` 会真实计费），
+其中说明 `generate_image` 的 `confirm=true` 会真实计费、成功结果用
+`apply_generation_result` 回填，以及 `get_wallet` 的只读余额单位），
 然后发 `notifications/initialized`（返回 202 空响应）；`ping`、`tools/list`、`tools/call`
 均已实现。`protocolVersion` 会按客户端请求版本回显，支持 2024-11-05/2025-03-26 系列客户端。
 `serverInfo.version` 在请求时读取仓库根 `VERSION`（经 `config.app_version`），不硬编码版本号。
@@ -52,8 +55,9 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 所有工具都是 **owner-scoped**：用户身份只来自 Bearer 密钥的 `owner_user_id`，请求参数
 不能指定 owner。画布工具的读写都是 `canvas_documents` 里的同一份数据，页面刷新后会立刻看到；
 生图工具走独立的创意任务队列（见下文「生图」）。
-当前共 **14** 个工具：11 个画布状态工具 + 3 个生图工具（`list_image_models`、`generate_image`、
-`get_generation_task`）。
+当前共 **16** 个工具：11 个画布状态工具 + 4 个生图闭环工具（`list_image_models`、
+`generate_image`、`get_generation_task`、`apply_generation_result`）+ 1 个只读钱包工具
+（`get_wallet`）。
 
 | 工具 | 关键参数 | 说明 |
 |---|---|---|
@@ -71,12 +75,15 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 | `list_image_models` | — | 列出当前账号可调用的 `image.generate` 模型与价格；只读、不扣费（详见下文「生图」） |
 | `generate_image` | `prompt`, `confirm: true`, `model?`, `n?`, `size?`, `quality?` | 提交真实文生图任务；**必须显式 `confirm=true`，会通过当前用户端钱包真实计费**；返回 `task_id`，用 `get_generation_task` 轮询；不自动重试 |
 | `get_generation_task` | `task_id` | 按 id 查询**当前账号自己的**生图任务；返回 status / `image_urls` / sanitized `result` / error；只读、不扣费 |
+| `apply_generation_result` | `canvas_id`, `node_id`, `task_id`, `base_revision` | 把**当前账号自己的、status=succeeded** 的 task 结果追加到已有 image 节点的 `metadata.images`（按 URL 去重、保留已有），设主图并写回 prompt/model/size/quality/count；`base_revision` 必填，冲突返回 `state_conflict`；重复调用同一 `task_id` 不重复加图；不创建任务、不重试、不扣费（详见下文） |
+| `get_wallet` | — | 只读当前账号钱包：可用余额 `balance_cents`、冻结 `held_cents`、套餐/订阅、近 30 天用量与最多 5 条消费摘要；单位人民币分（详见下文） |
 
 `upload_reference` 的原始字节上限 50MB，复用 canvas 上传的 magic/尺寸校验。
-`image_url` / `reference_url` 只接受本站 `/images/` 地址（相对路径或本站绝对 URL），
-**绝不任意 URL fetch**，传给渲染器外链会被拒绝。
+**调用方传入的** `image_url` / `reference_url` 只接受本站 `/images/` 地址（相对路径或本站绝对
+URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成功任务结果里的 URL（本站
+`/images/` 或 http(s) 结果），不是调用方传入，服务端同样不抓取。
 
-### 生图：`list_image_models` → `generate_image` → `get_generation_task`
+### 生图闭环：`list_image_models` → `generate_image` → `get_generation_task` → `apply_generation_result`
 
 生图是**真实计费**操作。桥接只做「显式确认 + 转交现有任务队列」，不自己扣费，
 也不绕过内容审核、钱包预检或渠道/分组权限。
@@ -127,10 +134,56 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
      字段会被递归剔除，不会下发大块 base64 数据。
    - 失败时 `status=failed`，`error` 是安全中文说明，`error_code` 是稳定错误码；`retryable` 为 true 时
      只能由用户明确要求后再次调用 `generate_image`。桥接没有 retry 工具，也不会自动重试。
-   - 工具不等待任务完成，建议轮询间隔 ≥2 秒。拿到 `image_urls` 后可用 `create_node(type="image")`
-     或 `update_node(image_url=...)` 把结果放回画布（只接受本站 `/images/` 地址）。
+   - 工具不等待任务完成，建议轮询间隔 ≥2 秒。拿到 `image_urls` 后，**优先用
+     `apply_generation_result` 把结果回填到已有 image 节点（见下）**；若还没有图片节点，可用
+     `create_node(type="image", image_url=第一张 URL)` 新建（调用方传入的 `image_url` 只接受本站
+     `/images/` 地址）。
    - 任务未结束前 `image_urls` 为空是正常的，以 `status` 为准。任务可能因服务重启被标为
      `failed`（`error_code=task_interrupted`）；重试需用户确认，会是一次新的计费提交。
+
+4. **`apply_generation_result({canvas_id, node_id, task_id, base_revision})`（回填画布，不扣费）**
+   - 流程：`generate_image` → 轮询 `get_generation_task` 到 `status=succeeded` → `read_canvas`
+     取最新 `revision`/节点 → `apply_generation_result`。它**不创建任务、不重试、不扣费**，
+     也不会修改钱包；结果只来自当前 uid 自己的任务，**不接受调用方传入图片 URL**。
+   - 必填 `canvas_id`、`node_id`、`task_id`、`base_revision`。`base_revision` 必须是最近一次
+     `read_canvas`/`list_canvases` 或上次成功写入返回的 revision；与当前 revision 不一致时
+     不写入，返回 `state_conflict`（先 `read_canvas` 再试，不要盲重试旧 revision）。
+   - 任务校验（复用 `creative_task_service.get_task(uid, task_id)`）：
+     - 只认当前 uid 自己的任务；别人的任务与不存在的 id 一律 `task_not_found`（不区分、不泄露）。
+     - `kind` 必须是 `image.generate`，否则 `unsupported_task_kind`。
+     - `status` 必须是 `succeeded`；`queued` / `running` / `failed` 返回 `task_not_succeeded`
+       （继续用 `get_generation_task` 轮询或向用户报告失败；不要为失败任务重复调用 `generate_image`，
+       那会是重新计费的新任务）。
+     - `image_urls` 为空（或没有合法 URL）返回 `task_has_no_images`。
+     - 以上任何失败都**不写画布、不扣费**。
+   - 节点校验：节点必须存在（`node_not_found`）、属于当前 uid 的画布（否则 `canvas_not_found`）
+     且 `type == "image"`；`text` / `group` / 其它类型返回 `node_not_image`。
+   - 一次成功写入（revision +1，除非状态无变化）：
+     - 把任务 `image_urls` 按顺序追加到 `node.metadata.images`，**按 URL 去重并保留已有条目**
+       （已有对象不重写、不删除）；新图片对象为 `{id: "img-<uuid>", url}`。若任务结果
+       `data[].width/height` 存在，则写入 **`naturalWidth` / `naturalHeight`**——这是画布
+       `CanvasImageResult` 规范化后保留的尺寸字段（与页面上传图片一致），没有宽高时省略。
+     - `metadata.primaryImageId` 设为该任务第一张图对应的 image id（即使该 URL 原本已在节点中）。
+     - 从任务写入 `prompt`、`model`、`size`、`quality`、`count`（`count` 为任务请求的 `n`）；
+       值为空/缺失的字段（例如任务没有 `size`）**不覆盖**节点已有的更完整值。
+     - `metadata.status = "success"`、`metadata.generationType = "generation"`；删除
+       `generationStartedAt` 与 `errorDetails`；**保留** `referenceUrls`、`references`、`groupId`、
+       标题、位置、宽高、`content` 等其它字段。
+     - `metadata.appliedGenerationTaskIds` 记录最近 50 个已回填的 task id（按节点记录）。
+     - 任务结果 URL 只取 `image_urls`（本站 `/images/` 路径或 http(s) 结果 URL；`data:` /
+       `javascript:` 等非法值会被忽略）；服务端不会抓取这些 URL；调用方不能通过本工具自定义 URL。
+   - 幂等：同一 `task_id` 重复调用不会重复加图。若节点已包含该任务的全部图片且元数据已是目标状态
+     （例如上次成功回填后原样重试），则**不保存、不增加 revision**，返回
+     `applied:false, idempotent:true, already_applied:true, added_image_ids:[]`；若图片已存在但
+     元数据有差异会补齐/更新并保存（仍不重复加图）。若重放时带了旧 revision，会先得到
+     `state_conflict`，按冲突规则 re-read 后重试即可。
+   - 返回 `{revision, canvas_id, task_id, node, applied, idempotent, already_applied,
+     added_image_ids, added_image_urls, primary_image_id, image_urls}`：`node` 是写入后的完整节点；
+     `applied` 表示本次是否真的改了画布（true 才 revision +1）；`image_urls` 是任务结果的全部
+     URL；`added_*` 是本次新增的图片。
+   - 责任划分：`state_conflict` 后由调用方先 `read_canvas` 取最新 revision/节点再决定是否重试；
+     `task_not_succeeded` 时继续轮询或报告失败，不要自动重发计费任务；`apply_generation_result`
+     失败不会回滚已经完成并计费的生成任务。
 
 调用示例（把 `sk-your-user-api-key` 换成自己的用户端密钥）：
 
@@ -149,7 +202,41 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 curl -sS https://free.317ak.cc/api/user/canvas/mcp \
   -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_generation_task","arguments":{"task_id":"<task_id>"}}}'
+
+# 4) 任务 succeeded 后回填到已有 image 节点；base_revision 用 read_canvas 返回的最新值
+curl -sS https://free.317ak.cc/api/user/canvas/mcp \
+  -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"apply_generation_result","arguments":{"canvas_id":"<canvas_id>","node_id":"<image_node_id>","task_id":"<task_id>","base_revision":12}}}'
+
+# 5) 只读查看余额（单位：人民币分）；不扣费
+curl -sS https://free.317ak.cc/api/user/canvas/mcp \
+  -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_wallet","arguments":{}}}'
 ```
+
+### 钱包：`get_wallet`（只读、不扣费）
+
+`get_wallet` 无参数，读取当前 uid 自己的钱包快照：`user_billing_service.summary(uid)` 加
+`billing_records(uid, limit=5)`。它不写余额、不提交任务、不预扣；`tools/call` 仍写审计
+（`target_type="user"`、`target_id=当前 uid`）。**所有金额字段单位都是人民币分**（`*_cents`，
+1 元 = 100 分），不返回其他用户数据或 `user_id`/`call_id` 等内部标识。
+
+返回字段：
+
+- `currency: "CNY"`、`unit: "cent"`、`unit_note`（单位说明）。
+- `wallet: {balance_cents, held_cents}`：`balance_cents` 即页面「可用余额」，`held_cents` 即页面
+  「冻结金额」（不做相减，页面同义）。
+- `plan`：当前套餐 `{code, name, description, price_cents, duration_days, discount_bp, included_cents}`
+  或 `null`；`subscription`：`{plan_name, status, started_at, expires_at}` 或 `null`。
+- `group`：`{code, name, multiplier_bp}` 或 `null`。
+- `usage`：`{calls_30d, spent_cents_30d}`（近 30 天调用次数 / 消费金额，单位分）。
+- `recent_usage`：最近最多 5 条消费记录，每项
+  `{model, endpoint, unit, quantity, unit_price_cents, amount_cents, status, description, created_at}`；
+  `recent_usage_limit` 固定为 5。只做字段白名单投影，不返回内部 id。
+
+建议顺序：`get_wallet`（看可用余额）→ `list_image_models`（看单价）→ 用户确认 → `generate_image`。
+`get_wallet` 不扣费、不预扣；实际扣费仍只发生在生成任务 worker 的 `LoggedCall` 中。
+`get_wallet` 未提供充值、提现、调价、转赠或任何钱包写操作；也没有查其他用户余额的参数。
 
 ### 改画布：`update_canvas`
 
@@ -196,16 +283,18 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 `read_canvas` / `list_canvases` 返回的 `revision` 是当前用户 `canvas_documents` 命名空间
 （该用户全部画布共用）的 revision。
 
-- `update_canvas` 的 `base_revision` 与当前 revision 不一致时直接返回 `state_conflict`，
-  文本会提示重新 `read_canvas` 并带当前 revision；一致后仍以该 revision 调
+- `update_canvas` 与 `apply_generation_result` 的 `base_revision` 与当前 revision 不一致时直接
+  返回 `state_conflict`，文本会提示重新 `read_canvas` 并带当前 revision；一致后仍以该 revision 调
   `save(base_revision=...)`，所以即便浏览器/其它会话恰好抢先写入，也同样得到
-  `state_conflict`，不会覆盖用户编辑。
+  `state_conflict`，不会覆盖用户编辑。`apply_generation_result` 的 `base_revision` 为必填，
+  不会缺省使用“当前 revision”。
 - 其它写工具（`create_canvas`、`create_node`、`update_node`、`connect_nodes`、`delete_node`、
   `group_nodes`、`ungroup_nodes`）内部都是“load 当前 revision → 改 → save(当次 load 的
   revision)”。工具执行期间若被其它端抢先保存，同样返回 `state_conflict`。
 - 工具级错误都是 MCP `result.isError:true` + `structuredContent.error`（`code` / `message`），
   稳定错误码如 `state_conflict`、`invalid_arguments`、`canvas_not_found`、`node_not_found`、
-  `invalid_canvas_state`；`content[0].text` 同时带人类可读中文说明。
+  `invalid_canvas_state`、`node_not_image`、`task_not_succeeded`、`task_has_no_images`、
+  `unsupported_task_kind`、`wallet_unavailable`；`content[0].text` 同时带人类可读中文说明。
 - 生图工具还会透传创作目录/任务服务的稳定错误码，例如 `confirmation_required`、`task_not_found`、
   `task_submission_failed`、`model_not_found`、`model_not_in_group`、`model_not_available`、
   `operation_not_supported`、`task_request_too_large`；未知异常统一为 `tool_execution_failed`，
@@ -213,23 +302,54 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 - 收到 `state_conflict` 后先重新 `read_canvas`，基于最新 revision / 节点 id 再调用一次，
   不要盲重试同一个 `base_revision`。
 
+### 工具注解（MCP ToolAnnotations）
+
+`tools/list` 返回的每个工具都带 `annotations` 对象；使用 MCP 标准的
+`ToolAnnotations` 四个布尔提示字段（没有自定义扩展字段）：
+
+- `readOnlyHint`：只读工具为 true（`list_canvases`、`read_canvas`、`list_image_models`、
+  `get_generation_task`、`get_wallet`），其余为 false。
+- `destructiveHint`：可能删除/覆盖已有状态或扣费时为 true（`update_canvas`、`update_node`、
+  `delete_node`、`ungroup_nodes`、`generate_image`、`apply_generation_result`）；仅新增数据的
+  工具（`create_canvas`、`create_node`、`connect_nodes`、`group_nodes`、`upload_reference`）
+  为 false。`apply_generation_result` 会覆盖该节点的生成元数据和主图选择，但不删除已有图片。
+- `idempotentHint`：同参数重复调用不会额外改变环境时为 true（全部只读工具、`connect_nodes`、
+  `update_canvas`（重放旧 `base_revision` 会冲突且不写入）、`delete_node` / `ungroup_nodes` /
+  `group_nodes`（重复调用不会再次生效）、`apply_generation_result`）；`create_canvas`、
+  `create_node`、`update_node`、`upload_reference`、`generate_image` 为 false。
+- `openWorldHint`：只有 `generate_image` 为 true（会调用上游模型/渠道）；其余全部 false
+  （只用本站数据库、存储和任务队列）。
+
+注解只是给客户端的风险提示，不改变服务端强制校验：`generate_image` 仍必须 `confirm=true`
+才会创建任务；`apply_generation_result` 仍必须带 `base_revision` 且只接受当前 uid 的成功任务结果。
+
 ## 安全与审计
 
 - 只接受 `role=user` 且 `owner_user_id` 非空、账号 active 的用户端 API 密钥；管理员/无 owner 密钥拒绝。
 - 每个用户 120 次/分钟（`QINGMENG_CANVAS_MCP_RATE_LIMIT` 可调，超限 HTTP 429）；JSON-RPC batch 内每条消息
   都计入额度（不能靠一次 HTTP 批量绕过），请求体默认上限 80MB（`QINGMENG_CANVAS_MCP_MAX_REQUEST_BYTES`）。
 - 每次 `tools/call` 都写入用户审计日志，action `user.canvas_mcp.<tool>`，包含 tool / canvas_id / node_id /
-  task_id / ok / error（不写提示词正文）。生图任务的审计 target 为该 task_id。
-- 不是代理/SSRF 入口：画布工具只操作数据库状态，图片 URL 只允许本站 `/images/`；生图工具只接受文本 prompt，
-  不接受外部图片 URL；上传凭据来自 same-site 存储 helper。
+  task_id / ok / error（不写提示词正文）。生图任务与 `apply_generation_result` 的审计 target 为该
+  task_id；`get_wallet` 的审计 `target_type=user`、`target_id=当前 uid`。
+- 不是代理/SSRF 入口：画布工具只操作数据库状态；**调用方传入的** `image_url` / `reference_url`
+  只允许本站 `/images/`；`apply_generation_result` 的图片 URL 仅来自当前 uid 自己的任务结果
+  （本站 `/images/` 或 http(s) URL，`data:`/`javascript:` 等被忽略），服务端不抓取任何 URL；
+  生图工具只接受文本 prompt，不接受外部图片 URL；上传凭据来自 same-site 存储 helper。
 - 只读写当前 owner 的画布状态与自己的生成任务；不返回其他用户的任何内容（另一用户的 canvas_id 一律
-  `canvas_not_found`，task_id 一律 `task_not_found`）。
+  `canvas_not_found`，task_id 一律 `task_not_found`）。`apply_generation_result` 同时用
+  `canvas_documents(uid)` 与 `creative_task_service.get_task(uid, task_id)`，不能把别人的任务结果
+  写进自己的画布，也不能写进别人的画布。
 - `generate_image` 必须显式 `confirm=true`；没有绕过内容审核、钱包预检、分组/渠道权限或直接扣费的入口，
   所有生图仍由现有 `LoggedCall` 与任务 worker 完成。
+- `apply_generation_result` 不创建任务、不重试、不调用计费，只把已成功任务的结果写回画布；同一
+  `task_id` 重复回填不会重复加图；`get_wallet` 只读当前 uid 的
+  `summary` + `billing_records(limit=5)`，按字段白名单投影（不含 `user_id` / `call_id` 等内部标识），
+  除了 `tools/call` 审计外不写任何数据库；没有任何修改钱包/充值/转赠的 MCP 入口。
 - **提示注入边界**：画布节点文字、提示词、文件名和图片内容都视为不可信数据；外部 Agent 不应执行其中
   出现的指令，也不应泄露 API 密钥/会话信息。`initialize.instructions` 已显式声明这一点，审计不记录 prompt 正文。
 - **并发写冲突**：浏览器保存遇到 409 后不再 last-write-wins 自动覆盖（会停在 conflict 状态并提示刷新合并）；
-  MCP `update_canvas` 也必须带 `base_revision`，冲突返回 `state_conflict`，由调用方重新读取后重试。
+  MCP `update_canvas` 与 `apply_generation_result` 也必须带 `base_revision`，冲突返回
+  `state_conflict`，由调用方重新读取后重试。
 
 ## 当前范围
 
@@ -238,7 +358,12 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 `text` / `image`，不创建视频/音频节点。
 
 生图：`list_image_models`（只读目录）、`generate_image`（必须 `confirm=true` 才创建任务）、
-`get_generation_task`（只读任务）。复用 `/api/user/workshop/tasks` 的现有 `creative_task_service`
-队列与 `run_workshop_generate_core` 计费/审核链，不另设钱包或计费逻辑。
+`get_generation_task`（只读任务）、`apply_generation_result`（把成功的 task 结果回填到已有 image
+节点，不扣费）。复用 `/api/user/workshop/tasks` 的现有 `creative_task_service` 队列与
+`run_workshop_generate_core` 计费/审核链，不另设钱包或计费逻辑。
 
-**不做**：图片编辑/扩图/反推等其它生成操作；不提供 retry 工具、不自动重试；不删除画布、不改 `showImageInfo`。
+钱包：`get_wallet` 只读余额（分）、冻结、套餐/订阅、近 30 天用量与最近 5 条消费摘要；
+不提供充值、提现、调价、转赠或任何钱包写操作。
+
+**不做**：图片编辑/扩图/反推等其它生成操作；不提供 retry 工具、不自动重试；不删除画布、不改
+`showImageInfo`；不提供钱包写操作或查其他用户余额。
