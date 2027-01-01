@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-genboxexpand">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="图像工坊 · 扩图" title="图像工坊 · 扩图">
       <template #actions>
         <RouterLink to="/genbox" class="up-btn"><UiIcon name="arrow-left" :size="15" />多模型对比</RouterLink>
@@ -67,27 +68,37 @@
         <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <div class="up-genboxexpand__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费。</span>
-          <button type="button" class="up-btn up-btn--primary" :disabled="running || fitCropBusy || !expandedFile || !modelAvailable" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || fitCropBusy || !expandedFileReady || !modelAvailable" @click="generate"><UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在扩图…' : '生成扩图' }}</button>
         </div>
         <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
       </section>
 
       <section class="up-card up-genboxexpand__preview">
         <div class="up-sectionhead"><div><p class="up-kicker">OUTPAINT CANVAS</p><h2>扩展预览</h2></div></div>
-        <div v-if="!previewUrl" class="up-genboxexpand__empty"><UiIcon name="image" :size="28" /><span>选好底图、方向和幅度后，这里会出现带扩展区域的画布。</span></div>
+        <div v-if="!previewReady" class="up-genboxexpand__empty"><UiIcon name="image" :size="28" /><span>选好底图、方向和幅度后，这里会出现带扩展区域的画布。</span></div>
         <template v-else>
           <div class="up-genboxexpand__canvas" :class="{ 'is-dragging': placementDragging }">
-            <img
-              ref="previewImageRef"
-              :src="previewUrl"
-              alt="扩图画布预览"
-              draggable="false"
+            <div
+              ref="previewStageRef"
+              class="up-genboxexpand__stage"
+              :style="previewStageStyle"
               @pointerdown="startSourcePlacementDrag"
               @pointermove="onSourcePlacementMove"
               @pointerup="endSourcePlacementDrag"
               @pointercancel="endSourcePlacementDrag"
+              @lostpointercapture="endSourcePlacementDrag"
               @dragstart.prevent
-            />
+            >
+              <canvas ref="backdropPreviewRef" class="up-genboxexpand__backdrop" aria-hidden="true"></canvas>
+              <img
+                class="up-genboxexpand__source"
+                :src="sourcePreview"
+                alt="扩图画布预览"
+                :style="sourceOverlayStyle"
+                draggable="false"
+                @dragstart.prevent
+              />
+            </div>
           </div>
           <div class="up-genboxexpand__placement">
             <label>原图缩放
@@ -146,14 +157,18 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import PageHead from '../components/PageHead.vue'
 import ToneBadge from '../components/ToneBadge.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { describeImageDropResult } from '../composables/imageDrop'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
+import { placementOverlayStyle, previewStageStyle as expandPreviewStageBox } from '../composables/genboxExpandPreview'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { priceText } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
@@ -188,8 +203,10 @@ const sourceHeight = ref(0)
 const sourceCenter = ref({ x: 0, y: 0 })
 const sourceZoom = ref(1)
 const placementDragging = ref(false)
-const previewImageRef = ref<HTMLImageElement | null>(null)
-const previewUrl = ref('')
+const previewStageRef = ref<HTMLDivElement | null>(null)
+const backdropPreviewRef = ref<HTMLCanvasElement | null>(null)
+const sourceReady = ref(false)
+const committedKey = ref('')
 const expandedFile = ref<File | null>(null)
 const expandedWidth = ref(0)
 const expandedHeight = ref(0)
@@ -197,10 +214,19 @@ const resultUrl = ref('')
 const running = ref(false)
 const error = ref('')
 let sourceObjectUrl = ''
-let previewObjectUrl = ''
 let placementDrag: { pointerId: number; startX: number; startY: number; originX: number; originY: number; scaleX: number; scaleY: number } | null = null
-let previewRun = 0
-let previewRaf = 0
+interface BackdropBase {
+  url: string
+  width: number
+  height: number
+  canvas: HTMLCanvasElement
+}
+let commitRun = 0
+let commitTimer: number | null = null
+let sourceApplyRun = 0
+let sourceImage: HTMLImageElement | null = null
+let sourceImageUrl = ''
+let backdropBase: BackdropBase | null = null
 const {
   items: imageModels,
   loading: imageModelsLoading,
@@ -289,6 +315,15 @@ const sourceCropped = computed(() => {
   const placement = sourcePlacementRect.value
   return placement.x < 0 || placement.y < 0 || placement.x + placement.width > targetSize.value.width || placement.y + placement.height > targetSize.value.height
 })
+function placementKey(): string {
+  const target = targetSize.value
+  const rect = sourcePlacementRect.value
+  return `${sourcePreview.value}|${target.width}x${target.height}|${rect.x},${rect.y},${rect.width},${rect.height}`
+}
+const previewReady = computed(() => sourceReady.value && !!sourcePreview.value)
+const sourceOverlayStyle = computed(() => placementOverlayStyle(sourcePlacementRect.value, targetSize.value))
+const previewStageStyle = computed(() => expandPreviewStageBox(targetSize.value))
+const expandedFileReady = computed(() => !!expandedFile.value && committedKey.value === placementKey())
 
 function resetSourceTransform(): void {
   const target = targetSize.value
@@ -599,90 +634,144 @@ const saveBlocked = computed(() => {
   return status === 'checking' || status === 'failed'
 })
 
-function drawExpanded(source: HTMLImageElement): Promise<{ file: File; url: string } | null> {
-  const { width, height } = targetSize.value
-  if (!width || !height) return Promise.resolve(null)
+function ensureBackdropBase(image: HTMLImageElement, target: PixelSize): HTMLCanvasElement | null {
+  if (!target.width || !target.height) return null
+  if (backdropBase && backdropBase.url === sourcePreview.value && backdropBase.width === target.width && backdropBase.height === target.height) {
+    return backdropBase.canvas
+  }
   const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
+  canvas.width = target.width
+  canvas.height = target.height
   const ctx = canvas.getContext('2d')
-  if (!ctx) return Promise.resolve(null)
+  if (!ctx) return null
   // A soft background fills the new area so the edit model sees context
-  // instead of a stark white border.
+  // instead of a stark white border. It depends only on source + target size,
+  // so pointer moves never repeat this blur.
   ctx.save()
   ctx.filter = 'blur(24px)'
-  const cover = Math.max(width / source.naturalWidth, height / source.naturalHeight)
-  ctx.drawImage(source, (width - source.naturalWidth * cover) / 2, (height - source.naturalHeight * cover) / 2, source.naturalWidth * cover, source.naturalHeight * cover)
+  const cover = Math.max(target.width / image.naturalWidth, target.height / image.naturalHeight)
+  ctx.drawImage(image, (target.width - image.naturalWidth * cover) / 2, (target.height - image.naturalHeight * cover) / 2, image.naturalWidth * cover, image.naturalHeight * cover)
   ctx.restore()
   ctx.fillStyle = 'rgba(250, 245, 235, 0.16)'
-  ctx.fillRect(0, 0, width, height)
-  const placement = sourcePlacementRect.value
+  ctx.fillRect(0, 0, target.width, target.height)
+  if (backdropBase) {
+    backdropBase.canvas.width = 0
+    backdropBase.canvas.height = 0
+  }
+  backdropBase = { url: sourcePreview.value, width: target.width, height: target.height, canvas }
+  return canvas
+}
+
+function renderPreviewBackdrop(): void {
+  const canvas = backdropPreviewRef.value
+  const image = sourceImage
+  if (!canvas || !image || sourceImageUrl !== sourcePreview.value) return
+  const base = ensureBackdropBase(image, targetSize.value)
+  if (!base) return
+  if (canvas.width !== base.width) canvas.width = base.width
+  if (canvas.height !== base.height) canvas.height = base.height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  ctx.clearRect(0, 0, canvas.width, canvas.height)
+  ctx.drawImage(base, 0, 0)
+}
+
+function drawExpanded(source: HTMLImageElement, target: PixelSize, placement: PixelRect): Promise<File | null> {
+  if (!target.width || !target.height) return Promise.resolve(null)
+  const base = ensureBackdropBase(source, target)
+  if (!base) return Promise.resolve(null)
+  const canvas = document.createElement('canvas')
+  canvas.width = target.width
+  canvas.height = target.height
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return Promise.resolve(null)
+  ctx.drawImage(base, 0, 0)
   ctx.drawImage(source, placement.x, placement.y, placement.width, placement.height)
   return new Promise((resolve) => {
     canvas.toBlob((blob) => {
-      if (!blob) { resolve(null); return }
-      resolve({ file: new File([blob], 'genbox-expand-canvas.png', { type: 'image/png' }), url: URL.createObjectURL(blob) })
+      resolve(blob ? new File([blob], 'genbox-expand-canvas.png', { type: 'image/png' }) : null)
     }, 'image/png')
   })
 }
 
-async function refreshExpanded(): Promise<boolean> {
-  if (!sourcePreview.value) return false
-  const token = ++previewRun
-  const image = new Image()
-  image.src = sourcePreview.value
-  try { await image.decode() } catch { return false }
-  if (token !== previewRun) return false
-  const built = await drawExpanded(image)
-  if (!built) return false
-  if (token !== previewRun) { URL.revokeObjectURL(built.url); return false }
-  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
-  previewObjectUrl = built.url
-  previewUrl.value = built.url
-  expandedFile.value = built.file
-  expandedWidth.value = targetSize.value.width
-  expandedHeight.value = targetSize.value.height
-  resultUrl.value = ''
-  resultExpectation.value = null
-  invalidateResultCheck()
-  return true
+function cancelScheduledCommit(): void {
+  if (commitTimer !== null) {
+    window.clearTimeout(commitTimer)
+    commitTimer = null
+  }
 }
 
-function scheduleRefreshExpanded(): void {
-  if (previewRaf) return
-  previewRaf = window.requestAnimationFrame(() => {
-    previewRaf = 0
+function scheduleExpandedCommit(delay = 140): void {
+  cancelScheduledCommit()
+  commitTimer = window.setTimeout(() => {
+    commitTimer = null
     void refreshExpanded()
-  })
+  }, Math.max(0, delay))
+}
+
+/**
+ * Builds the final PNG (blurred base + source at its placement) and keeps it
+ * as the upload file. This is the only place that decodes/toBlob's during a
+ * drag gesture, and it runs on pointerup / debounced parameter changes rather
+ * than on every pointermove.
+ */
+async function refreshExpanded(): Promise<boolean> {
+  cancelScheduledCommit()
+  if (!sourcePreview.value) return false
+  const token = ++commitRun
+  let image = sourceImage
+  if (!image || sourceImageUrl !== sourcePreview.value) {
+    const loaded = new Image()
+    loaded.src = sourcePreview.value
+    try { await loaded.decode() } catch { return false }
+    if (token !== commitRun) return false
+    image = loaded
+    sourceImage = loaded
+    sourceImageUrl = sourcePreview.value
+  }
+  await nextTick()
+  if (token !== commitRun) return false
+  renderPreviewBackdrop()
+  const key = placementKey()
+  if (expandedFile.value && committedKey.value === key) return true
+  const target = { width: targetSize.value.width, height: targetSize.value.height }
+  const placement = { ...sourcePlacementRect.value }
+  const file = await drawExpanded(image, target, placement)
+  if (!file || token !== commitRun || placementKey() !== key) return false
+  expandedFile.value = file
+  expandedWidth.value = target.width
+  expandedHeight.value = target.height
+  if (committedKey.value !== key) {
+    resultUrl.value = ''
+    resultExpectation.value = null
+    invalidateResultCheck()
+  }
+  committedKey.value = key
+  return true
 }
 
 function onSourceZoomInput(event: Event): void {
   const value = Number((event.target as HTMLInputElement).value) / 100
   sourceZoom.value = Math.min(3, Math.max(.5, Number.isFinite(value) ? value : 1))
-  scheduleRefreshExpanded()
+  scheduleExpandedCommit()
 }
 
 function startSourcePlacementDrag(event: PointerEvent): void {
   if (event.pointerType === 'mouse' && event.button !== 0) return
-  const image = previewImageRef.value
+  const stage = previewStageRef.value
   const target = targetSize.value
-  if (!image || !sourceWidth.value || !sourceHeight.value || !target.width || !target.height) return
-  const rect = image.getBoundingClientRect()
+  if (!stage || !sourceWidth.value || !sourceHeight.value || !target.width || !target.height) return
+  const rect = stage.getBoundingClientRect()
   if (rect.width <= 0 || rect.height <= 0) return
-  // The <img> uses object-fit: contain, so the element box can be wider or
-  // taller than the rendered picture. Map pointer deltas through the actual
-  // painted content rectangle, not the padded element box.
-  const aspect = sourceWidth.value / sourceHeight.value
-  const contentWidth = rect.width / rect.height > aspect ? rect.height * aspect : rect.width
-  const contentHeight = rect.width / rect.height > aspect ? rect.height : rect.width / aspect
+  cancelScheduledCommit()
   placementDrag = {
     pointerId: event.pointerId,
     startX: event.clientX,
     startY: event.clientY,
     originX: sourceCenter.value.x,
     originY: sourceCenter.value.y,
-    scaleX: target.width / contentWidth,
-    scaleY: target.height / contentHeight,
+    scaleX: target.width / rect.width,
+    scaleY: target.height / rect.height,
   }
   placementDragging.value = true
   event.preventDefault()
@@ -693,38 +782,51 @@ function onSourcePlacementMove(event: PointerEvent): void {
   const drag = placementDrag
   const target = targetSize.value
   if (!drag || drag.pointerId !== event.pointerId) return
+  // Fast path: the source is a CSS-positioned overlay, so a pointer move only
+  // updates reactive centre coordinates; all heavy work stays on commit.
   sourceCenter.value = {
     x: Math.min(target.width, Math.max(0, drag.originX + (event.clientX - drag.startX) * drag.scaleX)),
     y: Math.min(target.height, Math.max(0, drag.originY + (event.clientY - drag.startY) * drag.scaleY)),
   }
-  scheduleRefreshExpanded()
 }
 
 function endSourcePlacementDrag(event: PointerEvent): void {
   if (!placementDrag || placementDrag.pointerId !== event.pointerId) return
   placementDrag = null
   placementDragging.value = false
-  if (previewRaf) {
-    window.cancelAnimationFrame(previewRaf)
-    previewRaf = 0
-    void refreshExpanded()
-  }
+  // Commit the final PNG once, after the drag has finished.
+  void refreshExpanded()
 }
 
 async function applySourceFile(file: File): Promise<void> {
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
-  if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
-  sourceObjectUrl = URL.createObjectURL(file)
-  sourceFile.value = file
-  sourcePreview.value = sourceObjectUrl
-  sourceName.value = file.name
-  error.value = ''
+  const token = ++sourceApplyRun
+  const nextUrl = URL.createObjectURL(file)
   const image = new Image()
-  image.src = sourceObjectUrl
-  try { await image.decode() } catch { return }
+  image.src = nextUrl
+  try { await image.decode() } catch {
+    URL.revokeObjectURL(nextUrl)
+    if (token === sourceApplyRun) error.value = '无法解析这张图片，请换一张图片'
+    return
+  }
+  if (token !== sourceApplyRun) { URL.revokeObjectURL(nextUrl); return }
+  if (!image.naturalWidth || !image.naturalHeight) {
+    URL.revokeObjectURL(nextUrl)
+    error.value = '无法解析这张图片，请换一张图片'
+    return
+  }
+  if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
+  sourceObjectUrl = nextUrl
+  sourceImage = image
+  sourceImageUrl = nextUrl
+  sourceFile.value = file
+  sourcePreview.value = nextUrl
+  sourceName.value = file.name
   sourceWidth.value = image.naturalWidth
   sourceHeight.value = image.naturalHeight
+  sourceReady.value = true
+  error.value = ''
   resetSourceTransform()
   await refreshExpanded()
 }
@@ -735,6 +837,23 @@ async function pickFile(event: Event): Promise<void> {
   if (!file) return
   await applySourceFile(file)
 }
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => !running.value && !fitCropBusy.value,
+  onFiles: async (files) => {
+    const file = files[0]
+    if (file) await applySourceFile(file)
+  },
+  onRejected: (result) => {
+    error.value = describeImageDropResult(result)
+  },
+  onBusy: () => {
+    error.value = '正在处理当前图片，请稍后再拖入新的底图'
+  },
+  onError: () => {
+    error.value = '载入底图失败，请重试'
+  },
+})
 async function loadSourceFromRoute(): Promise<void> {
   const raw = String(route.query.from || '').trim()
   if (!raw) return
@@ -762,19 +881,13 @@ async function generate(): Promise<void> {
   running.value = true
   error.value = ''
   try {
-    // Palette/zoom/drag changes use a rAF + async decode + toBlob pipeline.
-    // Flush it before snapshotting the geometry so the file we submit and the
-    // expectation used for the centre check are from the same placement.
-    let flushed = false
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (previewRaf) {
-        window.cancelAnimationFrame(previewRaf)
-        previewRaf = 0
-      }
-      flushed = await refreshExpanded()
-      if (flushed) break
-    }
-    if (!flushed || !expandedFile.value) throw new Error('扩图画布还没准备好，请稍后重试')
+    // The preview follows pointer moves live; the upload file is committed on
+    // pointerup / debounced zoom changes. Flush here as well so the file and
+    // the expectation below always describe the placement currently on screen.
+    cancelScheduledCommit()
+    const flushed = await refreshExpanded()
+    const file = expandedFile.value
+    if (!flushed || !file || committedKey.value !== placementKey()) throw new Error('扩图画布还没准备好，请稍后重试')
     // The request can outlive a direction/percent change, so remember the exact
     // geometry the result must satisfy (and the source that was sent) up front.
     const expectation: ExpandExpectation = {
@@ -794,7 +907,7 @@ async function generate(): Promise<void> {
     if (expandMode.value === 'preset') form.append('size', `${targetSize.value.width}x${targetSize.value.height}`)
     form.append('quality', quality.value)
     form.append('response_format', 'url')
-    form.append('images', expandedFile.value, expandedFile.value.name)
+    form.append('images', file, file.name)
     const result = await workshopApi.edit(form)
     const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
@@ -817,10 +930,16 @@ function saveResult(force = false): void {
 
 onBeforeUnmount(() => {
   validationRun += 1
-  previewRun += 1
-  if (previewRaf) window.cancelAnimationFrame(previewRaf)
+  commitRun += 1
+  sourceApplyRun += 1
+  cancelScheduledCommit()
+  if (backdropBase) {
+    backdropBase.canvas.width = 0
+    backdropBase.canvas.height = 0
+    backdropBase = null
+  }
+  sourceImage = null
   if (sourceObjectUrl) URL.revokeObjectURL(sourceObjectUrl)
-  if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl)
 })
 </script>
 
@@ -850,9 +969,12 @@ onBeforeUnmount(() => {
 .up-genboxexpand__sizecaps { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / .25); color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.6; }
 .up-genboxexpand__sizecaps .up-icon { flex: none; margin-top: 2px; }
 .up-genboxexpand__sizecaps.is-outside { border-color: hsl(var(--tone-warning-border) / .55); background: hsl(var(--tone-warning-bg)); color: hsl(var(--tone-warning-foreground)); }
-.up-genboxexpand__canvas { border: 1px solid hsl(var(--border)); border-radius: 8px; overflow: hidden; background: hsl(var(--muted)); }
-.up-genboxexpand__canvas img { width: 100%; max-height: 600px; object-fit: contain; display: block; cursor: grab; touch-action: none; user-select: none; }
-.up-genboxexpand__canvas.is-dragging img { cursor: grabbing; }
+.up-genboxexpand__canvas { display: flex; justify-content: center; border: 1px solid hsl(var(--border)); border-radius: 8px; overflow: hidden; background: hsl(var(--muted)); }
+.up-genboxexpand__stage { position: relative; flex: none; overflow: hidden; background: hsl(var(--muted)); line-height: 0; cursor: grab; touch-action: none; user-select: none; }
+.up-genboxexpand__canvas.is-dragging .up-genboxexpand__stage { cursor: grabbing; }
+.up-genboxexpand__backdrop { position: absolute; inset: 0; display: block; width: 100%; height: 100%; pointer-events: none; }
+.up-genboxexpand__source { position: absolute; display: block; max-width: none; pointer-events: none; user-select: none; -webkit-user-drag: none; }
+.up-genboxexpand__stage > .up-genboxexpand__source { min-height: 0; border: 0; border-radius: 0; background: transparent; overflow: visible; align-items: normal; justify-content: normal; }
 .up-genboxexpand__placement { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .up-genboxexpand__placement label { display: flex; align-items: center; gap: 6px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-genboxexpand__placement input[type="range"] { width: 120px; accent-color: hsl(var(--primary)); }

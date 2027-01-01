@@ -186,6 +186,7 @@ import {
   normalizeImageAngleParams,
 } from '../../canvas/angle'
 import type { CanvasAngleResult, ImageAngleParams } from '../../canvas/angle'
+import { captureDialogFocusReturn } from '../../canvas/dialogFocusReturn'
 import type { CreativeCatalogItem } from '../../types'
 
 const props = defineProps<{
@@ -197,6 +198,11 @@ const emit = defineEmits<{
   (event: 'close'): void
   (event: 'apply', payload: CanvasAngleResult): void
 }>()
+
+// QA256 P2-1: the parent unmounts this wrapper with v-if, so AppDialog never
+// sees open go true -> false; capture the trigger now and hand focus back on
+// unmount. No lifecycle / request behaviour changes.
+const focusReturn = captureDialogFocusReturn()
 
 const params = ref<ImageAngleParams>({ ...CANVAS_ANGLE_DEFAULTS })
 const model = ref('')
@@ -385,6 +391,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   submitRun += 1
+  focusReturn.restore()
 })
 </script>
 

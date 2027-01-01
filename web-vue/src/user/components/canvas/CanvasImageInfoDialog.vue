@@ -83,6 +83,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppDialog from '../AppDialog.vue'
 import { formatDateTime } from '../../format'
 import { toastError } from '../../toast'
+import { captureDialogFocusReturn } from '../../canvas/dialogFocusReturn'
 import type { CanvasImageResult, CanvasNodeData } from '../../canvas/types'
 
 const props = defineProps<{
@@ -91,6 +92,10 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{ (event: 'close'): void }>()
+
+// QA256 P2-1: Focus restoration for the v-if + open=true wrapper (see
+// canvas/dialogFocusReturn.ts). Captured before AppDialog focuses its panel.
+const focusReturn = captureDialogFocusReturn()
 
 const images = computed<CanvasImageResult[]>(() => (props.node.metadata.images || []).filter(
   (image): image is CanvasImageResult => !!image && typeof image.url === 'string' && image.url.length > 0,
@@ -177,6 +182,7 @@ async function copyText(value: string, key: string): Promise<void> {
 
 onBeforeUnmount(() => {
   if (copyTimer !== null) window.clearTimeout(copyTimer)
+  focusReturn.restore()
 })
 </script>
 

@@ -68,7 +68,7 @@ assert.ok(view.includes('klongPromptActiveFilters(filterState.value)'), 'active 
 assert.ok(view.includes('function clearFilters(): void'), 'filters can be cleared')
 assert.ok(view.includes('function removeFilter(kind: KlongPromptFilterKind): void'), 'single filter chips can be removed')
 assert.ok(view.includes('favoritesOnly.value = false'), 'clearing resets 只看收藏')
-assert.ok(view.includes('watch([query, tagFilter, favoritesOnly]'), 'a filter change resets the visible page limit')
+assert.ok(view.includes('watch([query, categoryFilter, sourceFilter, tagFilter, favoritesOnly]'), 'a filter change (including category/source) resets the visible page limit')
 assert.ok(view.includes('limit += 24'), 'load-more still appends the next page')
 assert.ok(view.includes('还没有收藏'), 'empty state for no favorites')
 assert.ok(view.includes('没有符合当前筛选的收藏'), 'empty state for favorites with no match')
@@ -88,7 +88,40 @@ assert.ok(view.includes('router.push(\'/canvas\')'), '带入画布 still navigat
 assert.ok(view.includes('v-model="query"'), 'search input still exists')
 assert.ok(view.includes('@click="tagFilter = tag"'), 'tag filter still exists')
 
+// Category / source facets: options come from the loaded rows, controls stay
+// hidden when the payload carries no such values, and both join the AND chain.
+assert.ok(view.includes('klongPromptCategoryOptions(items.value)'), 'category options are derived from loaded items')
+assert.ok(view.includes('klongPromptSourceOptions(items.value)'), 'source options are derived from loaded items')
+assert.ok(view.includes('v-if="categoryOptions.length"'), 'category control hides when no loaded item has a category')
+assert.ok(view.includes('v-if="sourceOptions.length"'), 'source control hides when no loaded item has a source')
+assert.ok(view.includes('v-model="categoryFilter"'), 'category select binds the active category filter')
+assert.ok(view.includes('v-model="sourceFilter"'), 'source select binds the active source filter')
+assert.ok(view.includes('aria-label="按分类筛选提示词"'), 'category select exposes an aria-label')
+assert.ok(view.includes('aria-label="按来源筛选提示词"'), 'source select exposes an aria-label')
+assert.ok(view.includes('<option value="">全部分类</option>'), 'category select offers an explicit all-categories value')
+assert.ok(view.includes('<option value="">全部来源</option>'), 'source select offers an explicit all-sources value')
+assert.ok(view.includes('v-for="option in categoryOptions"'), 'category options render dynamically (no hardcoded list)')
+assert.ok(view.includes('v-for="option in sourceOptions"'), 'source options render dynamically (no hardcoded list)')
+assert.ok(view.includes('category: categoryFilter.value'), 'filter state includes the selected category')
+assert.ok(view.includes('source: sourceFilter.value'), 'filter state includes the selected source')
+assert.ok(view.includes('filtered = computed(() => items.value.filter((item) => klongPromptMatchesFilters(item, filterState.value)))'), 'counts and page slicing still read the single AND-filtered list')
+assert.ok(view.includes("kind === 'category'") && view.includes("kind === 'source'"), 'category/source active-filter pills are removable')
+assert.ok(view.includes('categoryFilter.value = \'\'') && view.includes('sourceFilter.value = \'\''), 'clearing resets category and source')
+
+function functionBody(source, signature) {
+  const start = source.indexOf(signature)
+  assert.ok(start >= 0, `found ${signature}`)
+  const end = source.indexOf('\n}', start)
+  assert.ok(end > start, `closed ${signature}`)
+  return source.slice(start, end)
+}
+const clearBody = functionBody(view, 'function clearFilters(): void {')
+assert.ok(clearBody.includes("query.value = ''") && clearBody.includes("tagFilter.value = ''"), 'clearFilters still resets search and tag')
+assert.ok(clearBody.includes('favoritesOnly.value = false'), 'clearFilters still resets 只看收藏')
+assert.ok(!clearBody.includes('favoriteIds') && !clearBody.includes('toggleFavorite'), 'clearFilters never clears stored favorites')
+
 console.log('PASS favorite controls expose aria-pressed/aria-label in card and filter toggle')
 console.log('PASS uid ownership, AND filtering, clear/empty states and existing card actions are wired')
+console.log('PASS category/source facets derive options from loaded rows, hide when absent and join the AND chain')
 
 console.log('\nKlong prompt gallery SFC compile checks passed')

@@ -319,14 +319,29 @@ export function parseCanvasCutoutHandoff(
 export const CANVAS_MASK_INSTRUCTION = '已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。'
 
 /**
+ * Added after the legacy instruction (which is kept verbatim so existing
+ * prompts / Klong behaviour stay recognisable). The local alpha-lock composite
+ * in maskComposite.ts is the hard guarantee; this stronger wording is the
+ * first line of defence that makes the model itself respect the painted area.
+ */
+export const CANVAS_MASK_STRICT_INSTRUCTION = [
+  '严格锁区要求（必须遵守）：',
+  '1. 只有蒙版中完全透明（alpha=0）的区域是唯一允许重绘的区域；白色不透明（alpha=255）的区域必须严格原样保留，不得改动任何像素。',
+  '2. 半透明羽化区域只做自然过渡融合，不得把修改扩散到透明区域之外。',
+  '3. 不要改变未涂抹区域的主体、构图、文字、光影、颜色、材质、透视或细节；不要重绘、重排、裁剪或扩展整张图。',
+  '4. 透明区域之外一律沿用原图像素；只按上面的修改要求改动透明区域内部。',
+].join('\n')
+
+/**
  * The prompt shown in the panel stays untouched; only the submitted copy gets
- * the "repaint the transparent mask area only" instruction appended. An empty
- * prompt returns '' so callers keep their existing "请先输入提示词" validation.
+ * the "repaint the transparent mask area only" instruction (plus the strict
+ * anchor above) appended. An empty prompt returns '' so callers keep their
+ * existing "请先输入提示词" validation. The user's own prompt is never rewritten.
  */
 export function canvasMaskPrompt(prompt: string): string {
   const text = String(prompt ?? '').trim()
   if (!text) return ''
-  return `${text}\n\n${CANVAS_MASK_INSTRUCTION}`
+  return `${text}\n\n${CANVAS_MASK_INSTRUCTION}\n${CANVAS_MASK_STRICT_INSTRUCTION}`
 }
 
 export interface CanvasMaskSource {

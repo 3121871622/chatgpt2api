@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-genboxedit">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="图像工坊 · 精准改图" title="图像工坊 · 精准改图">
       <template #actions>
         <RouterLink to="/genbox/library" class="up-btn">媒体库</RouterLink>
@@ -300,6 +301,7 @@ import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import GenBoxCropDialog from '../components/genbox/GenBoxCropDialog.vue'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import GenBoxTransformDialog from '../components/genbox/GenBoxTransformDialog.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import {
   GENBOX_ERASE_DEFAULT_PROMPT,
   GENBOX_ERASE_MAX_SOURCE_BYTES,
@@ -313,8 +315,10 @@ import type { LocalImageEditResult } from '../components/genbox/genboxImageOps'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
+import { describeImageDropResult } from '../composables/imageDrop'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
 import { GENBOX_EDIT_ACTIVE_KEY, GENBOX_EDIT_VERSIONS_KEY, readCreativeItem, writeCreativeItem } from '../creativeStorage'
 import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
@@ -689,11 +693,7 @@ function handleHistoryKeydown(event: KeyboardEvent): void {
   else void redoHistory()
 }
 
-function pickFile(event: Event): void {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
+function applySourceFile(file: File): void {
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '图片不能超过 50MB'; return }
   const objectUrl = URL.createObjectURL(file)
@@ -703,6 +703,35 @@ function pickFile(event: Event): void {
   initHistory()
   error.value = ''
 }
+function pickFile(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  applySourceFile(file)
+}
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => !running.value
+    && !eraseBusy.value
+    && !eraseLoading.value
+    && !eraseOpen.value
+    && !cropOpen.value
+    && !transformOpen.value,
+  onFiles: (files) => {
+    const file = files[0]
+    if (file) applySourceFile(file)
+  },
+  onRejected: (result) => {
+    error.value = describeImageDropResult(result)
+  },
+  onBusy: () => {
+    error.value = '正在处理当前底图，请稍后再拖入新的底图'
+  },
+  onError: () => {
+    error.value = '载入底图失败，请重试'
+  },
+})
 function useAsSource(url: string, name = '来自上一个改图结果', focusPrompt = true): void {
   setSourceOrigin({ file: null, url, preview: url, objectUrl: '', name })
   prompt.value = ''

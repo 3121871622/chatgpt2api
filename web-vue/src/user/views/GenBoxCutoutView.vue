@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-genboxcutout">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="图像工坊 · 抠图" title="图像工坊 · 抠图">
       <template #actions>
         <RouterLink v-if="returnToCanvas" :to="returnRoute" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回画布</RouterLink>
@@ -68,11 +69,14 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { CANVAS_CUTOUT_HANDOFF_KEY } from '../canvas/imageTools'
 import type { CanvasCutoutHandoff } from '../canvas/imageTools'
+import { describeImageDropResult } from '../composables/imageDrop'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
 
 const MAX_SIDE = 1024
 const tolerance = ref(30)
@@ -115,6 +119,23 @@ function pickFile(event: Event): void {
   if (!file) return
   applySourceFile(file)
 }
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => !processing.value && !inserting.value,
+  onFiles: (files) => {
+    const file = files[0]
+    if (file) applySourceFile(file)
+  },
+  onRejected: (result) => {
+    error.value = describeImageDropResult(result)
+  },
+  onBusy: () => {
+    error.value = inserting.value ? '正在插回画布，请稍后再换图' : '正在本地抠图，请稍后再换图'
+  },
+  onError: () => {
+    error.value = '载入图片失败，请重试'
+  },
+})
 
 /**
  * Deep link from Canvas: `?from=<same-origin image>&return=canvas&canvas=<id>`.

@@ -120,6 +120,7 @@ import { errorMessage, workshopApi } from '../../api'
 import { useCreativeCatalog } from '../../composables/useCreativeCatalog'
 import { priceIsFree, priceText, priceUnitShort } from '../../format'
 import AppDialog from '../AppDialog.vue'
+import { captureDialogFocusReturn } from '../../canvas/dialogFocusReturn'
 import {
   CANVAS_TEXT_CONTENT_MAX,
   CANVAS_TEXT_INSTRUCTION_MAX,
@@ -138,6 +139,10 @@ const emit = defineEmits<{
   (event: 'close'): void
   (event: 'apply', payload: CanvasTextResult): void
 }>()
+
+// QA256 P2-1: Focus restoration for the v-if + open=true wrapper (see
+// canvas/dialogFocusReturn.ts). Captured before AppDialog focuses its panel.
+const focusReturn = captureDialogFocusReturn()
 
 const mode = ref<CanvasTextMode>('generate')
 const instruction = ref(canvasTextInstructionDefault('generate'))
@@ -254,6 +259,7 @@ function apply(action: CanvasTextApplyAction): void {
 onBeforeUnmount(() => {
   disposed = true
   submitRun += 1
+  focusReturn.restore()
 })
 </script>
 

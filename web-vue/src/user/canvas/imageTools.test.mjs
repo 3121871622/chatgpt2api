@@ -255,14 +255,30 @@ test('cutout: malformed or incomplete handoffs are rejected', () => {
 })
 
 // -------------------------------------------------------------- mask repaint
-test('mask: prompt gets the repaint-only instruction appended', () => {
+test('mask: prompt keeps the user prompt + original instruction, then appends the strict lock anchor', () => {
   assert.equal(tools.CANVAS_MASK_INSTRUCTION, '已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。')
   assert.equal(
     tools.canvasMaskPrompt('  把猫换成狗  '),
-    '把猫换成狗\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。',
+    `把猫换成狗\n\n${tools.CANVAS_MASK_INSTRUCTION}\n${tools.CANVAS_MASK_STRICT_INSTRUCTION}`,
   )
+  // The user's own prompt is never rewritten and the legacy instruction is
+  // still sent first, byte-for-byte.
+  const masked = tools.canvasMaskPrompt('  把猫换成狗  ')
+  assert.ok(masked.startsWith('把猫换成狗\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。'), 'original prompt + legacy mask instruction preserved')
+  // Strengthened anchoring: transparent = only repaint area, opaque white =
+  // strictly keep; untouched subject/composition/text/light/colour must not change.
+  for (const phrase of [
+    '完全透明（alpha=0）的区域是唯一允许重绘的区域',
+    '白色不透明（alpha=255）的区域必须严格原样保留',
+    '半透明羽化区域只做自然过渡融合',
+    '不要改变未涂抹区域的主体、构图、文字、光影、颜色',
+    '不要重绘、重排、裁剪或扩展整张图',
+  ]) {
+    assert.ok(tools.CANVAS_MASK_STRICT_INSTRUCTION.includes(phrase), `strict anchor mentions: ${phrase}`)
+  }
   assert.equal(tools.canvasMaskPrompt('   '), '')
   assert.equal(tools.canvasMaskPrompt(null), '')
+  assert.equal(tools.canvasMaskPrompt(''), '')
 })
 test('mask: source match requires the same node, image id and url', () => {
   const mask = { nodeId: 'n1', sourceImageId: 'img-1', sourceUrl: '/images/a.png' }

@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-klongstudio">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="对话画师 · 图片创作台" title="对话画师 · 图片创作台">
       <template #actions>
         <RouterLink to="/klong" class="up-btn"><UiIcon name="arrow-left" :size="15" />对话 Agent</RouterLink>
@@ -175,13 +176,16 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import KlongTabs from '../components/KlongTabs.vue'
 import PageHead from '../components/PageHead.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { copyText } from '../clipboard'
+import { describeImageDropResult } from '../composables/imageDrop'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
@@ -300,16 +304,38 @@ function clearReference(): void {
   referencePreview.value = ''
   referenceName.value = ''
 }
-function pickReference(event: Event): void {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
+function applyReferenceFile(file: File): void {
   if (!file.type.startsWith('image/')) { toastError('请选择图片文件作为参考图'); return }
   if (file.size > 50 * 1024 * 1024) { toastError('参考图不能超过 50MB'); return }
   setReference(file, file.name)
   toastSuccess('已切换为参考图编辑模式，选好图片编辑模型后点「生成」')
 }
+function pickReference(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  applyReferenceFile(file)
+}
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => !generating.value,
+  onFiles: (files) => {
+    const file = files[0]
+    if (file) applyReferenceFile(file)
+  },
+  onRejected: (result) => {
+    const notice = describeImageDropResult(result)
+    if (result.rejected.length) toastError(notice)
+    else toastInfo(notice)
+  },
+  onBusy: () => {
+    toastError('图片正在生成中，请稍后再拖入参考图')
+  },
+  onError: () => {
+    toastError('载入参考图失败，请重试')
+  },
+})
 
 function focusPrompt(scroll = false): void {
   const element = document.getElementById('klong-studio-prompt') as HTMLTextAreaElement | null

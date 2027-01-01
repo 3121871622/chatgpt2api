@@ -106,6 +106,14 @@
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy" title="基于当前主图重新生成新视角，按次计费" @click="openSelectedAngle">多角度</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy || maskOpening" title="涂抹需要重绘的区域，仅支持蒙版的模型可用" @click="openSelectedMaskEditor">{{ maskOpening ? '读取图片…' : '局部重绘' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
+          <button
+            v-if="compareCandidateNode"
+            type="button"
+            class="up-btn up-btn--sm"
+            :disabled="!selectedCompare.available"
+            :title="selectedCompare.message"
+            @click="openSelectedCompare"
+          >前后对比</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="查看当前主图的只读信息" @click="openSelectedImageInfo">图片信息</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
@@ -296,6 +304,7 @@
           <button type="button" class="up-btn up-btn--sm" aria-label="放大" @click="zoomBy(1.18)">＋</button>
           <button type="button" class="up-btn up-btn--sm" :aria-pressed="showMinimap" @click="showMinimap = !showMinimap">小地图</button>
           <button type="button" class="up-btn up-btn--sm" @click="shortcutsOpen = true">快捷键</button>
+          <button type="button" class="up-btn up-btn--sm" title="生成偏好：记住上次成功参数并用于新节点" @click="openGenerationPrefsDialog">偏好</button>
           <button type="button" class="up-btn up-btn--sm" @click="mcpGuideOpen = true">MCP 接入</button>
         </div>
 
@@ -329,6 +338,14 @@
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy" @click="closeContextMenu(); openSelectedAngle()">多角度</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy || maskOpening" @click="closeContextMenu(); openSelectedMaskEditor()">局部重绘</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
+          <button
+            v-if="contextCompareNode"
+            type="button"
+            role="menuitem"
+            :disabled="!contextCompare.available"
+            :title="contextCompare.message"
+            @click="closeContextMenu(); openSelectedCompare()"
+          >前后对比</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedImageInfo()">图片信息</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
@@ -424,7 +441,7 @@
             <img :src="maskPreviewUrl" alt="局部重绘蒙版预览" />
             <div class="up-cwork__maskreadytext">
               <strong>局部重绘蒙版已就绪</strong>
-              <small>已涂抹的区域会重绘，未涂抹区域保留（只使用当前主图与蒙版）；点击下方按钮前不会发起请求或扣费。</small>
+              <small>已涂抹的区域会重绘，本地会锁定未涂抹区域像素（只使用当前主图与蒙版）；点击下方按钮前不会发起请求或扣费。</small>
             </div>
             <button type="button" class="up-btn up-btn--sm" :disabled="genBusy" @click="clearCanvasMask">清除蒙版</button>
           </div>
@@ -534,6 +551,13 @@
       </div>
     </AppDialog>
 
+    <CanvasGenerationPrefsDialog
+      :open="prefsDialogOpen"
+      :prefs="generationPrefs"
+      @close="prefsDialogOpen = false"
+      @update:prefs="saveGenerationPrefs"
+    />
+
     <AppDialog :open="mcpGuideOpen" title="MCP 接入：让外部 Agent 读写画布" eyebrow="CANVAS MCP" width="680px" @close="mcpGuideOpen = false">
       <div class="up-cwork__mcpguide">
         <p>在支持 <strong>Streamable HTTP</strong> 的 MCP 客户端（如 Claude Code / Codex 等）中配置下面的服务器，即可让 Agent 查看画布、添加文本/图片节点、连线、上传参考图，并在用户明确确认后按账号钱包生成图片。</p>
@@ -636,6 +660,11 @@
       :canvas-updated-at="doc?.updatedAt || ''"
       @close="imageInfoOpen = false"
     />
+    <CanvasCompareDialog
+      :open="compareOpen"
+      :node="compareTargetNode"
+      @close="closeCompareDialog"
+    />
     <KlongMaskEditor
       :open="maskEditorOpen"
       :reference-file="maskEditor?.sourceFile || null"
@@ -654,7 +683,9 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
 import CanvasAngleDialog from '../components/canvas/CanvasAngleDialog.vue'
+import CanvasCompareDialog from '../components/canvas/CanvasCompareDialog.vue'
 import CanvasCropDialog from '../components/canvas/CanvasCropDialog.vue'
+import CanvasGenerationPrefsDialog from '../components/canvas/CanvasGenerationPrefsDialog.vue'
 import CanvasImageInfoDialog from '../components/canvas/CanvasImageInfoDialog.vue'
 import CanvasSliceDialog from '../components/canvas/CanvasSliceDialog.vue'
 import CanvasTextDialog from '../components/canvas/CanvasTextDialog.vue'
@@ -697,8 +728,21 @@ import { buildSliceNodes } from '../canvas/slice'
 import type { CanvasSliceResult } from '../canvas/slice'
 import { applyAngleResultToNode, angleSourceProblem } from '../canvas/angle'
 import type { CanvasAngleResult } from '../canvas/angle'
+import { selectCanvasCompare } from '../canvas/compareImages'
+import { buildMaskCompositeAudit } from '../canvas/maskComposite'
+import type { CanvasMaskCompositeAudit } from '../canvas/maskComposite'
+import { compositeMaskedResults } from '../canvas/maskCompositeClient'
 import { applyCanvasTextToNode } from '../canvas/textNode'
 import type { CanvasTextResult } from '../canvas/textNode'
+import {
+  normalizeCanvasGenerationPreferences,
+  preferenceDefaultsForOpen,
+  readCanvasGenerationPreferences,
+  rememberCanvasGenerationSuccess,
+  writeCanvasGenerationPreferences,
+} from '../canvas/generationPreferences'
+import type { CanvasGenerationPreferences } from '../canvas/generationPreferences'
+import { useUserAuthStore } from '../stores/auth'
 import {
   canvasDocuments,
   canvasDocumentsError,
@@ -784,6 +828,7 @@ type ResizeHandle = (typeof RESIZE_HANDLES)[number]
 
 const route = useRoute()
 const router = useRouter()
+const auth = useUserAuthStore()
 const surfaceRef = ref<HTMLDivElement | null>(null)
 const minimapRef = ref<HTMLDivElement | null>(null)
 const doc = ref<CanvasDocument | null>(null)
@@ -792,6 +837,8 @@ const nodeQuery = ref('')
 const sidebarOpen = ref(false)
 const showMinimap = ref(true)
 const shortcutsOpen = ref(false)
+const prefsDialogOpen = ref(false)
+const generationPrefs = ref<CanvasGenerationPreferences>({ useLast: false })
 const mcpGuideOpen = ref(false)
 const mcpCopied = ref('')
 const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
@@ -898,6 +945,8 @@ const angleSourceTitle = ref('')
 const angleTargetNodeId = ref('')
 const imageInfoOpen = ref(false)
 const imageInfoTargetNodeId = ref('')
+const compareOpen = ref(false)
+const compareTargetNodeId = ref('')
 const textDialogOpen = ref(false)
 const textTargetNodeId = ref('')
 const textTargetTitle = ref('')
@@ -923,6 +972,8 @@ let saving = false
 let saveQueued = false
 
 const workspaceId = computed(() => String(route.params.id || ''))
+/** Preferences are per portal user; an empty uid disables read/write. */
+const generationPrefsUid = computed(() => String(auth.user?.id || '').trim())
 const filteredNodes = computed(() => {
   const q = nodeQuery.value.trim().toLowerCase()
   return (doc.value?.nodes || []).filter((node) => !q || `${node.title}\n${node.type}`.toLowerCase().includes(q))
@@ -959,6 +1010,22 @@ const selectedImageDownloadName = computed(() => {
   return `${(node.title || 'canvas-image').replace(/[\\/:*?"<>|]/g, '_')}.${match?.[1] || 'png'}`
 })
 const imageInfoNode = computed(() => doc.value?.nodes.find((node) => node.id === imageInfoTargetNodeId.value) || null)
+const compareTargetNode = computed(() => doc.value?.nodes.find((node) => node.id === compareTargetNodeId.value) || null)
+// 「前后对比」 only reads metadata.images: the button appears for every image
+// node that has at least one image, and is disabled (with an explanatory
+// title / dialog message) when only one image exists or all URLs are the same.
+const compareCandidateNode = computed(() => {
+  const node = selectedActionNode.value
+  if (!node || node.type !== 'image' || !nodeImages(node).length) return null
+  return node
+})
+const selectedCompare = computed(() => selectCanvasCompare(compareCandidateNode.value, absoluteImageUrl))
+const contextCompareNode = computed(() => {
+  const node = contextNode.value
+  if (!node || node.type !== 'image' || !nodeImages(node).length) return null
+  return node
+})
+const contextCompare = computed(() => selectCanvasCompare(contextCompareNode.value, absoluteImageUrl))
 const angleStillMatches = computed(() => {
   if (!angleOpen.value) return true
   const node = selectedActionNode.value
@@ -2384,6 +2451,7 @@ function closeGenerator(): void {
   genLoadingModels.value = false
   angleOpen.value = false
   imageInfoOpen.value = false
+  closeCompareDialog()
   closeCanvasTextDialog()
   resetMaskState()
   resetMentionState()
@@ -2640,6 +2708,31 @@ function applyCanvasTextResult(result: CanvasTextResult): void {
     : '已用 AI 文本替换节点正文，可撤销')
 }
 
+// ---------------------------------------- image tools: before / after compare
+
+/**
+ * 「前后对比」 opens a read-only local dialog for one image node. The view only
+ * records which node is being compared: nothing is written to the document,
+ * no save is scheduled and no API request is made. Opening is refused (with the
+ * helper's reason) when there is only one image or every image URL is the same.
+ */
+function openSelectedCompare(): void {
+  const node = selectedActionNode.value
+  if (!node || node.type !== 'image') return
+  const comparison = selectCanvasCompare(node, absoluteImageUrl)
+  if (!comparison.available) {
+    toastError(comparison.message)
+    return
+  }
+  compareTargetNodeId.value = node.id
+  compareOpen.value = true
+}
+
+function closeCompareDialog(): void {
+  compareOpen.value = false
+  compareTargetNodeId.value = ''
+}
+
 // ------------------------------------------------ image tools: read-only info
 
 function openSelectedImageInfo(): void {
@@ -2843,6 +2936,39 @@ function retryReferenceUrlsForNode(node: CanvasNodeData): string[] {
   if (refs.length) return Array.from(new Set(refs)).slice(0, 10)
   return referenceUrlsForNode(node)
 }
+function refreshGenerationPrefs(): void {
+  generationPrefs.value = readCanvasGenerationPreferences(generationPrefsUid.value)
+}
+function openGenerationPrefsDialog(): void {
+  // Re-read on open so a change made in another tab is reflected.
+  refreshGenerationPrefs()
+  prefsDialogOpen.value = true
+}
+/** Instant save from the prefs dialog; closing/Esc never writes anything. */
+function saveGenerationPrefs(next: CanvasGenerationPreferences): void {
+  const uid = generationPrefsUid.value
+  if (!uid) return
+  const normalized = normalizeCanvasGenerationPreferences(next)
+  if (!writeCanvasGenerationPreferences(normalized, uid)) {
+    toastError('生成偏好保存失败，请检查浏览器存储权限')
+    return
+  }
+  generationPrefs.value = normalized
+}
+/**
+ * Remember the parameters of a successful request as the global "last" value.
+ * The uid is snapshotted when the request starts so a mid-flight account
+ * switch can never write A's paid result into B's bucket.
+ */
+function rememberSuccessfulGeneration(uid: string, params: { model: string; size: string; count: number; quality: string }): void {
+  if (!uid) return
+  // Re-read to preserve a toggle/clear made while the request was in flight;
+  // only `last` is replaced by this success.
+  const current = readCanvasGenerationPreferences(uid)
+  const next = rememberCanvasGenerationSuccess(current, params)
+  if (!writeCanvasGenerationPreferences(next, uid)) return
+  if (uid === generationPrefsUid.value) generationPrefs.value = next
+}
 async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } = {}): Promise<void> {
   const retry = options.retry === true
   const run = ++generatorOpenRun
@@ -2893,14 +3019,25 @@ async function openGenerator(node: CanvasNodeData, options: { retry?: boolean } 
       }
       return
     }
-    const selected = items.find((item) => item.model === node.metadata.model) || items[0]
-    genModel.value = selected.model
-    const capabilities = normalizeModelCapabilities(selected.capabilities)
-    genSize.value = node.metadata.size && capabilities.size_options.some((option) => option.value === node.metadata.size)
-      ? String(node.metadata.size)
-      : capabilities.size_options[0]?.value || ''
-    genCount.value = Math.min(capabilities.max_n, Math.max(1, Number(node.metadata.count) || 1))
-    genQuality.value = String(node.metadata.quality || 'auto')
+    // GN-11: existing node metadata always wins; the remembered preferences
+    // only fill missing fields (a brand-new node has none of the four). The
+    // retry branch above is intentionally untouched.
+    const defaults = preferenceDefaultsForOpen({
+      prefs: readCanvasGenerationPreferences(generationPrefsUid.value),
+      items,
+      nodeMeta: node.metadata,
+    })
+    if (!defaults) {
+      genError.value = creativeCatalogEmptyMessage(genOperation.value)
+      return
+    }
+    applyingGeneratorDefaults = true
+    genModel.value = defaults.model
+    genSize.value = defaults.size
+    genCount.value = defaults.count
+    genQuality.value = defaults.quality
+    await nextTick()
+    applyingGeneratorDefaults = false
   } catch (err) {
     if (run !== generatorOpenRun || generatorNodeId.value !== node.id) return
     genError.value = errorMessage(err, '图像模型目录加载失败')
@@ -2973,6 +3110,8 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
   const requestSize = genSize.value
   const requestQuality = genQuality.value
   const requestCount = genCount.value
+  // The success is remembered in the bucket of the account that paid for it.
+  const requestUid = generationPrefsUid.value
   node.metadata.prompt = visiblePrompt
   node.metadata.model = requestModel
   node.metadata.size = requestSize
@@ -3027,8 +3166,62 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
         quality: requestQuality,
       })
     }
-    const urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    let urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!urls.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    let maskCompositeAudit: CanvasMaskCompositeAudit | undefined
+    if (maskDraft) {
+      // Strict local lock: the mask alpha is the source of truth, never the
+      // model's word. alpha=255 keeps the original pixels, alpha=0 takes the
+      // generated pixels and feathered alpha blends linearly. The paid request
+      // already succeeded, so a failure below must not send it again.
+      const rawResultUrls = [...urls]
+      try {
+        const composed = await compositeMaskedResults({
+          originalFile: maskDraft.sourceFile,
+          maskFile: maskDraft.mask,
+          generatedUrls: rawResultUrls.map(absoluteImageUrl),
+        })
+        const uploadedUrls: string[] = []
+        for (const artifact of composed.artifacts) {
+          const uploadForm = new FormData()
+          uploadForm.append('image', artifact.file, artifact.file.name)
+          const uploaded = await workshopApi.uploadImage(uploadForm)
+          const uploadedUrl = String(uploaded?.url || '').trim()
+          if (!uploadedUrl) throw new Error('合成图上传后没有返回可用地址')
+          uploadedUrls.push(uploadedUrl)
+        }
+        if (!uploadedUrls.length || !composed.artifacts.length) throw new Error('本地锁区合成没有产出可用图片')
+        // The node only ever receives URLs of the locally locked PNGs.
+        urls = uploadedUrls
+        maskCompositeAudit = buildMaskCompositeAudit({
+          at: new Date().toISOString(),
+          sourceImageId: maskDraft.sourceImageId,
+          sourceUrl: maskDraft.sourceUrl,
+          originalWidth: composed.originalWidth,
+          originalHeight: composed.originalHeight,
+          maskWidth: composed.maskWidth,
+          maskHeight: composed.maskHeight,
+          stats: composed.artifacts[0].stats,
+          outputUrls: uploadedUrls,
+        })
+      } catch (compositeError) {
+        // The mask is one-shot per paid attempt: clear the exact draft that was
+        // sent so the existing retry guard cannot resend a paid mask-less edit.
+        if (canvasMask.value === maskDraft) clearCanvasMask()
+        const reason = errorMessage(compositeError, '本地锁区合成失败')
+        node.metadata.maskCompositeFailure = {
+          at: new Date().toISOString(),
+          strictComposite: false,
+          source: 'canvas-mask',
+          sourceImageId: maskDraft.sourceImageId,
+          sourceUrl: maskDraft.sourceUrl,
+          message: reason,
+          rawResultUrls,
+        }
+        delete node.metadata.maskComposite
+        throw new Error(`生成已完成，但本地锁区合成或上传失败（${reason}）；本次结果未写入画布，不会自动重新生成或再次扣费`)
+      }
+    }
     const images = urls.map((url) => ({ id: makeCanvasId('img'), url }))
     if (node.type === 'text') {
       const imageNode = createCanvasNode('image', node.position.x + node.width + 80, node.position.y)
@@ -3069,6 +3262,11 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
       // Mask bytes are one-shot: only a successful result clears them; a
       // failed request keeps both mask + prompt for the retry button.
       if (maskDraft && canvasMask.value === maskDraft) clearCanvasMask()
+      if (maskCompositeAudit) {
+        // Audit trail for troubleshooting: mask area / source / strictness.
+        node.metadata.maskComposite = maskCompositeAudit
+        delete node.metadata.maskCompositeFailure
+      }
       if (isEdit && generatorNodeId.value === node.id) {
         const nextReferences = referenceUrlsForNode(node)
         generatorReferenceUrls.value = nextReferences
@@ -3076,6 +3274,14 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
       }
       toastSuccess(`已生成 ${images.length} 张图片${isEdit ? '，可在缩略图切换' : ''}`)
     }
+    // Only a request that actually returned images reaches this point; the
+    // generate / editByUrl / mask paths all share this single success write.
+    rememberSuccessfulGeneration(requestUid, {
+      model: requestModel,
+      size: requestSize,
+      count: requestCount,
+      quality: requestQuality,
+    })
   } catch (err) {
     const details = errorMessage(err, '生成失败，请稍后重试')
     node.metadata.status = 'error'
@@ -3150,11 +3356,15 @@ watch(
   (id) => {
     if (angleOpen.value && id !== angleTargetNodeId.value) angleOpen.value = false
     if (imageInfoOpen.value && id !== imageInfoTargetNodeId.value) imageInfoOpen.value = false
+    if (compareOpen.value && id !== compareTargetNodeId.value) closeCompareDialog()
     if (textDialogOpen.value && id !== textTargetNodeId.value) closeCanvasTextDialog()
   },
 )
 watch(imageInfoNode, (node) => {
   if (!node && imageInfoOpen.value) imageInfoOpen.value = false
+})
+watch(compareTargetNode, (node) => {
+  if (!node && compareOpen.value) closeCompareDialog()
 })
 watch(angleStillMatches, (ok) => {
   if (!ok && angleOpen.value) angleOpen.value = false
@@ -3407,7 +3617,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || angleOpen.value || imageInfoOpen.value || textDialogOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
+  if (shortcutsOpen.value || prefsDialogOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || angleOpen.value || imageInfoOpen.value || compareOpen.value || textDialogOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -3584,6 +3794,7 @@ async function loadDoc(): Promise<void> {
   sliceOpen.value = false
   angleOpen.value = false
   imageInfoOpen.value = false
+  closeCompareDialog()
   closeCanvasTextDialog()
   cutoutOpening.value = false
   resetMaskState()
@@ -3612,6 +3823,7 @@ function onVisibility(): void {
 function onBeforeUnmount(): void {
   angleOpen.value = false
   imageInfoOpen.value = false
+  closeCompareDialog()
   closeCanvasTextDialog()
   resetMaskState()
   if (staleLoadingTimer !== null) {
@@ -3636,6 +3848,7 @@ onBeforeRouteLeave(async () => {
 
 watch(doc, () => { if (ready) scheduleSave() }, { deep: true })
 watch(workspaceId, () => { if (ready) { void persist().then(() => loadDoc()) } else { void loadDoc() } })
+watch(generationPrefsUid, () => { refreshGenerationPrefs() }, { immediate: true })
 
 onMounted(() => {
   window.addEventListener('pointermove', onPointerMove)

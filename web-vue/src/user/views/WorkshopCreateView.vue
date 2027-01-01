@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-createview">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="CREATIVE CREATE" :title="fromItem ? '从作品开始创作' : '开始创作'">
       <template #actions>
         <RouterLink to="/workshop" class="up-btn"><UiIcon name="arrow-left" :size="15" />返回创意工坊</RouterLink>
@@ -31,11 +32,7 @@
         <div
           v-if="isEdit"
           class="up-createupload"
-          :class="{ 'is-dragging': referenceDragging }"
-          @dragenter.prevent="onReferenceDragEnter"
-          @dragover.prevent="onReferenceDragOver"
-          @dragleave.prevent="onReferenceDragLeave"
-          @drop.prevent="onReferenceDrop"
+          :class="{ 'is-dragging': dropDragging }"
         >
           <div class="up-createupload__head">
             <div class="up-createupload__copy">
@@ -137,11 +134,13 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import PageHead from '../components/PageHead.vue'
 import StateBox from '../components/StateBox.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
 import { priceText } from '../format'
 import { toastError, toastSuccess } from '../toast'
@@ -163,8 +162,6 @@ const resultImages = ref<{ url: string }[]>([])
 const resultMeta = ref('')
 const referenceFiles = ref<File[]>([])
 const referencePreviews = ref<string[]>([])
-const referenceDragging = ref(false)
-let referenceDragDepth = 0
 const MAX_REFERENCE_FILES = 10
 const isEdit = computed(() => fromItem.value?.image_mode === 'edit' || fromItem.value?.params?.image_mode === 'edit')
 const modelsOperation = computed<CreativeOperation>(() => (isEdit.value ? 'image.edit' : 'image.generate'))
@@ -211,27 +208,26 @@ function addReferenceFiles(event: Event): void {
   input.value = ''
   addReferenceFileList(picked)
 }
-function hasDraggedFiles(event: DragEvent): boolean {
-  return Array.from(event.dataTransfer?.types || []).includes('Files')
-}
-function onReferenceDragEnter(event: DragEvent): void {
-  if (!hasDraggedFiles(event)) return
-  referenceDragDepth += 1
-  referenceDragging.value = true
-}
-function onReferenceDragOver(event: DragEvent): void {
-  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
-}
-function onReferenceDragLeave(event: DragEvent): void {
-  referenceDragDepth = Math.max(0, referenceDragDepth - 1)
-  if (referenceDragDepth === 0) referenceDragging.value = false
-}
-function onReferenceDrop(event: DragEvent): void {
-  referenceDragDepth = 0
-  referenceDragging.value = false
-  const files = Array.from(event.dataTransfer?.files || [])
-  if (files.length) addReferenceFileList(files)
-}
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => isEdit.value && !generating.value,
+  maxFiles: () => Math.max(0, MAX_REFERENCE_FILES - referenceFiles.value.length),
+  onFiles: (files) => {
+    addReferenceFileList(files)
+  },
+  onRejected: (result) => {
+    const parts = result.rejected.map((item) => item.message)
+    if (result.overflow > 0) parts.push(`最多上传 ${MAX_REFERENCE_FILES} 张参考图，已忽略超出的 ${result.overflow} 张`)
+    if (parts.length) toastError(parts.join('；'))
+  },
+  onBusy: () => {
+    if (generating.value) toastError('正在生成中，请稍后再添加参考图')
+    else toastError('当前模式不需要参考图，请从图片编辑作品进入')
+  },
+  onError: () => {
+    toastError('载入参考图失败，请重试')
+  },
+})
 
 function removeReference(index: number): void {
   referenceFiles.value.splice(index, 1)

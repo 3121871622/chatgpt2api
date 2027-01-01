@@ -1,5 +1,6 @@
 <template>
   <div class="up-view up-klong">
+    <ImageDropOverlay :visible="dropDragging" />
     <PageHead eyebrow="对话画师 · 智能体工作台" title="对话画师 · 智能体工作台">
       <template #actions>
         <RouterLink to="/klong/prompts" class="up-btn"><UiIcon name="image" :size="15" />提示词画廊</RouterLink>
@@ -244,6 +245,7 @@ import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import KlongTabs from '../components/KlongTabs.vue'
+import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import {
@@ -263,6 +265,8 @@ import {
 } from '../components/klong/klongSessionFolders'
 import { useKlongSessionFolders } from '../components/klong/useKlongSessionFolders'
 import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
+import { describeImageDropResult } from '../composables/imageDrop'
+import { useImageFileDrop } from '../composables/useImageFileDrop'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useCreativeCloudState } from '../composables/useCreativeCloudState'
 import { useModelCapabilities } from '../composables/useModelCapabilities'
@@ -586,11 +590,7 @@ function continueInStudio(message: KlongMessage, url: string): void {
   void router.push('/klong/studio')
 }
 
-function pickReference(event: Event): void {
-  const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (!file) return
+function applyReferenceFile(file: File): void {
   if (!file.type.startsWith('image/')) { error.value = '请选择图片文件作为参考图'; return }
   if (file.size > 50 * 1024 * 1024) { error.value = '参考图不能超过 50MB'; return }
   clearMask()
@@ -601,6 +601,32 @@ function pickReference(event: Event): void {
   referenceName.value = file.name
   error.value = ''
 }
+function pickReference(event: Event): void {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file) return
+  applyReferenceFile(file)
+}
+
+const { dragging: dropDragging } = useImageFileDrop({
+  enabled: () => !generatingAny.value && !maskEditorOpen.value && !busy.value,
+  onFiles: (files) => {
+    const file = files[0]
+    if (file) applyReferenceFile(file)
+  },
+  onRejected: (result) => {
+    error.value = describeImageDropResult(result)
+  },
+  onBusy: () => {
+    if (maskEditorOpen.value) error.value = '正在编辑蒙版，请稍后再拖入参考图'
+    else if (generatingAny.value) error.value = '图片正在生成中，请稍后再拖入参考图'
+    else error.value = 'Agent 正在思考或保存，请稍后再拖入参考图'
+  },
+  onError: () => {
+    error.value = '载入参考图失败，请重试'
+  },
+})
 function clearReference(): void {
   clearMask()
   if (referenceObjectUrl) URL.revokeObjectURL(referenceObjectUrl)

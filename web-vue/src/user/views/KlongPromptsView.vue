@@ -4,7 +4,7 @@
       <template #actions>
         <RouterLink to="/klong" class="up-btn"><UiIcon name="arrow-left" :size="15" />对话绘画</RouterLink>
       </template>
-      从创意工坊的提示词库里搜索、按标签筛选；喜欢就复制，或一键带入 对话画师 Agent、图片创作台 或 无限画布。
+      从创意工坊的提示词库里搜索、按分类、来源或标签筛选；喜欢就复制，或一键带入 对话画师 Agent、图片创作台 或 无限画布。
     </PageHead>
     <KlongTabs active="prompts" />
 
@@ -16,6 +16,30 @@
           <UiIcon name="search" :size="16" class="up-search__icon" />
           <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索标题、提示词、作者或标签" aria-label="搜索提示词" />
         </div>
+        <label v-if="categoryOptions.length" class="up-klongselect">
+          <span class="up-klongselect__label">分类</span>
+          <select
+            v-model="categoryFilter"
+            class="up-input up-klongselect__control"
+            aria-label="按分类筛选提示词"
+            :title="categoryFilter ? `分类：${categoryFilter}` : '按分类筛选提示词'"
+          >
+            <option value="">全部分类</option>
+            <option v-for="option in categoryOptions" :key="option" :value="option">{{ option }}</option>
+          </select>
+        </label>
+        <label v-if="sourceOptions.length" class="up-klongselect">
+          <span class="up-klongselect__label">来源</span>
+          <select
+            v-model="sourceFilter"
+            class="up-input up-klongselect__control"
+            aria-label="按来源筛选提示词"
+            :title="sourceFilter ? `来源：${sourceFilter}` : '按来源筛选提示词'"
+          >
+            <option value="">全部来源</option>
+            <option v-for="option in sourceOptions" :key="option" :value="option">{{ option }}</option>
+          </select>
+        </label>
         <button
           type="button"
           class="up-klongfavfilter"
@@ -113,7 +137,9 @@ import { toastError, toastInfo, toastSuccess } from '../toast'
 import type { WorkshopItem } from '../types'
 import {
   klongPromptActiveFilters,
+  klongPromptCategoryOptions,
   klongPromptMatchesFilters,
+  klongPromptSourceOptions,
 } from '../components/klong/klongPromptFilters'
 import type { KlongPromptFilterKind, KlongPromptFilterState } from '../components/klong/klongPromptFilters'
 import { KLONG_PROMPT_FAVORITES_LIMIT } from '../components/klong/klongPromptFavorites'
@@ -133,6 +159,8 @@ const totalCount = ref(0)
 const loading = ref(true)
 const error = ref('')
 const query = ref('')
+const categoryFilter = ref('')
+const sourceFilter = ref('')
 const tagFilter = ref('')
 const favoritesOnly = ref(false)
 const limit = ref(24)
@@ -142,8 +170,12 @@ const allTags = computed(() => {
   for (const item of items.value) for (const tag of item.tags || []) counts.set(tag, (counts.get(tag) || 0) + 1)
   return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 14).map(([tag]) => tag)
 })
+const categoryOptions = computed(() => klongPromptCategoryOptions(items.value))
+const sourceOptions = computed(() => klongPromptSourceOptions(items.value))
 const filterState = computed<KlongPromptFilterState>(() => ({
   query: query.value,
+  category: categoryFilter.value,
+  source: sourceFilter.value,
   tag: tagFilter.value,
   favoritesOnly: favoritesOnly.value,
   favoriteIds: favoriteIds.value,
@@ -167,7 +199,7 @@ const emptyMessage = computed(() => {
   }
   return `没有找到符合 ${labels} 的提示词，换个关键词或清空筛选再试。`
 })
-watch([query, tagFilter, favoritesOnly], () => { limit.value = 24 })
+watch([query, categoryFilter, sourceFilter, tagFilter, favoritesOnly], () => { limit.value = 24 })
 
 async function load(): Promise<void> {
   loading.value = true
@@ -234,11 +266,15 @@ function toggleFavorite(item: WorkshopItem): void {
 }
 function clearFilters(): void {
   query.value = ''
+  categoryFilter.value = ''
+  sourceFilter.value = ''
   tagFilter.value = ''
   favoritesOnly.value = false
 }
 function removeFilter(kind: KlongPromptFilterKind): void {
   if (kind === 'query') query.value = ''
+  else if (kind === 'category') categoryFilter.value = ''
+  else if (kind === 'source') sourceFilter.value = ''
   else if (kind === 'tag') tagFilter.value = ''
   else if (kind === 'favorite') favoritesOnly.value = false
 }
@@ -255,6 +291,9 @@ onMounted(load)
 .up-klongfavfilter__icon { flex: none; width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
 .up-klongfavfilter.is-active .up-klongfavfilter__icon { fill: currentColor; }
 .up-klongfavfilter__count { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: hsl(var(--card)); color: inherit; font-family: var(--font-mono); font-size: 10px; line-height: 1; }
+.up-klongselect { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.up-klongselect__label { flex: none; color: hsl(var(--muted-foreground)); font-size: 11px; }
+.up-klongselect__control { width: auto; max-width: 190px; height: 30px; min-height: 30px; padding: 0 24px 0 8px; font-size: 11px; }
 .up-klongstoragehint { display: flex; align-items: center; gap: 5px; margin: -2px 0 10px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-wshoptags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; margin-bottom: 10px; }
 .up-wshoptag { max-width: 100%; padding: 4px 9px; border: 1px solid hsl(var(--border)); border-radius: 999px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
@@ -284,6 +323,8 @@ onMounted(load)
   .up-klongprompts__tools .up-search { flex-basis: 100%; }
   .up-klongprompt__body footer .up-btn { min-height: 40px; }
   .up-klongfavfilter { min-height: 32px; }
+  .up-klongselect { flex: 1 1 150px; }
+  .up-klongselect__control { flex: 1 1 auto; width: 100%; max-width: none; min-width: 0; min-height: 36px; }
   .up-wshoptag { min-height: 32px; padding: 5px 11px; }
   .up-klongfilterpill { min-height: 30px; }
   .up-klongfilterlabel { width: 100%; }
