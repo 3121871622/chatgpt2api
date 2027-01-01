@@ -149,6 +149,20 @@ def test_image_task_edit_explicit_mask_capability_false_rejects_before_side_effe
     assert env.service.submitted == []
 
 
+@pytest.mark.parametrize("variant", ["SEEDREAM-5.5", "Seedream-5.5", "  SEEDREAM-5.5  "])
+def test_image_task_edit_mask_capability_gate_is_case_insensitive(env, variant):
+    model_profile_service.save_profile(
+        "seedream-5.5", {"capabilities": {"supports_mask": False}}
+    )
+
+    response = _post_edit(env, model=variant, with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert env.service.reserve_calls == 0
+    assert env.service.submitted == []
+
+
 def test_image_task_edit_explicit_mask_capability_false_still_allows_no_mask(env):
     model_profile_service.save_profile(
         "seedream-5.5", {"capabilities": {"supports_mask": False}}
@@ -206,20 +220,25 @@ def test_image_task_edit_default_true_capability_continues_with_mask(env):
     assert env.service.submitted[0]["masks"] == [(b"img", "img.png", "image/png")]
 
 
+def test_image_task_edit_auto_model_uses_gpt_image_2_capability(env):
+    model_profile_service.save_profile(
+        "gpt-image-2", {"capabilities": {"supports_mask": False}}
+    )
+
+    response = _post_edit(env, model="AUTO", with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert env.service.submitted == []
+
+
 @pytest.mark.parametrize("missing", ["capabilities", "supports_mask"])
 def test_image_task_edit_missing_capability_keeps_permissive_default(env, missing):
-    real_get_detail = model_profile_service.get_detail
-
-    def get_detail_without_one_field(model):
-        detail = real_get_detail(model)
-        if missing == "capabilities":
-            detail.pop("capabilities", None)
-        else:
-            detail["capabilities"].pop("supports_mask", None)
-        return detail
-
+    missing_capabilities = None if missing == "capabilities" else {"supports_mask": None}
     env.monkeypatch.setattr(
-        model_profile_service, "get_detail", get_detail_without_one_field
+        model_profile_service,
+        "get_capabilities_case_insensitive",
+        lambda model: missing_capabilities,
     )
     response = _post_edit(env, with_mask=True)
 

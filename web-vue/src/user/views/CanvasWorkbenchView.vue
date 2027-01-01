@@ -88,6 +88,14 @@
             class="up-btn up-btn--sm up-btn--primary"
             @click="openSelectedGenerator"
           >{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button
+            v-if="selectedActionNode?.type === 'text'"
+            type="button"
+            class="up-btn up-btn--sm"
+            :disabled="genBusy"
+            title="用文本模型生成或改写当前文本节点，按 token 计费"
+            @click="openSelectedTextAI"
+          >AI 文本</button>
           <button v-if="canGroupSelection" type="button" class="up-btn up-btn--sm" title="打组 (Ctrl+G)" @click="groupSelected">分组</button>
           <button v-if="selectedGroups.length" type="button" class="up-btn up-btn--sm" title="解组 (Ctrl+Shift+G)" @click="ungroupSelected">解组</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
@@ -95,8 +103,10 @@
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="cutoutOpening" title="本地纯色背景抠图，不扣费" @click="openSelectedCutout">{{ cutoutOpening ? '打开中…' : '抠图' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地矩形裁剪，不扣费" @click="openSelectedCrop">裁剪</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="按网格切成多张图片并新建节点，不扣费" @click="openSelectedSlice">切图</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy" title="基于当前主图重新生成新视角，按次计费" @click="openSelectedAngle">多角度</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy || maskOpening" title="涂抹需要重绘的区域，仅支持蒙版的模型可用" @click="openSelectedMaskEditor">{{ maskOpening ? '读取图片…' : '局部重绘' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="查看当前主图的只读信息" @click="openSelectedImageInfo">图片信息</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer">查看原图</a>
@@ -309,14 +319,17 @@
         >
           <div class="up-cwork__contexttitle">{{ contextNode.title }}</div>
           <button v-if="contextNode.type === 'text' || contextNode.type === 'image'" type="button" role="menuitem" @click="closeContextMenu(); openSelectedGenerator()">{{ selectedImageUrl ? '✦ 编辑' : '✦ 生成' }}</button>
+          <button v-if="contextNode.type === 'text'" type="button" role="menuitem" :disabled="genBusy" @click="closeContextMenu(); openSelectedTextAI()">AI 文本</button>
           <button v-if="contextNode.metadata.status === 'error'" type="button" role="menuitem" @click="retryGenerationForNode(contextNode); closeContextMenu()">↻ 重试生成</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedExpand()">扩图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedUpscale()">超分</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="cutoutOpening" @click="closeContextMenu(); openSelectedCutout()">抠图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedCrop()">裁剪</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedSlice()">切图</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy" @click="closeContextMenu(); openSelectedAngle()">多角度</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy || maskOpening" @click="closeContextMenu(); openSelectedMaskEditor()">局部重绘</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedImageInfo()">图片信息</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
           <button type="button" role="menuitem" @click="closeContextMenu(); copySelected()">复制</button>
@@ -514,7 +527,7 @@
           <span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + 拖动空白</span><span>框选节点（可追加）</span>
           <span>滚轮</span><span>以指针位置为中心缩放画布</span>
           <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
-          <span>右键节点</span><span>节点操作菜单（生成/编辑、局部重绘、扩图、裁剪、切图、复制、重命名、删除…）</span>
+          <span>右键节点</span><span>节点操作菜单（生成/编辑、局部重绘、扩图、裁剪、切图、多角度、图片信息、复制、重命名、删除…）</span>
           <span>悬停 / Tab 聚焦节点</span><span>节点上方快捷工具条（生成/编辑、复制、更多、删除）；鼠标移出或焦点离开后收起</span>
           <span>双击空白</span><span>在指针位置添加文本节点</span>
         </div>
@@ -603,6 +616,26 @@
       @close="sliceOpen = false"
       @apply="applySliceResult"
     />
+    <CanvasAngleDialog
+      v-if="angleOpen"
+      :source="angleSource"
+      :title="angleSourceTitle"
+      @close="angleOpen = false"
+      @apply="applyAngleResult"
+    />
+    <CanvasTextDialog
+      v-if="textDialogOpen"
+      :title="textTargetTitle"
+      :content="textTargetContent"
+      @close="closeCanvasTextDialog"
+      @apply="applyCanvasTextResult"
+    />
+    <CanvasImageInfoDialog
+      v-if="imageInfoOpen && imageInfoNode"
+      :node="imageInfoNode"
+      :canvas-updated-at="doc?.updatedAt || ''"
+      @close="imageInfoOpen = false"
+    />
     <KlongMaskEditor
       :open="maskEditorOpen"
       :reference-file="maskEditor?.sourceFile || null"
@@ -620,8 +653,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
+import CanvasAngleDialog from '../components/canvas/CanvasAngleDialog.vue'
 import CanvasCropDialog from '../components/canvas/CanvasCropDialog.vue'
+import CanvasImageInfoDialog from '../components/canvas/CanvasImageInfoDialog.vue'
 import CanvasSliceDialog from '../components/canvas/CanvasSliceDialog.vue'
+import CanvasTextDialog from '../components/canvas/CanvasTextDialog.vue'
 import GenBoxUpscaleDialog from '../components/genbox/GenBoxUpscaleDialog.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import { assetsApi, billingApi, errorMessage, workshopApi } from '../api'
@@ -659,6 +695,10 @@ import {
 import type { CropPixelRect } from '../canvas/imageTools'
 import { buildSliceNodes } from '../canvas/slice'
 import type { CanvasSliceResult } from '../canvas/slice'
+import { applyAngleResultToNode, angleSourceProblem } from '../canvas/angle'
+import type { CanvasAngleResult } from '../canvas/angle'
+import { applyCanvasTextToNode } from '../canvas/textNode'
+import type { CanvasTextResult } from '../canvas/textNode'
 import {
   canvasDocuments,
   canvasDocumentsError,
@@ -850,6 +890,18 @@ const sliceSource = ref('')
 const sliceSourceImageId = ref('')
 const sliceSourceTitle = ref('')
 const sliceTargetNodeId = ref('')
+const angleOpen = ref(false)
+const angleSource = ref('')
+const angleSourceRaw = ref('')
+const angleSourceImageId = ref('')
+const angleSourceTitle = ref('')
+const angleTargetNodeId = ref('')
+const imageInfoOpen = ref(false)
+const imageInfoTargetNodeId = ref('')
+const textDialogOpen = ref(false)
+const textTargetNodeId = ref('')
+const textTargetTitle = ref('')
+const textTargetContent = ref('')
 const cutoutOpening = ref(false)
 const canvasMask = ref<CanvasMaskDraft | null>(null)
 const maskEditorOpen = ref(false)
@@ -905,6 +957,14 @@ const selectedImageDownloadName = computed(() => {
   if (!node || !url) return 'canvas-image.png'
   const match = url.split('?')[0].match(/\.([a-z0-9]+)$/i)
   return `${(node.title || 'canvas-image').replace(/[\\/:*?"<>|]/g, '_')}.${match?.[1] || 'png'}`
+})
+const imageInfoNode = computed(() => doc.value?.nodes.find((node) => node.id === imageInfoTargetNodeId.value) || null)
+const angleStillMatches = computed(() => {
+  if (!angleOpen.value) return true
+  const node = selectedActionNode.value
+  if (!node || node.type !== 'image' || node.id !== angleTargetNodeId.value) return false
+  return activeImageId(node) === angleSourceImageId.value
+    && absoluteImageUrl(primaryImage(node)) === angleSource.value
 })
 const saveLabel = computed(() => {
   if (canvasDocumentsStatus.value === 'saving') return '正在保存…'
@@ -2322,6 +2382,9 @@ function closeGenerator(): void {
   generatorReferenceUrls.value = []
   genError.value = ''
   genLoadingModels.value = false
+  angleOpen.value = false
+  imageInfoOpen.value = false
+  closeCanvasTextDialog()
   resetMaskState()
   resetMentionState()
 }
@@ -2466,6 +2529,124 @@ function applySliceResult(result: CanvasSliceResult): void {
   selectedIds.value = nodes.map((item) => item.id)
   selectedEdgeId.value = ''
   toastSuccess(`已切为 ${nodes.length} 张图片并新建节点，可一次撤销`)
+}
+
+// ------------------------------------------------------- image tools: AI 多角度
+
+/**
+ * 「AI 多角度」is a PAID image.edit. Opening this dialog never sends a request;
+ * only the dialog's explicit 「AI 生成」 click calls workshopApi.editByUrl once.
+ * It only ever references the current primary image (absolute, same-origin).
+ */
+function openSelectedAngle(): void {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image' || angleOpen.value || genBusy.value) return
+  const sourceUrl = absoluteImageUrl(url)
+  const issue = angleSourceProblem(sourceUrl, window.location.origin)
+  if (issue) { toastError(issue); return }
+  angleTargetNodeId.value = node.id
+  angleSourceImageId.value = activeImageId(node)
+  angleSourceRaw.value = url
+  angleSourceTitle.value = node.title
+  angleSource.value = sourceUrl
+  angleOpen.value = true
+}
+
+/**
+ * Called only after the dialog's paid edit request succeeded. One undo snapshot
+ * wraps the whole append; a stale primary image (undo / remote sync / switch)
+ * rejects the result and leaves the document untouched. The emit path never
+ * mutates the node on failure.
+ */
+function applyAngleResult(result: CanvasAngleResult): void {
+  angleOpen.value = false
+  const node = doc.value?.nodes.find((item) => item.id === angleTargetNodeId.value)
+  if (!node || node.type !== 'image') {
+    toastError('目标图片节点已不存在，多角度结果未写入画布')
+    return
+  }
+  const before = takeSnapshot()
+  const outcome = applyAngleResultToNode(node, {
+    expectedImageId: angleSourceImageId.value,
+    expectedImageUrl: angleSourceRaw.value,
+    prompt: result.prompt,
+    model: result.model,
+    size: result.size,
+    quality: result.quality,
+    params: result.params,
+    sourceUrl: angleSource.value,
+    images: result.images,
+  })
+  if (!outcome.applied) {
+    toastError(outcome.reason === 'stale'
+      ? '当前主图已变化，多角度结果未写入画布，请重新打开多角度'
+      : '多角度结果不完整，未写入画布，请稍后重试')
+    return
+  }
+  rememberSnapshot(before)
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  toastSuccess(`已把多角度结果加入当前节点（${outcome.imageIds.length} 张）`)
+}
+
+// ------------------------------------------------------------ text node: AI 文本
+
+/**
+ * 「AI 文本」is a token-billed chat.complete helper for one text node.
+ * Opening only snapshots the node; the request is sent by the dialog's
+ * explicit 「开始生成」 click and nothing is mutated until an apply event.
+ */
+function openSelectedTextAI(): void {
+  const node = selectedActionNode.value
+  if (!node || node.type !== 'text' || textDialogOpen.value || genBusy.value) return
+  textTargetNodeId.value = node.id
+  textTargetTitle.value = node.title
+  textTargetContent.value = String(node.metadata.content || '')
+  textDialogOpen.value = true
+}
+
+function closeCanvasTextDialog(): void {
+  textDialogOpen.value = false
+  textTargetNodeId.value = ''
+  textTargetTitle.value = ''
+  textTargetContent.value = ''
+}
+
+/**
+ * Called only after the dialog's explicit 「替换节点正文」/「追加到结尾」 click.
+ * One undo snapshot wraps one write through the tested pure helper; a missing
+ * or non-text target leaves the document untouched.
+ */
+function applyCanvasTextResult(result: CanvasTextResult): void {
+  const targetNodeId = textTargetNodeId.value
+  closeCanvasTextDialog()
+  const node = doc.value?.nodes.find((item) => item.id === targetNodeId)
+  if (!node || node.type !== 'text') {
+    toastError('目标文本节点已不存在，AI 文本结果未写入画布')
+    return
+  }
+  const before = takeSnapshot()
+  const outcome = applyCanvasTextToNode(node, result.text, result.action)
+  if (!outcome.applied) {
+    toastError('生成内容为空或与原文相同，未写入画布')
+    return
+  }
+  rememberSnapshot(before)
+  selectedIds.value = [node.id]
+  selectedEdgeId.value = ''
+  toastSuccess(result.action === 'append'
+    ? '已把 AI 文本追加到节点结尾，可撤销'
+    : '已用 AI 文本替换节点正文，可撤销')
+}
+
+// ------------------------------------------------ image tools: read-only info
+
+function openSelectedImageInfo(): void {
+  const node = selectedActionNode.value
+  if (!node || !selectedImageUrl.value || node.type !== 'image') return
+  imageInfoTargetNodeId.value = node.id
+  imageInfoOpen.value = true
 }
 
 /**
@@ -2962,6 +3143,22 @@ watch(
     else closeGenerator()
   },
 )
+// 「AI 多角度」belongs to the node + primary image it was opened for. Any
+// selection change (or multi-select) closes it before a stale request is sent.
+watch(
+  () => selectedActionNode.value?.id || '',
+  (id) => {
+    if (angleOpen.value && id !== angleTargetNodeId.value) angleOpen.value = false
+    if (imageInfoOpen.value && id !== imageInfoTargetNodeId.value) imageInfoOpen.value = false
+    if (textDialogOpen.value && id !== textTargetNodeId.value) closeCanvasTextDialog()
+  },
+)
+watch(imageInfoNode, (node) => {
+  if (!node && imageInfoOpen.value) imageInfoOpen.value = false
+})
+watch(angleStillMatches, (ok) => {
+  if (!ok && angleOpen.value) angleOpen.value = false
+})
 watch(generatorNodeId, (id) => {
   // toggleAssistant clears the generator id directly; never leave a mention
   // popup (or its pending blur timer) behind when the panel closes.
@@ -3210,7 +3407,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
+  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || angleOpen.value || imageInfoOpen.value || textDialogOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -3385,6 +3582,9 @@ async function loadDoc(): Promise<void> {
   upscaleOpen.value = false
   cropOpen.value = false
   sliceOpen.value = false
+  angleOpen.value = false
+  imageInfoOpen.value = false
+  closeCanvasTextDialog()
   cutoutOpening.value = false
   resetMaskState()
   selectedIds.value = []
@@ -3410,6 +3610,9 @@ function onVisibility(): void {
   if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
 }
 function onBeforeUnmount(): void {
+  angleOpen.value = false
+  imageInfoOpen.value = false
+  closeCanvasTextDialog()
   resetMaskState()
   if (staleLoadingTimer !== null) {
     window.clearTimeout(staleLoadingTimer)

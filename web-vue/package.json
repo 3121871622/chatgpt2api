@@ -1,7 +1,7 @@
 {
   "name": "qingmeng-console",
   "private": true,
-  "version": "2.8.55",
+  "version": "2.8.56",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,7 +10,7 @@
     "clean:dist": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\"",
     "build": "npm run icons:check && npm run clean:dist && tsc && vite build --mode admin && vite build --mode user",
     "test:runtime": "node tests/local-icons-runtime.mjs && node tests/log-selection-runtime.mjs && node tests/log-detail-runtime.mjs && node tests/monitor-detail-runtime.mjs && node tests/logs-overlay-contract.mjs && node tests/operation-progress-runtime.mjs && node tests/gallery-operation-runtime.mjs && node tests/gallery-lightbox-contract.mjs && node tests/settings-operation-runtime.mjs && node tests/router-contract-runtime.mjs && node tests/session-contract-runtime.mjs && node tests/model-catalog-runtime.mjs && node tests/page-query-runtime.mjs && node tests/release-ui-runtime.mjs && node tests/studio-search-skill-runtime.mjs && node tests/focus-loop-runtime.mjs && node tests/clipboard-runtime.mjs && node tests/public-download-runtime.mjs && node tests/account-management-runtime.mjs && node tests/remote-account-import-panel-contract.mjs && node tests/studio-recent-file-tasks-runtime.mjs && node tests/studio-task-runtime.mjs && node tests/proxy-node-import-runtime.mjs",
-    "test:unit": "node src/user/canvas/mentions.test.mjs && node src/user/canvas/imageTools.test.mjs && node src/user/canvas/canvasMaskView.test.mjs && node src/user/canvas/slice.test.mjs && node src/user/canvas/sliceViewSfc.test.mjs && node src/user/canvas/maskFeather.test.mjs && node src/user/components/workshop/workshopFilters.test.mjs && node src/user/components/workshop/workshopViewSfc.test.mjs && node src/user/components/klong/klongPromptFavorites.test.mjs && node src/user/components/klong/klongPromptsViewSfc.test.mjs && node src/user/components/genbox/genboxCompare.test.mjs",
+    "test:unit": "node src/user/canvas/mentions.test.mjs && node src/user/canvas/imageTools.test.mjs && node src/user/canvas/canvasMaskView.test.mjs && node src/user/canvas/slice.test.mjs && node src/user/canvas/sliceViewSfc.test.mjs && node src/user/canvas/maskFeather.test.mjs && node src/user/canvas/angle.test.mjs && node src/user/canvas/angleViewSfc.test.mjs && node src/user/canvas/imageInfoSfc.test.mjs && node src/user/canvas/textNode.test.mjs && node src/user/canvas/textDialogViewSfc.test.mjs && node src/user/components/workshop/workshopFilters.test.mjs && node src/user/components/workshop/workshopViewSfc.test.mjs && node src/user/components/klong/klongPromptFavorites.test.mjs && node src/user/components/klong/klongPromptsViewSfc.test.mjs && node src/user/components/genbox/genboxCompare.test.mjs",
     "preview": "vite preview"
   },
   "devDependencies": {

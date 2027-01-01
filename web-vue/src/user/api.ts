@@ -441,6 +441,20 @@ export const workshopApi = {
       data,
       timeout: 120_000,
     }),
+  /** Canvas text node AI helper: plain-text generate / rewrite via the chat.complete catalog. */
+  text: (data: {
+    model: string
+    mode: 'generate' | 'rewrite'
+    instruction: string
+    content?: string
+    history?: { role: 'user' | 'assistant'; content: string }[]
+  }) =>
+    request<{ text: string; model: string }>({
+      url: '/api/user/workshop/text',
+      method: 'POST',
+      data,
+      timeout: 120_000,
+    }),
   describeImage: (data: { model: string; image_url: string }) =>
     request<{ reply?: string; prompt?: string; model?: string; image_url?: string }>({
       url: '/api/user/workshop/describe',

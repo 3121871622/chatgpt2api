@@ -65,7 +65,7 @@
         </div>
       </article>
     </div>
-    <GenBoxLibraryCompareDialog v-if="compareOpen" :items="compareSnapshot" @close="closeCompare" />
+    <GenBoxLibraryCompareDialog :open="compareOpen" :items="compareSnapshot" @close="closeCompare" />
   </div>
 </template>
 

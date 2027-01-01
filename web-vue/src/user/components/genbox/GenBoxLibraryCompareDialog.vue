@@ -1,6 +1,6 @@
 <template>
   <AppDialog
-    :open="true"
+    :open="open"
     title="对比所选"
     :eyebrow="`GENBOX · 本地并排对比 · ${items.length} 张`"
     width="1180px"
@@ -82,7 +82,7 @@ import { copyText } from '../../clipboard'
 import { toastError, toastSuccess } from '../../toast'
 import { genboxSourceLabel, type GenBoxCompareItem } from './genboxCompare'
 
-defineProps<{ items: GenBoxCompareItem[] }>()
+defineProps<{ open: boolean; items: GenBoxCompareItem[] }>()
 const emit = defineEmits<{ (event: 'close'): void }>()
 
 function createdAtLabel(value: number): string {

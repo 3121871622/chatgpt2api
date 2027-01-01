@@ -358,6 +358,37 @@ class ModelProfileService:
             detail["request_parameters"] = _default_request_parameters(detail)
         return detail
 
+    def get_capabilities_case_insensitive(self, model: object) -> dict[str, Any]:
+        """Resolve capability metadata for a model name case-insensitively.
+
+        Image routes normalise model names case-insensitively before dispatch
+        (``split_image_model`` / ``_image_model_slug``), so an override stored
+        under the canonical spelling must also apply to a request that uses a
+        different case.  The exact primary-key lookup in ``get_detail`` alone
+        would miss that row and silently fall back to the permissive default.
+
+        Returns default capabilities when no row matches.  If several override
+        rows differ only by case, any explicit ``supports_mask=False`` wins so
+        a duplicate spelling can never make a masked edit allowed.
+        """
+        key = str(model or "").strip()
+        if not key:
+            return default_model_capabilities()
+        folded = key.casefold()
+        with portal.user_portal_service.Session() as db:
+            rows = db.execute(select(ModelCapabilitiesModel)).scalars().all()
+        matches = [
+            row
+            for row in rows
+            if str(row.model or "").strip().casefold() == folded
+        ]
+        if not matches:
+            return default_model_capabilities()
+        capabilities = self._capabilities_from_row(matches[0])
+        if any(not bool(row.supports_mask) for row in matches):
+            capabilities["supports_mask"] = False
+        return capabilities
+
     def list_overrides(self) -> list[dict[str, Any]]:
         with portal.user_portal_service.Session() as db:
             rows = db.execute(select(ModelProfileModel)).scalars().all()

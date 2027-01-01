@@ -131,6 +131,21 @@ def test_v1_edit_mask_capability_false_rejects_mask_before_side_effects(env):
     assert env.events["runs"] == []
 
 
+@pytest.mark.parametrize("variant", ["GPT-IMAGE-2", "Gpt-Image-2", "  GPT-IMAGE-2  "])
+def test_v1_edit_mask_capability_gate_is_case_insensitive(env, variant):
+    model_profile_service.save_profile(
+        _MASKED_MODEL, {"capabilities": {"supports_mask": False}}
+    )
+
+    response = _post_edit(env, model=variant, with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert env.events["logged_call"] == 0
+    assert env.events["run"] == 0
+    assert env.events["runs"] == []
+
+
 def test_v1_edit_mask_capability_false_still_allows_no_mask(env):
     model_profile_service.save_profile(
         _MASKED_MODEL, {"capabilities": {"supports_mask": False}}
@@ -163,20 +178,26 @@ def test_v1_edit_default_capability_allows_mask(env):
     assert payload["mask"] == [(b"img", "img.png", "image/png")]
 
 
+def test_v1_edit_plan_prefixed_codex_model_uses_base_capability(env):
+    model_profile_service.save_profile(
+        "codex-gpt-image-2", {"capabilities": {"supports_mask": False}}
+    )
+
+    response = _post_edit(env, model="PLUS-CODEX-GPT-IMAGE-2", with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert env.events["logged_call"] == 0
+    assert env.events["run"] == 0
+
+
 @pytest.mark.parametrize("missing", ["capabilities", "supports_mask"])
 def test_v1_edit_missing_capability_keeps_permissive_default(env, missing):
-    real_get_detail = model_profile_service.get_detail
-
-    def get_detail_without_one_field(model):
-        detail = real_get_detail(model)
-        if missing == "capabilities":
-            detail.pop("capabilities", None)
-        else:
-            detail["capabilities"].pop("supports_mask", None)
-        return detail
-
+    missing_capabilities = None if missing == "capabilities" else {"supports_mask": None}
     env.monkeypatch.setattr(
-        model_profile_service, "get_detail", get_detail_without_one_field
+        model_profile_service,
+        "get_capabilities_case_insensitive",
+        lambda model: missing_capabilities,
     )
     response = _post_edit(env, with_mask=True)
 
@@ -205,6 +226,41 @@ def test_v1_edit_json_mask_uses_the_same_capability_gate(env):
     assert response.json()["detail"]["code"] == "mask_not_supported"
     assert env.events["logged_call"] == 0
     assert env.events["run"] == 0
+
+
+def test_capability_lookup_is_case_insensitive_for_mixed_case_canonical_key(env):
+    assert (
+        model_profile_service.get_capabilities_case_insensitive("Gpt-Image-Mixed")[
+            "supports_mask"
+        ]
+        is True
+    )
+    model_profile_service.save_profile(
+        "Gpt-Image-Mixed", {"capabilities": {"supports_mask": False}}
+    )
+    for spelling in ("gpt-image-mixed", "GPT-IMAGE-MIXED", "  Gpt-Image-Mixed  "):
+        assert (
+            model_profile_service.get_capabilities_case_insensitive(spelling)[
+                "supports_mask"
+            ]
+            is False
+        )
+
+
+def test_capability_lookup_any_case_variant_false_wins(env):
+    model_profile_service.save_profile(
+        "Dup-Image-Model", {"capabilities": {"supports_mask": False}}
+    )
+    model_profile_service.save_profile(
+        "dup-image-model", {"capabilities": {"supports_mask": True}}
+    )
+
+    assert (
+        model_profile_service.get_capabilities_case_insensitive("DUP-IMAGE-MODEL")[
+            "supports_mask"
+        ]
+        is False
+    )
 
 
 @pytest.mark.parametrize("role", ["user", "admin"])

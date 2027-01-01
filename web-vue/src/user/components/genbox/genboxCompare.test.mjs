@@ -222,7 +222,8 @@ test('view resolves selection against the full list and opens a local snapshot',
   assert.ok(openBody.includes('if (!compareSelection.value.canCompare) return'), 'open is guarded by 2–4')
   assert.ok(openBody.includes('compareSnapshot.value = compareSelection.value.items.slice()'), 'resolved snapshot is copied on open')
   assert.ok(openBody.includes('compareOpen.value = true'))
-  assert.ok(view.includes('<GenBoxLibraryCompareDialog v-if="compareOpen" :items="compareSnapshot" @close="closeCompare" />'))
+  assert.ok(view.includes('<GenBoxLibraryCompareDialog :open="compareOpen" :items="compareSnapshot" @close="closeCompare" />'))
+  assert.equal(view.includes('<GenBoxLibraryCompareDialog v-if="compareOpen"'), false, 'dialog stays mounted until AppDialog restores focus')
 })
 
 test('closing the compare dialog keeps the checkbox selection', () => {
@@ -254,7 +255,7 @@ test('existing export/import/remove/select-all/reuse paths are unchanged', () =>
 test('compare dialog uses AppDialog, wide 2–4 column grid, single column under 640px', () => {
   assert.ok(dialog.includes("import AppDialog from '../AppDialog.vue'"))
   assert.ok(dialog.includes('<AppDialog'))
-  assert.ok(dialog.includes(':open="true"'))
+  assert.ok(dialog.includes(':open="open"'), 'AppDialog follows the open prop so close can restore previous focus')
   assert.ok(dialog.includes('width="1180px"'), 'wide enough for four columns')
   assert.ok(dialog.includes('@close="emit(\'close\')"'), 'AppDialog close (Esc/backdrop/X) is wired')
   assert.ok(dialog.includes('.up-genboxcompare__grid--2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }'))

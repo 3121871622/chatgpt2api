@@ -235,10 +235,11 @@ URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成�
   - 幂等键存在任务 request JSON 中：首次带 id 的提交以 (uid, id) 派生的确定性 task id（主键）快路径
     命中；在途合并进来的新 id 作为 alias 写入该 task request_json 的 `client_request_ids`（唯一列表，
     原 `client_request_id` 保留），查找时先走确定性主键，未命中再在同 owner 的 request_json 上
-    SQL 预筛 + 精确校验回退。**无需数据库迁移**，进程重启后仍有效；默认单进程部署下 SQLite / PostgreSQL
-    行为一致。PostgreSQL 多 worker / 多实例共享库并发给同一在途 task 绑不同 alias 时，带
-    `client_request_id` 的 in-flight 命中行用 `SELECT ... FOR UPDATE` 行锁串行化读取-追加-写回，
-    避免丢 alias；SQLite 的 `FOR UPDATE` 是 no-op，多进程 SQLite 不在保证范围。不同 uid 可用同一个 id。
+    SQL 预筛 + 精确校验回退。**无需数据库迁移**，进程重启后仍有效。**支持范围仍为单进程部署**
+    （任务 worker 与 stale 恢复都按进程内活跃任务协调；当前不支持多 worker / 多实例同时跑任务）。
+    带 `client_request_id` 的 in-flight 命中行在 PostgreSQL 上额外用 `SELECT ... FOR UPDATE`
+    串行化 alias 读取-追加-写回，作为数据库级纵深防线；这不代表多 worker 已受支持。
+    SQLite 的 `FOR UPDATE` 是 no-op。不同 uid 可用同一个 id。
     request JSON 仍受 `MAX_TASK_REQUEST_BYTES`（900KB）约束；追加 alias 会超限时返回
     `task_request_too_large`，不新建任务也不改动原 task。
   - **同 id 第一次成功提交生效**：重放时只要 `confirm=true` 且基本参数格式合法，即使 prompt/n/size 等不同

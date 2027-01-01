@@ -11,6 +11,7 @@ from services.content_filter import check_request
 from services.image_task_service import ImageTaskQueueFullError, image_task_service
 from services.log_service import LoggedCall
 from services.model_profile_service import model_profile_service
+from utils.helper import split_image_model
 
 
 class ImageGenerationTaskRequest(BaseModel):
@@ -41,15 +42,24 @@ def _model_supports_mask(model: object) -> bool:
     """Return the model-level ``supports_mask`` capability (missing -> True).
 
     Mirrors the portal edit route / normalizeModelCapabilities: only an explicit
-    ``false`` blocks a masked edit.  The lookup is keyed by model name only, so
-    admin and API-key identities share the same metadata without any per-user
-    data or portal group/pricing dependency.
+    ``false`` blocks a masked edit.  The lookup is case-insensitive and follows
+    the canonical image-model aliases used by the routes (``auto`` ->
+    gpt-image-2, plan-prefixed codex models -> their base model); any matching
+    explicit false wins.  It is keyed by model name only, so admin and API-key
+    identities share the same metadata without per-user data or portal lookup.
     """
-    detail = model_profile_service.get_detail(str(model or "").strip()) or {}
-    capabilities = detail.get("capabilities") if isinstance(detail, dict) else None
-    if not isinstance(capabilities, dict):
-        return True
-    return capabilities.get("supports_mask") is not False
+    raw = str(model or "").strip()
+    candidates = {raw}
+    _, base_model = split_image_model(raw)
+    if base_model:
+        candidates.add(base_model)
+    if raw.casefold() == "auto":
+        candidates.add("gpt-image-2")
+    for candidate in candidates:
+        capabilities = model_profile_service.get_capabilities_case_insensitive(candidate)
+        if isinstance(capabilities, dict) and capabilities.get("supports_mask") is False:
+            return False
+    return True
 
 
 async def filter_or_log(call: LoggedCall, text: str) -> None:
