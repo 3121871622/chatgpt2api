@@ -1,8 +1,8 @@
 <template>
   <AppDialog
     :open="open"
-    title="在线画蒙版"
-    eyebrow="对话画师 · 蒙版编辑"
+    :title="title"
+    :eyebrow="eyebrow"
     width="900px"
     :closable="!busy"
     @close="requestClose"
@@ -109,11 +109,18 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppDialog from './AppDialog.vue'
 import { toastError } from '../toast'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   open: boolean
   referenceFile: File | null
   existingMask?: File | null
-}>()
+  /** Optional dialog copy so other pages can reuse the editor (defaults keep Klong wording). */
+  title?: string
+  eyebrow?: string
+}>(), {
+  existingMask: null,
+  title: '在线画蒙版',
+  eyebrow: '对话画师 · 蒙版编辑',
+})
 
 const emit = defineEmits<{
   close: []

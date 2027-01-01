@@ -515,3 +515,40 @@ def test_invalid_task_submit_uses_sync_generate_validation(tmp_path, monkeypatch
     assert wrong_model.status_code == 422
     assert wrong_model.json()["detail"]["code"] == "operation_not_supported"
     assert client.get("/api/user/workshop/tasks").json()["total"] == 0
+
+
+def test_client_request_id_persists_across_service_instances_and_isolates_owner(
+    tmp_path, monkeypatch
+):
+    ctx = _setup(tmp_path, monkeypatch)
+    client = _client(ctx)
+    request = {
+        "model": "gpt-image-2", "prompt": "跨实例幂等", "n": 1,
+        "size": None, "quality": "auto", "base_url": "",
+        "client_request_id": "task-idem-0001",
+    }
+    task, created = ctx.tasks.create_task(ctx.user["id"], request)
+    assert created is True
+    assert _wait_for_task(client, task["id"])["status"] == "succeeded"
+    assert ctx.tasks.get_task_by_client_request_id(
+        ctx.user["id"], "task-idem-0001"
+    )["id"] == task["id"]
+    assert ctx.tasks.list_tasks(ctx.user["id"])["total"] == 1
+
+    # A fresh instance stands in for a restarted process: the key lives in the
+    # task request JSON / deterministic task id, not in process memory.
+    fresh = CreativeTaskService(max_workers=1)
+    _SERVICES.append(fresh)
+    replay, created_again = fresh.create_task(ctx.user["id"], request)
+    assert created_again is False
+    assert replay["id"] == task["id"]
+    assert fresh.list_tasks(ctx.user["id"])["total"] == 1
+
+    # The same key under another owner is independent and never reuses the row.
+    other, pending = ctx.portal.register_user("task-idem-other@example.test", "secret-123")
+    assert not pending
+    other_task, other_created = fresh.create_task(other["id"], request)
+    assert other_created is True
+    assert other_task["id"] != task["id"]
+    assert fresh.list_tasks(ctx.user["id"])["total"] == 1
+    assert fresh.list_tasks(other["id"])["total"] == 1

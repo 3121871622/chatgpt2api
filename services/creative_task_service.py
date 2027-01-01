@@ -57,6 +57,17 @@ TASK_INVALID_RESULT_CODE = "task_invalid_result"
 MAX_TASK_REQUEST_BYTES = 900_000
 MAX_TASK_RESULT_BYTES = 900_000
 DEFAULT_MAX_CONCURRENT_TASKS = 2
+CLIENT_REQUEST_ID_MIN_LENGTH = 8
+CLIENT_REQUEST_ID_MAX_LENGTH = 128
+_CLIENT_REQUEST_ID_RE = re.compile(
+    rf"[A-Za-z0-9._:-]{{{CLIENT_REQUEST_ID_MIN_LENGTH},{CLIENT_REQUEST_ID_MAX_LENGTH}}}"
+)
+# Namespace for the deterministic task id derived from (owner, client_request_id).
+# The pair is JSON-encoded so delimiter characters in either value can never
+# make two different pairs hash to the same uuid5 name.
+_CLIENT_TASK_ID_NAMESPACE = uuid.uuid5(
+    uuid.NAMESPACE_URL, "qingmeng.canvas-mcp.client_request_id"
+)
 
 _TASK_ERROR_MESSAGES = {
     "insufficient_balance": "余额不足，请充值后重试",
@@ -131,6 +142,24 @@ def _clean_user_id(value: object) -> str:
     return uid
 
 
+def validate_client_request_id(value: object) -> str | None:
+    """Validate the optional caller-supplied idempotency key.
+
+    ``None`` means the caller did not use an idempotency key.  The allowed
+    alphabet is deliberately tiny: the key is stored in the task request JSON
+    and never needs whitespace, slashes or other free-form characters.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _CLIENT_REQUEST_ID_RE.fullmatch(value):
+        raise CreativeTaskError(
+            f"client_request_id 必须是 {CLIENT_REQUEST_ID_MIN_LENGTH}-"
+            f"{CLIENT_REQUEST_ID_MAX_LENGTH} 个字符，且只能包含字母、数字和 . _ : - 字符",
+            code="invalid_task_request",
+        )
+    return value
+
+
 def _json_dict(raw: object) -> dict[str, Any]:
     if isinstance(raw, dict):
         return raw
@@ -176,7 +205,8 @@ def _normalize_request(request: object) -> dict[str, Any]:
     base_url = str(request.get("base_url") or "").strip()
     if len(base_url) > 2000:
         raise CreativeTaskError("base_url 过长", code="invalid_task_request")
-    return {
+    client_request_id = validate_client_request_id(request.get("client_request_id"))
+    normalized = {
         "model": model,
         "prompt": prompt,
         "n": n,
@@ -184,6 +214,9 @@ def _normalize_request(request: object) -> dict[str, Any]:
         "quality": quality,
         "base_url": base_url,
     }
+    if client_request_id is not None:
+        normalized["client_request_id"] = client_request_id
+    return normalized
 
 
 def _request_fingerprint(request: dict[str, Any]) -> str:
@@ -196,6 +229,17 @@ def _request_fingerprint(request: dict[str, Any]) -> str:
     }
     raw = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _client_task_id(uid: str, client_request_id: str) -> str:
+    """Deterministic task id for one owner's idempotency key.
+
+    Using the primary key as the uniqueness anchor (instead of a JSON scan)
+    keeps the lookup working on SQLite and PostgreSQL alike, and makes a
+    concurrent first-time submit across processes collapse on IntegrityError.
+    """
+    name = json.dumps([uid, client_request_id], ensure_ascii=False, separators=(",", ":"))
+    return uuid.uuid5(_CLIENT_TASK_ID_NAMESPACE, name).hex
 
 
 def _public_task(row: CreativeTaskModel) -> dict[str, Any]:
@@ -471,6 +515,22 @@ class CreativeTaskService:
                     return None
                 return _public_task(row)
 
+    def get_task_by_client_request_id(
+        self, user_id: object, client_request_id: object
+    ) -> dict[str, Any] | None:
+        """Owner-scoped lookup of the task bound to a client idempotency key."""
+        uid = _clean_user_id(user_id)
+        request_id = validate_client_request_id(client_request_id)
+        if request_id is None:
+            return None
+        with self._lock:
+            self._recover_stale_locked()
+            with self._session() as db:
+                row = db.get(CreativeTaskModel, _client_task_id(uid, request_id))
+                if row is None or str(row.user_id or "") != uid:
+                    return None
+                return _public_task(row)
+
     # ----------------------------------------------------------- public write
     def create_task(self, user_id: object, request: object) -> tuple[dict[str, Any], bool]:
         """Create a queued task and schedule it; returns (task, created).
@@ -479,16 +539,38 @@ class CreativeTaskService:
         model/prompt/n/size/quality) so a double-click while a generation is
         in flight does not create a second billable run.  Once the task is
         terminal, sending the same body again is a new explicit request.
+
+        An optional ``client_request_id`` in the request is a durable
+        per-owner idempotency key.  It is stored in the task request JSON and
+        resolves to a deterministic task id, so replaying the same key after
+        any status (queued/running/succeeded/failed) returns the original row
+        with ``created=False`` without creating another billable task.  A
+        different key with the same body still follows the in-flight
+        coalescing above.
         """
         uid = _clean_user_id(user_id)
         normalized = _normalize_request(request)
+        client_request_id = str(normalized.get("client_request_id") or "")
         request_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
         if len(request_json.encode("utf-8")) > MAX_TASK_REQUEST_BYTES:
             raise CreativeTaskError("任务请求过大，请精简提示词后重试", code="task_request_too_large")
         request_key = _request_fingerprint(normalized)
+        client_task_id = _client_task_id(uid, client_request_id) if client_request_id else ""
         with self._lock:
             self._recover_stale_locked()
             with self._session() as db:
+                if client_task_id:
+                    existing_by_client_id = db.get(CreativeTaskModel, client_task_id)
+                    if existing_by_client_id is not None:
+                        if str(existing_by_client_id.user_id or "") == uid:
+                            return _public_task(existing_by_client_id), False
+                        # A uuid5 collision with another owner's row must never
+                        # leak that row or overwrite it.
+                        raise CreativeTaskError(
+                            "client_request_id 已被占用，请更换后重试",
+                            code="client_request_id_conflict",
+                            status_code=409,
+                        )
                 existing = db.execute(
                     select(CreativeTaskModel)
                     .where(
@@ -503,7 +585,7 @@ class CreativeTaskService:
                     return _public_task(existing), False
                 now = _now()
                 row = CreativeTaskModel(
-                    id=uuid.uuid4().hex,
+                    id=client_task_id or uuid.uuid4().hex,
                     user_id=uid,
                     kind=TASK_KIND_IMAGE_GENERATE,
                     status=TASK_STATUS_QUEUED,
@@ -515,7 +597,15 @@ class CreativeTaskService:
                     updated_at=now,
                 )
                 db.add(row)
-                db.commit()
+                try:
+                    db.commit()
+                except IntegrityError:
+                    db.rollback()
+                    if client_task_id:
+                        concurrent = db.get(CreativeTaskModel, client_task_id)
+                        if concurrent is not None and str(concurrent.user_id or "") == uid:
+                            return _public_task(concurrent), False
+                    raise
                 db.refresh(row)
                 task = _public_task(row)
             scheduled = self._schedule_locked(task["id"])
@@ -549,6 +639,9 @@ class CreativeTaskService:
                 if child is not None:
                     return _public_task(child), False
                 request = _json_dict(row.request_json)
+                # A retry child is a new task: the original client idempotency
+                # key stays with the original row and must not be re-attached.
+                request.pop("client_request_id", None)
                 request["base_url"] = str(base_url or request.get("base_url") or "")
                 normalized = _normalize_request(request)
                 request_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))
@@ -773,4 +866,5 @@ __all__ = [
     "TASK_STATUS_SUCCEEDED",
     "compact_task_result",
     "creative_task_service",
+    "validate_client_request_id",
 ]

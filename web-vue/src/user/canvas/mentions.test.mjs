@@ -396,4 +396,21 @@ test('p2: suffixed/spaced token tails are covered; trailing punctuation is not e
   assert.equal(mentions.mentionReplaceEnd('hello', 2, []), 2)
 })
 
+// ------------------------------------------ QA 252 P2: '#' inside a real title
+test('qa252: a # in a unique title is not mistaken for an id suffix', () => {
+  const cHash = textNode('t-chash', 'C#1234', '标题带井号的正文')
+  const other = textNode('node-1234', '别的节点', '别的正文')
+  const token = mentions.canvasMentionCandidates([cHash, other])[0].token
+  assert.equal(token, '@C#1234')
+  const result = mentions.resolveMentionPrompt('@C#1234 请继续', [cHash, other])
+  assert.equal(result.resolved, 1)
+  assert.equal(result.text, '【引用节点「C#1234」】\n标题带井号的正文 请继续')
+})
+test('qa252: suffix-shaped text after a non-title must not resolve another node', () => {
+  const only = textNode('node-9999', '别的节点', '错内容')
+  const result = mentions.resolveMentionPrompt('@C#9999 请继续', [only])
+  assert.equal(result.resolved, 0)
+  assert.equal(result.text, '@C#9999 请继续')
+})
+
 console.log(`\n${passed} assertions passed`)

@@ -94,6 +94,7 @@
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地 2×/4× 超分，不扣费" @click="openSelectedUpscale">超分</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="cutoutOpening" title="本地纯色背景抠图，不扣费" @click="openSelectedCutout">{{ cutoutOpening ? '打开中…' : '抠图' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地矩形裁剪，不扣费" @click="openSelectedCrop">裁剪</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy || maskOpening" title="涂抹需要重绘的区域，仅支持蒙版的模型可用" @click="openSelectedMaskEditor">{{ maskOpening ? '读取图片…' : '局部重绘' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
           <button type="button" class="up-btn up-btn--sm" @click="copySelected">复制</button>
@@ -312,6 +313,7 @@
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedUpscale()">超分</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="cutoutOpening" @click="closeContextMenu(); openSelectedCutout()">抠图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedCrop()">裁剪</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy || maskOpening" @click="closeContextMenu(); openSelectedMaskEditor()">局部重绘</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" :download="selectedImageDownloadName" role="menuitem" @click="closeContextMenu">下载</a>
@@ -403,6 +405,15 @@
             </div>
             <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。同名节点自动加 #短ID 精确引用。</p>
           </div>
+          <div v-if="hasPendingMask" class="up-cwork__maskready" role="status">
+            <img :src="maskPreviewUrl" alt="局部重绘蒙版预览" />
+            <div class="up-cwork__maskreadytext">
+              <strong>局部重绘蒙版已就绪</strong>
+              <small>已涂抹的区域会重绘，未涂抹区域保留（只使用当前主图与蒙版）；点击下方按钮前不会发起请求或扣费。</small>
+            </div>
+            <button type="button" class="up-btn up-btn--sm" :disabled="genBusy" @click="clearCanvasMask">清除蒙版</button>
+          </div>
+          <p v-if="maskTargetIssue" class="up-cwork__generror" role="alert">{{ maskTargetIssue }}</p>
           <p v-if="genLoadingModels" class="up-cwork__genhint">正在读取图像模型…</p>
           <p v-else-if="!genModels.length" class="up-cwork__genhint">{{ genError || creativeCatalogEmptyMessage(genOperation) }}</p>
           <template v-else>
@@ -434,7 +445,7 @@
             <p v-if="genError" class="up-cwork__generror">{{ genError }}</p>
             <div class="up-cwork__genactions">
               <small>使用当前账号余额，按次计费；失败不扣费。</small>
-              <button type="button" class="up-btn up-btn--primary" :disabled="genBusy" @click="generateForNode">{{ genBusy ? '处理中…' : generatorReferenceUrl ? '开始编辑' : '生成图片' }}</button>
+              <button type="button" class="up-btn up-btn--primary" :disabled="genBusy || !!maskTargetIssue" @click="generateForNode">{{ genBusy ? '处理中…' : generatorReferenceUrl ? '开始编辑' : '生成图片' }}</button>
             </div>
           </template>
         </div>
@@ -501,7 +512,7 @@
           <span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + 拖动空白</span><span>框选节点（可追加）</span>
           <span>滚轮</span><span>以指针位置为中心缩放画布</span>
           <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
-          <span>右键节点</span><span>节点操作菜单（生成/编辑、扩图、复制、重命名、删除…）</span>
+          <span>右键节点</span><span>节点操作菜单（生成/编辑、局部重绘、扩图、裁剪、复制、重命名、删除…）</span>
           <span>悬停 / Tab 聚焦节点</span><span>节点上方快捷工具条（生成/编辑、复制、更多、删除）；鼠标移出或焦点离开后收起</span>
           <span>双击空白</span><span>在指针位置添加文本节点</span>
         </div>
@@ -526,8 +537,8 @@
           <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
         </div>
         <pre>{{ mcpConfigText }}</pre>
-        <p><strong>可用工具（16 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）、apply_generation_result（成功任务回填已有 image 节点，需 base_revision，按 task_id 幂等，不扣费）、get_wallet（只读余额/冻结/近30天用量/最近5条消费，单位分）。</p>
-        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas / apply_generation_result 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；调用方传入的 image_url / reference_url 只接受本站 /images/（任务结果 URL 除外）；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格，仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，成功后用 apply_generation_result 回填，任务终态后再次调用 generate_image 会新计费，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+        <p><strong>可用工具（17 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）、list_generation_tasks（只读列出/筛选自己的生图任务）、apply_generation_result（成功任务回填已有 image 节点，需 base_revision，按 task_id 幂等，不扣费）、get_wallet（只读余额/冻结/近30天用量/最近5条消费，单位分）。</p>
+        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas / apply_generation_result 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；调用方传入的 image_url / reference_url 只接受本站 /images/（任务结果 URL 除外）；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格（generate_image 会按目录 capabilities 校验张数/尺寸），仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，成功后用 apply_generation_result 回填。重试同一次生成请带同一个 client_request_id：同账号同 id 无论 queued/running/succeeded/failed 都返回原任务、不重复计费；换新 id 或省略 id 时，任务终态后再调用才会新计费。可用 list_generation_tasks 查看任务，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
       </div>
     </AppDialog>
 
@@ -583,6 +594,15 @@
       @close="cropOpen = false"
       @apply="applyCropResult"
     />
+    <KlongMaskEditor
+      :open="maskEditorOpen"
+      :reference-file="maskEditor?.sourceFile || null"
+      :existing-mask="maskEditorExistingMask"
+      title="画布局部重绘蒙版"
+      eyebrow="CANVAS · 局部重绘"
+      @close="closeMaskEditor"
+      @apply="applyCanvasMask"
+    />
   </div>
 </template>
 
@@ -593,6 +613,7 @@ import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
 import CanvasCropDialog from '../components/canvas/CanvasCropDialog.vue'
 import GenBoxUpscaleDialog from '../components/genbox/GenBoxUpscaleDialog.vue'
+import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import { assetsApi, billingApi, errorMessage, workshopApi } from '../api'
 import { creativeCatalogEmptyMessage, ensureCreativeCatalog } from '../composables/useCreativeCatalog'
 import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
@@ -620,6 +641,9 @@ import {
   CANVAS_CUTOUT_HANDOFF_KEY,
   applyImageToolToNode,
   canvasCutoutQuery,
+  canvasMaskBlockReason,
+  canvasMaskPrompt,
+  canvasMaskSourceMatches,
   parseCanvasCutoutHandoff,
 } from '../canvas/imageTools'
 import type { CropPixelRect } from '../canvas/imageTools'
@@ -632,7 +656,7 @@ import {
   saveCanvasDocuments,
 } from '../canvas/store'
 import type { CanvasConnection, CanvasDocument, CanvasNodeData } from '../canvas/types'
-import type { CreativeCatalogItem, UserAsset, WorkshopItem } from '../types'
+import type { CreativeCatalogItem, UserAsset, WorkshopGenerateResult, WorkshopItem } from '../types'
 
 interface DragState {
   id: string
@@ -676,6 +700,31 @@ interface MarqueeState {
   currentX: number
   currentY: number
   additive: boolean
+}
+
+/**
+ * In-memory state for one Canvas 局部重绘 (mask) round trip. Mask bytes are
+ * intentionally NOT part of the saved canvas document: the File + preview
+ * object URL live only while the generator panel is open for this node and
+ * its current primary image, and are revoked on node switch / panel close.
+ */
+interface CanvasMaskDraft {
+  nodeId: string
+  sourceImageId: string
+  sourceUrl: string
+  /** Primary image bytes, uploaded as the edit request's `images` field. */
+  sourceFile: File
+  /** PNG exported by the mask editor (transparent = repaint). */
+  mask: File
+  /** Object URL for the small preview in the generator panel. */
+  previewUrl: string
+}
+/** Transient source data while the mask editor dialog is open. */
+interface MaskEditorDraft {
+  nodeId: string
+  sourceImageId: string
+  sourceUrl: string
+  sourceFile: File
 }
 
 const RESIZE_HANDLES = ['nw', 'ne', 'sw', 'se'] as const
@@ -785,6 +834,10 @@ const cropSource = ref('')
 const cropSourceImageId = ref('')
 const cropTargetNodeId = ref('')
 const cutoutOpening = ref(false)
+const canvasMask = ref<CanvasMaskDraft | null>(null)
+const maskEditorOpen = ref(false)
+const maskEditor = ref<MaskEditorDraft | null>(null)
+const maskOpening = ref(false)
 const uploadInput = ref<HTMLInputElement | null>(null)
 const genRefInput = ref<HTMLInputElement | null>(null)
 const uploadingImage = ref(false)
@@ -974,6 +1027,7 @@ const generatorReferenceHint = computed(() => {
   const node = generatorNode.value
   if (!node) return ''
   const count = generatorReferenceUrls.value.length
+  if (canvasMask.value && canvasMask.value.nodeId === node.id) return '局部重绘仅上传当前主图与蒙版；其他参考图本次不会使用'
   if (!count) return '可选：连接图片节点，或点「添加参考图」；最多 10 张'
   const cap = count >= 10 ? '（已达上限，超出 10 张的部分不会使用）' : ''
   return node.type === 'image'
@@ -983,6 +1037,48 @@ const generatorReferenceHint = computed(() => {
 const genCapabilities = computed(() => normalizeModelCapabilities(genModels.value.find((item) => item.model === genModel.value)?.capabilities))
 const genSizeOptions = computed(() => genCapabilities.value.size_options)
 const genCountOptions = computed(() => Array.from({ length: genCapabilities.value.max_n }, (_, index) => index + 1))
+const hasPendingMask = computed(() => !!canvasMask.value && canvasMask.value.nodeId === generatorNodeId.value)
+const maskPreviewUrl = computed(() => canvasMask.value?.previewUrl || '')
+const maskTargetIssue = computed(() => {
+  const mask = canvasMask.value
+  const node = generatorNode.value
+  if (!mask || !node) return ''
+  return canvasMaskBlockReason({
+    nodeType: node.type,
+    nodeId: node.id,
+    imageId: activeImageId(node),
+    imageUrl: absoluteImageUrl(primaryImage(node)),
+    mask,
+    supportsMask: genCapabilities.value.supports_mask,
+  })
+})
+const maskEditorExistingMask = computed<File | null>(() => {
+  const editor = maskEditor.value
+  const mask = canvasMask.value
+  if (!editor || !mask) return null
+  return canvasMaskSourceMatches(mask, {
+    nodeId: editor.nodeId,
+    imageId: editor.sourceImageId,
+    imageUrl: editor.sourceUrl,
+  }) ? mask.mask : null
+})
+/**
+ * True while the pending mask still belongs to the generator node's current
+ * primary image. Becomes false on thumbnail switch / upscale / crop / undo,
+ * which clears the mask instead of sending stale bytes.
+ */
+const maskSourceValid = computed(() => {
+  const mask = canvasMask.value
+  if (!mask) return true
+  const node = generatorNode.value
+  // Node switches and panel closes are handled by the generatorNodeId watcher.
+  if (!node || node.id !== mask.nodeId) return true
+  return canvasMaskSourceMatches(mask, {
+    nodeId: node.id,
+    imageId: activeImageId(node),
+    imageUrl: absoluteImageUrl(primaryImage(node)),
+  })
+})
 const mentionCandidates = computed(() => canvasMentionCandidates(doc.value?.nodes || [], {
   excludeId: generatorNodeId.value,
   query: mentionQuery.value,
@@ -2209,6 +2305,7 @@ function closeGenerator(): void {
   generatorReferenceUrls.value = []
   genError.value = ''
   genLoadingModels.value = false
+  resetMaskState()
   resetMentionState()
 }
 async function openSelectedGenerator(): Promise<void> {
@@ -2376,6 +2473,104 @@ function consumeCutoutHandoff(): void {
   toastSuccess('已把抠图结果插入当前画布，可继续编辑或撤销')
 }
 
+// ------------------------------------------- image tools: local mask repaint
+
+/** Fetch the primary image as bytes: the mask editor and the edit upload need a File. */
+async function fetchCanvasMaskSource(url: string): Promise<File> {
+  const response = await fetch(absoluteImageUrl(url), { credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`图片读取失败（${response.status}），请重新上传后再试`)
+  const blob = await response.blob()
+  if (!blob.type.startsWith('image/')) throw new Error('当前内容不是可读取的图片文件')
+  if (blob.size > 50 * 1024 * 1024) throw new Error('图片不能超过 50MB')
+  const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : blob.type === 'image/gif' ? 'gif' : 'png'
+  return new File([blob], `canvas-mask-source.${extension}`, { type: blob.type || 'image/png' })
+}
+
+async function openSelectedMaskEditor(): Promise<void> {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image' || maskOpening.value || genBusy.value) return
+  const startedWorkspace = workspaceId.value
+  const nodeId = node.id
+  const sourceImageId = activeImageId(node)
+  const sourceUrl = absoluteImageUrl(url)
+  maskOpening.value = true
+  try {
+    const file = await fetchCanvasMaskSource(url)
+    // The user may switch workspace / node while the image loads: never pop
+    // the editor for a node that is no longer the single selection.
+    // resetMaskState() (panel close / document reload) also voids this fetch.
+    if (!maskOpening.value || genBusy.value || workspaceId.value !== startedWorkspace || selectedActionNode.value?.id !== nodeId) return
+    const target = doc.value?.nodes.find((item) => item.id === nodeId)
+    if (!target || target.type !== 'image') return
+    if (activeImageId(target) !== sourceImageId || absoluteImageUrl(primaryImage(target)) !== sourceUrl) return
+    maskEditor.value = { nodeId, sourceImageId, sourceUrl, sourceFile: file }
+    maskEditorOpen.value = true
+  } catch (err) {
+    toastError(errorMessage(err, '无法读取当前图片，局部重绘未能打开'))
+  } finally {
+    maskOpening.value = false
+  }
+}
+
+function closeMaskEditor(): void {
+  // A cancel only closes the dialog: the previously applied mask (if any) stays.
+  maskEditorOpen.value = false
+  maskEditor.value = null
+}
+
+function clearCanvasMask(): void {
+  if (canvasMask.value?.previewUrl) URL.revokeObjectURL(canvasMask.value.previewUrl)
+  canvasMask.value = null
+}
+
+function resetMaskState(): void {
+  maskEditorOpen.value = false
+  maskEditor.value = null
+  maskOpening.value = false
+  clearCanvasMask()
+}
+
+/** Called only by the mask editor's 「应用为蒙版」 button (a deliberate user action). */
+function applyCanvasMask(file: File): void {
+  const editor = maskEditor.value
+  const node = editor ? doc.value?.nodes.find((item) => item.id === editor.nodeId) : undefined
+  if (!editor || !node || node.type !== 'image') {
+    toastError('目标图片节点已不存在，局部重绘蒙版未应用')
+    closeMaskEditor()
+    return
+  }
+  if (activeImageId(node) !== editor.sourceImageId || absoluteImageUrl(primaryImage(node)) !== editor.sourceUrl) {
+    toastError('当前主图已变化，请重新打开局部重绘')
+    closeMaskEditor()
+    return
+  }
+  const mask = new File([file], 'canvas-mask-online.png', { type: file.type || 'image/png' })
+  if (canvasMask.value?.previewUrl) URL.revokeObjectURL(canvasMask.value.previewUrl)
+  canvasMask.value = {
+    nodeId: node.id,
+    sourceImageId: editor.sourceImageId,
+    sourceUrl: editor.sourceUrl,
+    sourceFile: editor.sourceFile,
+    mask,
+    previewUrl: URL.createObjectURL(mask),
+  }
+  closeMaskEditor()
+  selectedEdgeId.value = ''
+  selectedIds.value = [node.id]
+  // Applying only readies the mask: no request and no charge until 生成 is clicked.
+  if (generatorNodeId.value !== node.id) void openGenerator(node)
+  toastSuccess('局部重绘蒙版已就绪，填写提示词后点击生成')
+}
+
+// Drop a mask as soon as its source image stops being the node's primary image
+// (thumbnail switch, upscale, crop, undo…), so stale bytes can never be sent.
+watch(maskSourceValid, (valid) => {
+  if (valid || !canvasMask.value) return
+  clearCanvasMask()
+  toastSuccess('主图已变化，局部重绘蒙版已清除')
+})
+
 function retryReferenceUrlsForNode(node: CanvasNodeData): string[] {
   if (node.metadata.generationType === 'generation') return []
   const refs = (node.metadata.references || []).map((reference) => reference.url).filter(Boolean)
@@ -2474,6 +2669,22 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
     genError.value = '当前张数超过所选模型的支持上限，请重新选择'
     return
   }
+  // 局部重绘蒙版：只允许用于绘制它的节点 + 当前主图，且模型必须 supports_mask。
+  // The generate button is disabled for the same reasons; this is the second
+  // guard because a paid request must never be built from a stale/unsupported mask.
+  const maskDraft = canvasMask.value && canvasMask.value.nodeId === node.id ? canvasMask.value : null
+  if (maskDraft) {
+    const maskIssue = canvasMaskBlockReason({
+      nodeType: node.type,
+      nodeId: node.id,
+      imageId: activeImageId(node),
+      imageUrl: absoluteImageUrl(primaryImage(node)),
+      mask: maskDraft,
+      supportsMask: capabilities.supports_mask,
+    })
+    if (maskIssue) { genError.value = maskIssue; return }
+    if (!maskDraft.sourceFile || !maskDraft.mask) { genError.value = '局部重绘蒙版数据不完整，请重新绘制'; return }
+  }
   // Keep `@标题` visible while editing; a text-node token becomes its content
   // only in the request payload. Image tokens stay in the prompt because the
   // image itself was already added to the reference list.
@@ -2488,7 +2699,7 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
   remember()
   const referenceUrls = [...generatorReferenceUrls.value]
   const referenceUrl = referenceUrls[0] || ''
-  const isEdit = referenceUrls.length > 0
+  const isEdit = !!maskDraft || referenceUrls.length > 0
   // These fields can change when the user selects another node while the
   // request is in flight. Snapshot everything that the completed result
   // needs so A's result can never inherit B's settings.
@@ -2503,28 +2714,46 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
   node.metadata.count = requestCount
   node.metadata.generationType = isEdit ? 'edit' : 'generation'
   if (isEdit) node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
+  if (maskDraft) node.metadata.imageEditMode = 'mask'
+  else if (node.metadata.imageEditMode === 'mask') delete node.metadata.imageEditMode
   node.metadata.generationStartedAt = Date.now()
   node.metadata.status = 'loading'
   node.metadata.errorDetails = ''
   try {
-    const result = isEdit
-      ? await workshopApi.editByUrl({
-          prompt,
-          model: requestModel,
-          n: requestCount,
-          size: requestSize || null,
-          quality: requestQuality,
-          image_url: referenceUrls.length > 1
-            ? referenceUrls.map(absoluteImageUrl)
-            : absoluteImageUrl(referenceUrl),
-        })
-      : await workshopApi.generate({
-          prompt,
-          model: requestModel,
-          n: requestCount,
-          size: requestSize || null,
-          quality: requestQuality,
-        })
+    let result: WorkshopGenerateResult
+    if (maskDraft) {
+      // multipart like Klong: the painted PNG (transparent = repaint) + the
+      // primary image bytes; the mask only applies to this single image.
+      const form = new FormData()
+      form.append('prompt', canvasMaskPrompt(prompt))
+      form.append('model', requestModel)
+      form.append('n', String(requestCount))
+      form.append('quality', requestQuality)
+      if (requestSize) form.append('size', requestSize)
+      form.append('response_format', 'url')
+      form.append('images', maskDraft.sourceFile, maskDraft.sourceFile.name)
+      form.append('mask', maskDraft.mask, maskDraft.mask.name)
+      result = await workshopApi.edit(form)
+    } else if (isEdit) {
+      result = await workshopApi.editByUrl({
+        prompt,
+        model: requestModel,
+        n: requestCount,
+        size: requestSize || null,
+        quality: requestQuality,
+        image_url: referenceUrls.length > 1
+          ? referenceUrls.map(absoluteImageUrl)
+          : absoluteImageUrl(referenceUrl),
+      })
+    } else {
+      result = await workshopApi.generate({
+        prompt,
+        model: requestModel,
+        n: requestCount,
+        size: requestSize || null,
+        quality: requestQuality,
+      })
+    }
     const urls = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
     if (!urls.length) throw new Error(result.message || '生成完成，但没有返回图片')
     const images = urls.map((url) => ({ id: makeCanvasId('img'), url }))
@@ -2564,6 +2793,9 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
       node.metadata.primaryImageId = images[0].id
       node.metadata.status = 'success'
       delete node.metadata.generationStartedAt
+      // Mask bytes are one-shot: only a successful result clears them; a
+      // failed request keeps both mask + prompt for the retry button.
+      if (maskDraft && canvasMask.value === maskDraft) clearCanvasMask()
       if (isEdit && generatorNodeId.value === node.id) {
         const nextReferences = referenceUrlsForNode(node)
         generatorReferenceUrls.value = nextReferences
@@ -2634,6 +2866,10 @@ watch(generatorNodeId, (id) => {
   // toggleAssistant clears the generator id directly; never leave a mention
   // popup (or its pending blur timer) behind when the panel closes.
   if (!id) resetMentionState()
+  // A Canvas mask belongs to the panel's node only: switching nodes or
+  // closing the panel drops both the File and its preview object URL.
+  if (canvasMask.value && canvasMask.value.nodeId !== id) clearCanvasMask()
+  if (maskEditorOpen.value && maskEditor.value?.nodeId !== id) closeMaskEditor()
 })
 
 function assistantContextText(): string {
@@ -2803,6 +3039,21 @@ function closeConflictDialog(): void {
 async function resolveConflict(mode: 'cloud' | 'local'): Promise<void> {
   if (conflictBusy.value) return
   if (mode === 'local' && !window.confirm('这会用本机版本覆盖云端最新修改（包括其他标签页或 MCP 刚写入的改动），继续吗？')) return
+  if (saveTimer !== null) {
+    window.clearTimeout(saveTimer)
+    saveTimer = null
+  }
+  if (mode === 'local' && doc.value) {
+    // Flush the 600ms debounce window into canvasDocuments before the explicit
+    // local overwrite. Otherwise the just-typed T2 can be lost and T1 restored.
+    const copy = cloneCanvasDocument(doc.value)
+    copy.updatedAt = new Date().toISOString()
+    const index = canvasDocuments.value.findIndex((item) => item.id === copy.id)
+    const next = [...canvasDocuments.value]
+    if (index >= 0) next[index] = copy
+    else next.unshift(copy)
+    canvasDocuments.value = next
+  }
   conflictBusy.value = true
   try {
     const ok = await resolveCanvasConflict(mode)
@@ -2859,7 +3110,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value) return
+  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -3034,6 +3285,7 @@ async function loadDoc(): Promise<void> {
   upscaleOpen.value = false
   cropOpen.value = false
   cutoutOpening.value = false
+  resetMaskState()
   selectedIds.value = []
   selectedEdgeId.value = ''
   undoStack.value = []
@@ -3057,6 +3309,7 @@ function onVisibility(): void {
   if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
 }
 function onBeforeUnmount(): void {
+  resetMaskState()
   if (staleLoadingTimer !== null) {
     window.clearTimeout(staleLoadingTimer)
     staleLoadingTimer = null
@@ -3250,6 +3503,12 @@ onMounted(() => {
 .up-cwork__genfield { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 0; color: hsl(var(--muted-foreground)); font-size: 10px; }
 .up-cwork__genfield select { width: 100%; height: 30px; padding: 0 5px; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 11px; }
 .up-cwork__genrow { display: flex; gap: 6px; }
+.up-cwork__maskready { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; padding: 6px 7px; border: 1px solid hsl(var(--primary) / .3); border-radius: 8px; background: hsl(var(--primary) / .06); }
+.up-cwork__maskready > img { flex: none; width: 44px; height: 44px; object-fit: contain; border: 1px solid hsl(var(--border)); border-radius: 5px; background: hsl(var(--muted) / .6); }
+.up-cwork__maskreadytext { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 100px; }
+.up-cwork__maskreadytext strong { color: hsl(var(--foreground)); font-size: 11px; }
+.up-cwork__maskreadytext small { color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.4; }
+.up-cwork__maskready > .up-btn { flex: none; min-height: 28px; padding: 0 8px; }
 .up-cwork__genactions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .up-cwork__genactions small { color: hsl(var(--muted-foreground)); font-size: 9px; line-height: 1.4; }
 .up-cwork__genhint { margin: 0; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.5; }

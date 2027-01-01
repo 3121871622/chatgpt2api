@@ -7,12 +7,13 @@
  * leaking an `undefined` label; when no loaded row carries a category at all
  * (older API payloads without the field) the category bar stays hidden.
  */
+import { workshopFavoriteId } from './workshopFavorites'
 
 export const WORKSHOP_UNCATEGORIZED = '\u0000uncategorized'
 export const WORKSHOP_UNCATEGORIZED_LABEL = '未分类'
 
 export type WorkshopTypeFilter = 'all' | 'image' | 'video'
-export type WorkshopFilterKind = 'query' | 'type' | 'category' | 'tag'
+export type WorkshopFilterKind = 'query' | 'type' | 'category' | 'tag' | 'favorite'
 
 export interface WorkshopFilterState {
   query: string
@@ -20,6 +21,10 @@ export interface WorkshopFilterState {
   tag: string
   /** '' = all categories; otherwise a value returned by workshopCategoryKey(). */
   category: string
+  /** "Only favorites" is AND-ed with every other filter. */
+  favoritesOnly: boolean
+  /** Stored favorite ids (stringified); unknown/absent item ids never match. */
+  favoriteIds: readonly string[]
 }
 
 export interface WorkshopCategoryOption {
@@ -33,6 +38,7 @@ export interface WorkshopActiveFilter {
 }
 
 export interface WorkshopFilterItem {
+  id?: string | number
   title?: string
   type?: string
   prompt?: string
@@ -79,6 +85,12 @@ export function workshopCategoryOptions(items: readonly { category?: unknown }[]
 }
 
 export function workshopMatchesFilters(item: WorkshopFilterItem, filters: WorkshopFilterState): boolean {
+  // Favorite-only is one more AND condition: it never bypasses the
+  // search / type / category / tag checks below.
+  if (filters.favoritesOnly) {
+    const id = workshopFavoriteId(item.id)
+    if (!id || !filters.favoriteIds.includes(id)) return false
+  }
   if (filters.type !== 'all' && item.type !== filters.type) return false
   if (filters.tag && !(item.tags || []).includes(filters.tag)) return false
   if (filters.category && workshopCategoryKey(item) !== filters.category) return false
@@ -105,5 +117,6 @@ export function workshopActiveFilters(filters: WorkshopFilterState): WorkshopAct
   if (filters.type !== 'all') active.push({ kind: 'type', label: `类型：${filters.type === 'video' ? '视频' : '图片'}` })
   if (filters.category) active.push({ kind: 'category', label: `分类：${workshopCategoryLabel(filters.category)}` })
   if (filters.tag) active.push({ kind: 'tag', label: `标签：${filters.tag}` })
+  if (filters.favoritesOnly) active.push({ kind: 'favorite', label: '只看收藏' })
   return active
 }

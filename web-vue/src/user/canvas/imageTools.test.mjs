@@ -254,4 +254,39 @@ test('cutout: malformed or incomplete handoffs are rejected', () => {
   assert.equal(tools.parseCanvasCutoutHandoff(JSON.stringify({ canvasId: 'doc-1', url: '/x.png' })), null)
 })
 
+// -------------------------------------------------------------- mask repaint
+test('mask: prompt gets the repaint-only instruction appended', () => {
+  assert.equal(tools.CANVAS_MASK_INSTRUCTION, '已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。')
+  assert.equal(
+    tools.canvasMaskPrompt('  把猫换成狗  '),
+    '把猫换成狗\n\n已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。',
+  )
+  assert.equal(tools.canvasMaskPrompt('   '), '')
+  assert.equal(tools.canvasMaskPrompt(null), '')
+})
+test('mask: source match requires the same node, image id and url', () => {
+  const mask = { nodeId: 'n1', sourceImageId: 'img-1', sourceUrl: '/images/a.png' }
+  const target = { nodeId: 'n1', imageId: 'img-1', imageUrl: '/images/a.png' }
+  assert.equal(tools.canvasMaskSourceMatches(mask, target), true)
+  assert.equal(tools.canvasMaskSourceMatches(mask, { ...target, nodeId: 'n2' }), false)
+  assert.equal(tools.canvasMaskSourceMatches(mask, { ...target, imageId: 'img-2' }), false)
+  assert.equal(tools.canvasMaskSourceMatches(mask, { ...target, imageUrl: '/images/b.png' }), false)
+  assert.equal(tools.canvasMaskSourceMatches(null, target), false)
+  assert.equal(tools.canvasMaskSourceMatches(mask, null), false)
+  assert.equal(tools.canvasMaskSourceMatches({ ...mask, sourceUrl: '' }, target), false)
+})
+test('mask: guard blocks other nodes, stale sources and models without supports_mask', () => {
+  const mask = { nodeId: 'n1', sourceImageId: 'img-1', sourceUrl: '/images/a.png' }
+  const base = { nodeType: 'image', nodeId: 'n1', imageId: 'img-1', imageUrl: '/images/a.png', mask, supportsMask: true }
+  assert.equal(tools.canvasMaskBlockReason(base), '')
+  assert.equal(tools.canvasMaskBlockReason({ ...base, mask: null }), '')
+  assert.match(tools.canvasMaskBlockReason({ ...base, nodeType: 'text' }), /图片节点/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, nodeId: 'n2' }), /其他节点/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, imageId: '' }), /没有可用图片/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, imageId: 'img-2' }), /主图已变化/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, imageUrl: '/images/b.png' }), /主图已变化/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, supportsMask: false }), /不支持蒙版局部重绘/)
+  assert.match(tools.canvasMaskBlockReason({ ...base, supportsMask: false }), /清除蒙版/)
+})
+
 console.log(`\n${passed} assertions passed`)

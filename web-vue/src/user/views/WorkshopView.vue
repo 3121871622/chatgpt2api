@@ -43,6 +43,7 @@
         <div class="up-wshophero__counts">
           <strong>{{ totalCount }}</strong>
           <span>件精选作品</span>
+          <span class="up-wshophero__favcount" :title="`当前账号在本浏览器收藏了 ${favoriteIds.length} 件作品`">收藏 {{ favoriteIds.length }}</span>
         </div>
       </section>
 
@@ -51,12 +52,33 @@
           <UiIcon name="search" :size="16" class="up-search__icon" />
           <input v-model="query" class="up-input up-search__input" type="search" placeholder="搜索作品、提示词、作者、分类或标签" aria-label="搜索创意作品" />
         </div>
-        <div class="up-viewtoggle" role="group" aria-label="作品类型">
-          <button type="button" :class="{ 'is-active': typeFilter === 'all' }" :aria-pressed="typeFilter === 'all'" @click="typeFilter = 'all'">全部</button>
-          <button type="button" :class="{ 'is-active': typeFilter === 'image' }" :aria-pressed="typeFilter === 'image'" @click="typeFilter = 'image'">图片</button>
-          <button type="button" :class="{ 'is-active': typeFilter === 'video' }" :aria-pressed="typeFilter === 'video'" @click="typeFilter = 'video'">视频</button>
+        <div class="up-wshoptools__filters">
+          <div class="up-viewtoggle" role="group" aria-label="作品类型">
+            <button type="button" :class="{ 'is-active': typeFilter === 'all' }" :aria-pressed="typeFilter === 'all'" @click="typeFilter = 'all'">全部</button>
+            <button type="button" :class="{ 'is-active': typeFilter === 'image' }" :aria-pressed="typeFilter === 'image'" @click="typeFilter = 'image'">图片</button>
+            <button type="button" :class="{ 'is-active': typeFilter === 'video' }" :aria-pressed="typeFilter === 'video'" @click="typeFilter = 'video'">视频</button>
+          </div>
+          <button
+            type="button"
+            class="up-wshopfavfilter"
+            :class="{ 'is-active': favoritesOnly }"
+            :aria-pressed="favoritesOnly"
+            :aria-label="`只看收藏（已收藏 ${favoriteIds.length} 件）`"
+            :title="favoritesOnly ? '关闭只看收藏' : '只看我收藏的作品'"
+            @click="favoritesOnly = !favoritesOnly"
+          >
+            <svg class="up-wshopfavfilter__icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 2.75l2.79 5.65 6.24.91-4.52 4.4 1.07 6.21L12 16.99l-5.58 2.93 1.07-6.21-4.52-4.4 6.24-.91L12 2.75z" />
+            </svg>
+            <span>只看收藏</span>
+            <span class="up-wshopfavfilter__count">{{ favoriteIds.length }}</span>
+          </button>
         </div>
       </div>
+      <p v-if="favoriteWriteFailed" class="up-wshopstoragehint" role="status">
+        <UiIcon name="info" :size="13" />
+        本地存储不可用：收藏只在本次打开期间有效，刷新后会丢失。
+      </p>
       <div v-if="categoryOptions.length" class="up-wshopcats" role="group" aria-label="按分类筛选">
         <span class="up-wshopfilterlabel" aria-hidden="true">分类</span>
         <button type="button" class="up-wshoptag up-wshopcat" :class="{ 'is-active': !categoryFilter }" :aria-pressed="!categoryFilter" @click="categoryFilter = ''">全部分类</button>
@@ -97,8 +119,9 @@
       <StateBox v-if="!items.length" title="创意工坊暂无作品" message="管理员还没有收录作品。你可以先点右上角「自由创作」直接开始。" tone="muted">
         <RouterLink to="/workshop/create" class="up-btn up-btn--sm up-btn--primary">去创作</RouterLink>
       </StateBox>
-      <StateBox v-else-if="!filtered.length" title="没有匹配的作品" :message="emptyMessage" tone="muted">
-        <button type="button" class="up-btn up-btn--sm" @click="clearFilters">清空筛选</button>
+      <StateBox v-else-if="!filtered.length" :title="emptyTitle" :message="emptyMessage" tone="muted">
+        <button v-if="favoriteEmpty" type="button" class="up-btn up-btn--sm up-btn--primary" @click="clearFilters">显示全部作品</button>
+        <button v-else type="button" class="up-btn up-btn--sm" @click="clearFilters">清空筛选</button>
         <button v-if="items.length < totalCount" type="button" class="up-btn up-btn--sm" :disabled="loadingMore" @click="loadMore">
           {{ loadingMore ? '正在加载…' : '加载更多作品' }}
         </button>
@@ -110,6 +133,12 @@
             <span v-else class="up-wshopcard__placeholder"><UiIcon :name="item.type === 'video' ? 'video' : 'image'" :size="28" /></span>
             <span class="up-wshopcard__type">{{ modeLabel(item) }}</span>
           </button>
+          <WorkshopFavoriteButton
+            variant="overlay"
+            :pressed="isFavorite(item.id)"
+            :item-title="item.title"
+            @toggle="toggleFavorite(item)"
+          />
           <div class="up-wshopcard__body">
             <div class="up-wshopcard__titleline">
               <button type="button" class="up-wshopcard__title" @click="openDetail(item)">{{ item.title }}</button>
@@ -168,6 +197,11 @@
           <span v-if="detailItem.credit_url"><a class="up-link" :href="detailItem.credit_url" target="_blank" rel="noopener noreferrer">查看来源</a></span>
         </div>
         <div class="up-wshopdetail__actions">
+          <WorkshopFavoriteButton
+            :pressed="isFavorite(detailItem.id)"
+            :item-title="detailItem.title"
+            @toggle="toggleFavorite(detailItem)"
+          />
           <button type="button" class="up-btn" @click="copyPrompt(detailItem)"><UiIcon name="copy" :size="15" />复制提示词</button>
           <RouterLink :to="{ path: '/workshop/create', query: { from: detailItem.id } }" class="up-btn up-btn--primary" @click="detailOpen = false">
             <UiIcon name="sparkles" :size="15" />开始创作 <UiIcon name="arrow-right" :size="14" />
@@ -187,9 +221,11 @@ import ProviderIcon from '../components/ProviderIcon.vue'
 import StateBox from '../components/StateBox.vue'
 import ToneBadge from '../components/ToneBadge.vue'
 import UiIcon from '../components/UiIcon.vue'
+import WorkshopFavoriteButton from '../components/workshop/WorkshopFavoriteButton.vue'
 import { billingApi, errorMessage, workshopApi } from '../api'
 import { copyText } from '../clipboard'
-import { toastError, toastSuccess } from '../toast'
+import { useUserAuthStore } from '../stores/auth'
+import { toastError, toastInfo, toastSuccess } from '../toast'
 import type { WorkshopItem } from '../types'
 import {
   workshopActiveFilters,
@@ -197,8 +233,17 @@ import {
   workshopMatchesFilters,
 } from '../components/workshop/workshopFilters'
 import type { WorkshopFilterKind, WorkshopFilterState } from '../components/workshop/workshopFilters'
+import { WORKSHOP_FAVORITES_LIMIT } from '../components/workshop/workshopFavorites'
+import { useWorkshopFavorites } from '../components/workshop/useWorkshopFavorites'
 
 const router = useRouter()
+const auth = useUserAuthStore()
+const {
+  favoriteIds,
+  writeFailed: favoriteWriteFailed,
+  isFavorite,
+  toggleFavorite: toggleFavoriteById,
+} = useWorkshopFavorites(() => auth.user?.id)
 
 const items = ref<WorkshopItem[]>([])
 const totalCount = ref(0)
@@ -208,6 +253,7 @@ const query = ref('')
 const typeFilter = ref<'all' | 'image' | 'video'>('all')
 const tagFilter = ref('')
 const categoryFilter = ref('')
+const favoritesOnly = ref(false)
 const detailOpen = ref(false)
 const detailItem = ref<WorkshopItem | null>(null)
 const brokenCovers = ref<Record<number, boolean>>({})
@@ -240,6 +286,8 @@ const filterState = computed<WorkshopFilterState>(() => ({
   type: typeFilter.value,
   tag: tagFilter.value,
   category: categoryFilter.value,
+  favoritesOnly: favoritesOnly.value,
+  favoriteIds: favoriteIds.value,
 }))
 const activeFilters = computed(() => workshopActiveFilters(filterState.value))
 const hasFilter = computed(() => activeFilters.value.length > 0)
@@ -247,15 +295,23 @@ const filtered = computed(() => items.value.filter((item) => workshopMatchesFilt
 const displayed = computed(() => filtered.value.slice(0, visibleLimit.value))
 const resultSummary = computed(() => {
   if (!hasFilter.value) return `共 ${totalCount.value} 件作品`
+  const favoritesNote = favoritesOnly.value ? `（收藏 ${favoriteIds.value.length} 件）` : ''
   // Lazy shelf: the filtered count only covers rows already loaded.
-  if (items.value.length < totalCount.value) return `已加载 ${items.value.length} / ${totalCount.value} 件，其中 ${filtered.value.length} 件符合筛选`
-  return `共 ${filtered.value.length} 件作品`
+  if (items.value.length < totalCount.value) return `已加载 ${items.value.length} / ${totalCount.value} 件，其中 ${filtered.value.length} 件符合筛选${favoritesNote}`
+  return `共 ${filtered.value.length} 件作品${favoritesNote}`
+})
+const favoriteEmpty = computed(() => favoritesOnly.value && favoriteIds.value.length === 0)
+const emptyTitle = computed(() => {
+  if (favoriteEmpty.value) return '还没有收藏'
+  return favoritesOnly.value ? '没有符合的收藏' : '没有匹配的作品'
 })
 const emptyMessage = computed(() => {
+  if (favoriteEmpty.value) return '点亮☆即可把喜欢的作品收进来；收藏按登录账号保存在本机浏览器里。'
   if (!activeFilters.value.length) return '暂时没有可显示的作品。'
   const labels = activeFilters.value.map((filter) => filter.label).join('、')
   const pending = Math.max(totalCount.value - items.value.length, 0)
   const hint = pending > 0 ? `还有 ${pending} 件作品未加载，可继续「加载更多」后再找。` : '可以清空筛选或更换关键词再试。'
+  if (favoritesOnly.value) return `已收藏 ${favoriteIds.value.length} 件，但已加载的作品里没有符合 ${labels} 的。${hint}`
   return `没有找到符合 ${labels} 的作品。${hint}`
 })
 const loadMoreHint = computed(() => {
@@ -263,7 +319,7 @@ const loadMoreHint = computed(() => {
   return `已显示 ${displayed.value.length} / ${hasFilter.value ? filtered.value.length : totalCount.value}`
 })
 
-watch([query, typeFilter, tagFilter, categoryFilter], () => { visibleLimit.value = 24 })
+watch([query, typeFilter, tagFilter, categoryFilter, favoritesOnly], () => { visibleLimit.value = 24 })
 
 let loadSeq = 0
 
@@ -364,18 +420,30 @@ async function bringToKlong(item: WorkshopItem): Promise<void> {
   }
 }
 
+function toggleFavorite(item: WorkshopItem): void {
+  const result = toggleFavoriteById(item.id)
+  if (result.outcome === 'full') {
+    toastError(`最多收藏 ${WORKSHOP_FAVORITES_LIMIT} 件作品，请先取消部分收藏`)
+    return
+  }
+  if (result.outcome === 'added') toastSuccess('已收藏，打开「只看收藏」即可集中查看')
+  else if (result.outcome === 'removed') toastInfo('已取消收藏')
+}
+
 function clearFilters(): void {
   query.value = ''
   typeFilter.value = 'all'
   tagFilter.value = ''
   categoryFilter.value = ''
+  favoritesOnly.value = false
 }
 
 function removeFilter(kind: WorkshopFilterKind): void {
   if (kind === 'query') query.value = ''
   else if (kind === 'type') typeFilter.value = 'all'
   else if (kind === 'category') categoryFilter.value = ''
-  else tagFilter.value = ''
+  else if (kind === 'tag') tagFilter.value = ''
+  else if (kind === 'favorite') favoritesOnly.value = false
 }
 
 onMounted(() => { void load() })
@@ -401,8 +469,18 @@ onMounted(() => { void load() })
 .up-wshophero p:last-child { margin: 0; max-width: 660px; color: hsl(var(--muted-foreground)); font-size: 12px; line-height: 1.7; }
 .up-wshophero__counts { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-wshophero__counts strong { color: hsl(var(--foreground)); font-family: var(--font-mono); font-size: 36px; line-height: 1; }
+.up-wshophero__favcount { margin-top: 4px; padding: 2px 8px; border: 1px solid hsl(var(--primary) / 0.28); border-radius: 999px; background: hsl(var(--primary) / 0.08); color: hsl(var(--primary)); font-size: 10px; line-height: 1.5; white-space: nowrap; }
 .up-wshoptools { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
 .up-wshoptools__search { flex: 1 1 300px; max-width: 480px; }
+.up-wshoptools__filters { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.up-wshopfavfilter { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 10px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / 0.3); color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1; cursor: pointer; }
+.up-wshopfavfilter:hover { color: hsl(var(--foreground)); border-color: hsl(var(--primary) / 0.35); }
+.up-wshopfavfilter.is-active { border-color: hsl(var(--primary) / 0.4); background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); }
+.up-wshopfavfilter:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 2px; }
+.up-wshopfavfilter__icon { flex: none; width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; }
+.up-wshopfavfilter.is-active .up-wshopfavfilter__icon { fill: currentColor; }
+.up-wshopfavfilter__count { display: inline-flex; align-items: center; justify-content: center; min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px; background: hsl(var(--card)); color: inherit; font-family: var(--font-mono); font-size: 10px; line-height: 1; }
+.up-wshopstoragehint { display: flex; align-items: center; gap: 5px; margin: -2px 0 10px; color: hsl(var(--muted-foreground)); font-size: 11px; }
 .up-wshoptools .up-viewtoggle { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid hsl(var(--border)); border-radius: 8px; background: hsl(var(--muted) / 0.3); }
 .up-wshoptools .up-viewtoggle button { min-height: 26px; padding: 0 9px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--muted-foreground)); font-size: 11px; cursor: pointer; }
 .up-wshoptools .up-viewtoggle button.is-active { background: hsl(var(--card)); color: hsl(var(--foreground)); box-shadow: 0 1px 2px hsl(var(--foreground) / 0.08); }
@@ -421,7 +499,7 @@ onMounted(() => { void load() })
 .up-wshopresult { margin: 0 0 10px; color: hsl(var(--muted-foreground)); font-size: 12px; }
 .up-wshopgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr)); gap: 12px; }
 .up-wshopmore { display: flex; justify-content: center; padding: 18px 0 4px; }
-.up-wshopcard { display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); transition: border-color 0.15s ease, transform 0.15s ease; }
+.up-wshopcard { position: relative; display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid hsl(var(--border)); border-radius: 14px; background: hsl(var(--card)); transition: border-color 0.15s ease, transform 0.15s ease; }
 .up-wshopcard:hover { border-color: hsl(var(--primary) / 0.35); transform: translateY(-1px); }
 .up-wshopcard__cover { position: relative; display: block; width: 100%; aspect-ratio: 4 / 3; padding: 0; overflow: hidden; border: 0; background: hsl(var(--muted)); cursor: pointer; }
 .up-wshopcard__cover img { width: 100%; height: 100%; object-fit: cover; transition: transform 0.25s ease; }
@@ -455,6 +533,8 @@ onMounted(() => { void load() })
   .up-wshophero { padding: 16px; }
   .up-wshophero h2 { font-size: 20px; }
   .up-wshophero__counts { align-items: flex-start; }
+  .up-wshoptools__filters { width: 100%; justify-content: flex-start; margin-left: 0; }
+  .up-wshopfavfilter { min-height: 32px; }
   .up-wshopfilterlabel { width: 100%; }
   .up-wshoptag { min-height: 32px; padding: 5px 11px; }
   .up-wshopfilterpill { min-height: 30px; }

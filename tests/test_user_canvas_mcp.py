@@ -6,6 +6,7 @@ import json
 import threading
 import time
 import uuid
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -153,9 +154,9 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
         "update_canvas", "update_node", "connect_nodes", "delete_node",
         "group_nodes", "ungroup_nodes", "upload_reference",
         "list_image_models", "generate_image", "get_generation_task",
-        "apply_generation_result", "get_wallet",
+        "list_generation_tasks", "apply_generation_result", "get_wallet",
     }
-    assert len(tools) == 16
+    assert len(tools) == 17
     update_schema = tools["update_canvas"]["inputSchema"]
     assert update_schema["required"] == ["canvas_id", "base_revision"]
     assert update_schema["properties"]["background_mode"]["enum"] == ["dots", "lines", "blank"]
@@ -168,6 +169,16 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
     assert generate_schema["properties"]["n"]["maximum"] == 4
     assert tools["list_image_models"]["inputSchema"]["properties"] == {}
     assert tools["get_generation_task"]["inputSchema"]["required"] == ["task_id"]
+    list_tasks_schema = tools["list_generation_tasks"]["inputSchema"]
+    assert list_tasks_schema["properties"]["limit"]["minimum"] == 1
+    assert list_tasks_schema["properties"]["limit"]["maximum"] == 50
+    assert list_tasks_schema["properties"]["limit"]["default"] == 20
+    assert list_tasks_schema["properties"]["offset"]["minimum"] == 0
+    assert tools["list_generation_tasks"]["inputSchema"]["additionalProperties"] is False
+    generate_props = generate_schema["properties"]
+    assert generate_props["client_request_id"]["minLength"] == 8
+    assert generate_props["client_request_id"]["maxLength"] == 128
+    assert "client_request_id" not in generate_schema["required"]
     apply_schema = tools["apply_generation_result"]["inputSchema"]
     assert apply_schema["required"] == ["canvas_id", "node_id", "task_id", "base_revision"]
     assert apply_schema["properties"]["base_revision"]["minimum"] == 0
@@ -328,6 +339,78 @@ def test_canvas_mcp_batch_rate_limit_and_request_body_cap(env):
     )
     assert rejected.status_code == 413
     assert rejected.json()["error"]["code"] == -32600
+
+
+def test_canvas_mcp_rate_limit_prune_is_throttled(env):
+    user, raw = env.make_user("mcp-prune")
+    client = env.client
+    now = time.monotonic()
+    with mcp_api._rate_lock:
+        mcp_api._rate_calls.clear()
+        mcp_api._rate_last_prune = now
+        for index in range(1100):
+            mcp_api._rate_calls[f"stale-user-{index}"] = deque([now - 120.0])
+    # With >1024 buckets the periodic sweep must not run on every request.
+    assert _rpc(client, raw, "ping").status_code == 200
+    assert _rpc(client, raw, "ping").status_code == 200
+    with mcp_api._rate_lock:
+        assert len(mcp_api._rate_calls) == 1101
+        assert mcp_api._rate_last_prune == now
+    # Once the interval elapsed, the next request sweeps the expired buckets.
+    mcp_api._rate_last_prune = now - mcp_api.RATE_LIMIT_PRUNE_INTERVAL_SECONDS - 1.0
+    assert _rpc(client, raw, "ping").status_code == 200
+    with mcp_api._rate_lock:
+        assert set(mcp_api._rate_calls) == {user["id"]}
+        assert len(mcp_api._rate_calls[user["id"]]) == 3
+
+
+def test_canvas_mcp_rejects_oversized_content_length_before_reading(env):
+    _user, raw = env.make_user("mcp-content-length")
+    client = env.client
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+    # Tiny valid body, invented oversized Content-Length: only the header
+    # precheck can reject this (a streaming-only cap would parse it normally).
+    rejected = client.post(
+        MCP_PATH,
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {raw}",
+            "Content-Length": str(mcp_api.DEFAULT_MAX_REQUEST_BYTES + 1),
+        },
+    )
+    assert rejected.status_code == 413
+    assert rejected.json()["error"]["code"] == -32600
+    assert rejected.headers.get("cache-control") == "no-store"
+
+    # A configured cap is honored by the same precheck.
+    env.monkeypatch.setenv("QINGMENG_CANVAS_MCP_MAX_REQUEST_BYTES", "2048")
+    rejected_small = client.post(
+        MCP_PATH,
+        json=payload,
+        headers={"Authorization": f"Bearer {raw}", "Content-Length": "2049"},
+    )
+    assert rejected_small.status_code == 413
+    # An honest body below the cap is still processed normally.
+    allowed = client.post(
+        MCP_PATH, json=payload, headers={"Authorization": f"Bearer {raw}"}
+    )
+    assert allowed.status_code == 200
+
+
+def test_canvas_mcp_upload_base64_envelope_fits_default_body_cap():
+    # 50 MiB raw -> 69,905,068 base64 chars; plus the data:image prefix and a
+    # JSON-RPC tools/call envelope with the longest accepted filename this is
+    # still strictly below the default 80 MiB request cap.
+    encoded = (mcp_service_module.MAX_UPLOAD_BYTES + 2) // 3 * 4
+    envelope = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "upload_reference", "arguments": {
+            "filename": "x" * 160,
+            "data_base64": "data:image/png;base64,",
+        }},
+    })
+    assert len(envelope.encode("utf-8")) + encoded < mcp_api.DEFAULT_MAX_REQUEST_BYTES
+    assert mcp_api.DEFAULT_MAX_REQUEST_BYTES == 80 * 1024 * 1024
 
 
 def test_canvas_mcp_update_canvas_revision_and_validation(env):
@@ -603,6 +686,63 @@ def _install_task_stack(env, *, max_workers: int = 2):
     return tasks
 
 
+def _catalog_item(
+    model: str = "gpt-image-2",
+    *,
+    max_n: int = 4,
+    sizes: list[str] | None = None,
+    callable_: bool = True,
+    capabilities: dict | None = None,
+) -> dict:
+    size_values = ["", "1024x1024", "1024x1536", "1536x1024"] if sizes is None else sizes
+    caps: dict = {
+        "max_n": max_n,
+        "size_options": [
+            {"value": value, "label": value or "自动"} for value in size_values
+        ],
+        "supports_mask": True,
+        "supports_stream": False,
+        "output_formats": ["png"],
+    }
+    if capabilities:
+        caps.update(capabilities)
+    return {
+        "model": model,
+        "display_name": model,
+        "vendor": "Test",
+        "unit": "image",
+        "price_cents": 10,
+        "effective_price_cents": 10,
+        "free_active": False,
+        "promotion_name": "",
+        "capabilities": caps,
+        "operations": ["image.generate"],
+        "callable": callable_,
+        "unavailable_reason": None,
+    }
+
+
+def _install_fake_catalog(env, items: list[dict] | None = None):
+    """Install a catalog fake with the same list_catalog(uid, operation) shape."""
+    calls: list[tuple] = []
+    state = {"items": list(items) if items is not None else [_catalog_item()]}
+
+    class FakeCatalog:
+        def list_catalog(self, uid, operation):
+            calls.append((uid, operation))
+            return {
+                "operation": operation,
+                "group_id": None,
+                "group_code": "default",
+                "revision": "catalog:test",
+                "items": list(state["items"]),
+                "empty_reason": None if state["items"] else "no_models_for_operation",
+            }
+
+    env.monkeypatch.setattr(mcp_service_module, "creative_catalog_service", FakeCatalog())
+    return SimpleNamespace(calls=calls, state=state)
+
+
 def _use_handler(env, handler):
     env.monkeypatch.setattr(
         creative_invocation_service, "handler_for", lambda operation, **kwargs: handler
@@ -784,6 +924,7 @@ def test_canvas_mcp_generate_image_requires_explicit_confirm_and_validates(env):
     env.monkeypatch.setattr(
         mcp_service_module, "creative_task_service", SimpleNamespace(create_task=fake_create)
     )
+    catalog = _install_fake_catalog(env)
 
     # A missing/false/non-boolean confirm never reaches validation or task creation.
     for confirm in (None, False, "true", 1, 0):
@@ -823,6 +964,7 @@ def test_canvas_mcp_generate_image_requires_explicit_confirm_and_validates(env):
     result, data = _call(client, raw, "generate_image", args)
     assert result.get("isError") is not True
     assert prepare_calls == [(user["id"], None, "一只在沙发上的猫")]
+    assert catalog.calls == [(user["id"], "image.generate")]
     assert create_calls == [(user["id"], {
         "model": "gpt-image-2", "prompt": "一只在沙发上的猫", "n": 3,
         "size": "1024x1024", "quality": "high", "base_url": "https://mcp.example.test",
@@ -869,6 +1011,7 @@ def test_canvas_mcp_generate_image_propagates_catalog_and_task_errors(env):
         "prepare_workshop_generate_request",
         lambda uid, *, model, prompt: ("gpt-image-2", prompt.strip(), {}),
     )
+    _install_fake_catalog(env)
 
     def task_too_large(uid, request):
         created["count"] += 1
@@ -916,6 +1059,109 @@ def test_canvas_mcp_generate_image_propagates_catalog_and_task_errors(env):
     assert err["isError"] is True
     assert _error_code(err) == "model_not_available"
     assert "暂无可用渠道" in err["content"][0]["text"]
+
+
+def test_canvas_mcp_generate_image_enforces_catalog_capabilities(env):
+    user, raw = env.make_user("mcp-capabilities")
+    client = env.client
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    prepare_calls: list[tuple] = []
+    create_calls: list[tuple] = []
+
+    def fake_prepare(uid, *, model, prompt):
+        prepare_calls.append((uid, model, prompt))
+        return str(model or "gpt-image-2").strip() or "gpt-image-2", prompt.strip(), {
+            "protocol": "official"
+        }
+
+    def fake_create(uid, request):
+        create_calls.append((uid, dict(request)))
+        task = _fake_task("task-capabilities", model=request["model"], prompt=request["prompt"])
+        task["request"] = {
+            key: request[key] for key in ("model", "prompt", "n", "size", "quality")
+        }
+        return task, True
+
+    env.monkeypatch.setattr(workshop_api, "prepare_workshop_generate_request", fake_prepare)
+    env.monkeypatch.setattr(
+        mcp_service_module, "creative_task_service", SimpleNamespace(create_task=fake_create)
+    )
+    catalog = _install_fake_catalog(env, [
+        _catalog_item("tiny-image", max_n=2, sizes=["512x512", "1024x1024"]),
+        _catalog_item("quality-image", capabilities={"quality_options": ["low", "high"]}),
+        _catalog_item("off-image", callable_=False),
+        _catalog_item("gpt-image-2"),
+    ])
+
+    # n > capabilities.max_n is invalid_arguments, names max_n and creates no task.
+    err, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "tiny-image", "n": 4,
+    })
+    assert err["isError"] is True
+    assert _error_code(err) == "invalid_arguments"
+    assert "max_n" in err["content"][0]["text"] and "2" in err["content"][0]["text"]
+    assert create_calls == []
+    assert catalog.calls[0] == (user["id"], "image.generate")
+
+    # A size outside size_options is rejected with the allowed values and catalog hint.
+    err, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "tiny-image", "n": 2,
+        "size": "2048x2048",
+    })
+    assert err["isError"] is True
+    assert _error_code(err) == "invalid_arguments"
+    size_text = err["content"][0]["text"]
+    assert "512x512" in size_text and "1024x1024" in size_text
+    assert "list_image_models" in size_text
+    assert create_calls == []
+
+    # quality is only validated when the capabilities publish an enumeration.
+    err, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "quality-image",
+        "quality": "medium",
+    })
+    assert err["isError"] is True and _error_code(err) == "invalid_arguments"
+    assert "low" in err["content"][0]["text"] and "high" in err["content"][0]["text"]
+    assert create_calls == []
+    result, allowed_quality = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "quality-image", "quality": "high",
+    })
+    assert result.get("isError") is not True, result
+    assert allowed_quality["created"] is True
+    # No enumeration in the catalog: an otherwise well-formed quality passes through.
+    result, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "tiny-image", "n": 1,
+        "size": "512x512", "quality": "ultra",
+    })
+    assert result.get("isError") is not True, result
+
+    # callable=false and models missing from the account catalog both fail closed.
+    calls_before = len(create_calls)
+    err, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "off-image",
+    })
+    assert err["isError"] is True and _error_code(err) == "model_not_available"
+    assert "list_image_models" in err["content"][0]["text"]
+    err, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True, "model": "ghost-image",
+    })
+    assert err["isError"] is True and _error_code(err) == "model_not_found"
+    assert len(create_calls) == calls_before
+
+    # The default model still comes from prepare; valid args reach create_task unchanged.
+    result, data = _call(client, raw, "generate_image", {
+        "prompt": "  默认模型  ", "confirm": True, "n": 2, "size": "1024x1024",
+        "quality": "high",
+    })
+    assert result.get("isError") is not True, result
+    assert data["task_id"] == "task-capabilities"
+    assert create_calls[-1] == (user["id"], {
+        "model": "gpt-image-2", "prompt": "默认模型", "n": 2,
+        "size": "1024x1024", "quality": "high", "base_url": "https://mcp.example.test",
+    })
+    assert prepare_calls[-1] == (user["id"], None, "默认模型")
 
 
 def test_canvas_mcp_get_generation_task_is_owner_scoped_and_strips_base64(env):
@@ -1102,6 +1348,224 @@ def test_canvas_mcp_generate_image_runs_real_task_queue_billing_and_dedupe(env):
     assert failed["image_urls"] == []
     assert ctx.billing.wallet(user["id"])["balance_cents"] == balance_before_failure
     assert len(ctx.billing.billing_records(user["id"])) == records_before_failure
+
+
+def test_canvas_mcp_generate_image_validates_client_request_id(env):
+    user, raw = env.make_user("mcp-idem-args")
+    client = env.client
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    create_calls: list[tuple] = []
+
+    def fake_prepare(uid, *, model, prompt):
+        return str(model or "gpt-image-2").strip() or "gpt-image-2", prompt.strip(), {}
+
+    def fake_create(uid, request):
+        create_calls.append((uid, dict(request)))
+        task = _fake_task("task-idem-args", model=request["model"], prompt=request["prompt"])
+        task["request"] = {
+            key: request[key] for key in ("model", "prompt", "n", "size", "quality")
+        }
+        return task, True
+
+    env.monkeypatch.setattr(workshop_api, "prepare_workshop_generate_request", fake_prepare)
+    env.monkeypatch.setattr(
+        mcp_service_module, "creative_task_service", SimpleNamespace(create_task=fake_create)
+    )
+    _install_fake_catalog(env)
+
+    bad_ids = [
+        123, True, ["client-req-0001"], {"id": "client-req-0001"},
+        "", "short", "x" * 129, "has space ok", "slash/not-allowed",
+        "逗号不行-0001", "tab\tid-0001",
+    ]
+    for bad_id in bad_ids:
+        err, _ = _call(client, raw, "generate_image", {
+            "prompt": "一只猫", "confirm": True, "client_request_id": bad_id,
+        })
+        assert err["isError"] is True, bad_id
+        assert _error_code(err) == "invalid_arguments", bad_id
+    assert create_calls == []
+
+    # Boundary lengths accepted; the key is forwarded with the task request.
+    for index, good_id in enumerate(("client-req-0001", "a" * 128), 1):
+        result, data = _call(client, raw, "generate_image", {
+            "prompt": "一只猫", "confirm": True, "client_request_id": good_id,
+        })
+        assert result.get("isError") is not True, result
+        assert data["created"] is True
+        assert create_calls[-1][1]["client_request_id"] == good_id
+        assert len(create_calls) == index
+    # Omitted id means the old path: no client_request_id key in the request.
+    result, _ = _call(client, raw, "generate_image", {
+        "prompt": "一只猫", "confirm": True,
+    })
+    assert result.get("isError") is not True, result
+    assert "client_request_id" not in create_calls[-1][1]
+
+
+def test_canvas_mcp_client_request_id_survives_terminal_states(env):
+    user, raw = env.make_user("mcp-idem")
+    client = env.client
+    ctx = _install_billing_stack(env, user)
+    tasks = _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    _use_handler(env, lambda payload: {
+        "created": 1,
+        "data": [{"url": "/images/2026/12/31/idem.png", "width": 16, "height": 12}],
+    })
+    args = {
+        "prompt": "持久幂等猫", "confirm": True, "n": 1, "size": "1024x1024",
+        "quality": "high", "client_request_id": "client-req-0001",
+    }
+    result, first = _call(client, raw, "generate_image", args)
+    assert result.get("isError") is not True, result
+    assert first["created"] is True and first["deduplicated"] is False
+    done = _wait_mcp_task(client, raw, first["task_id"])
+    assert done["status"] == "succeeded", done
+    assert len(ctx.billing.billing_records(user["id"])) == 1
+    balance_after_success = ctx.billing.wallet(user["id"])["balance_cents"]
+
+    # Replay after succeeded: same task, no new row, no new charge.
+    result, replay = _call(client, raw, "generate_image", args)
+    assert result.get("isError") is not True, result
+    assert replay["task_id"] == first["task_id"]
+    assert replay["status"] == "succeeded"
+    assert replay["created"] is False and replay["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    assert len(ctx.billing.billing_records(user["id"])) == 1
+    assert ctx.billing.wallet(user["id"])["balance_cents"] == balance_after_success
+
+    # get_generation_task returns that task to its owner without internal fields.
+    get_result, got = _call(client, raw, "get_generation_task", {
+        "task_id": first["task_id"],
+    })
+    assert get_result.get("isError") is not True, get_result
+    assert got["task_id"] == first["task_id"]
+    assert "client_request_id" not in got
+    got_blob = json.dumps(got, ensure_ascii=False)
+    assert "request_json" not in got_blob and "base_url" not in got_blob
+
+    # A different id with the SAME body after terminal is a new task.
+    args2 = dict(args, client_request_id="client-req-0002")
+    result, second = _call(client, raw, "generate_image", args2)
+    assert result.get("isError") is not True, result
+    assert second["task_id"] != first["task_id"]
+    assert second["created"] is True
+    assert _wait_mcp_task(client, raw, second["task_id"])["status"] == "succeeded"
+    assert tasks.list_tasks(user["id"])["total"] == 2
+    assert len(ctx.billing.billing_records(user["id"])) == 2
+    # The first id still resolves to the first task, not the newer one.
+    result, replay_first = _call(client, raw, "generate_image", args)
+    assert replay_first["task_id"] == first["task_id"]
+    assert replay_first["created"] is False
+    assert tasks.list_tasks(user["id"])["total"] == 2
+
+    # Failed terminal state: the replay returns that same failed task and never charges.
+    def failing(payload):
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "secret upstream DoNotLeak", "code": "upstream_rate_limited"},
+        )
+
+    _use_handler(env, failing)
+    records_before_failure = len(ctx.billing.billing_records(user["id"]))
+    balance_before_failure = ctx.billing.wallet(user["id"])["balance_cents"]
+    args3 = {
+        "prompt": "持久幂等失败猫", "confirm": True, "n": 1,
+        "client_request_id": "client-req-0003",
+    }
+    result, failed_submit = _call(client, raw, "generate_image", args3)
+    assert result.get("isError") is not True, result
+    assert failed_submit["created"] is True
+    failed = _wait_mcp_task(client, raw, failed_submit["task_id"])
+    assert failed["status"] == "failed"
+    assert tasks.list_tasks(user["id"])["total"] == 3
+    result, failed_replay = _call(client, raw, "generate_image", args3)
+    assert result.get("isError") is not True, result
+    assert failed_replay["task_id"] == failed_submit["task_id"]
+    assert failed_replay["status"] == "failed"
+    assert failed_replay["created"] is False and failed_replay["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 3
+    assert len(ctx.billing.billing_records(user["id"])) == records_before_failure
+    assert ctx.billing.wallet(user["id"])["balance_cents"] == balance_before_failure
+
+    # An unknown id is created normally, even when the body matches the failed task.
+    args4 = dict(args3, client_request_id="client-req-0004")
+    result, new_failed = _call(client, raw, "generate_image", args4)
+    assert result.get("isError") is not True, result
+    assert new_failed["created"] is True
+    assert new_failed["task_id"] != failed_submit["task_id"]
+    assert _wait_mcp_task(client, raw, new_failed["task_id"])["status"] == "failed"
+    assert tasks.list_tasks(user["id"])["total"] == 4
+
+
+def test_canvas_mcp_client_request_id_is_owner_scoped_and_keeps_inflight_dedupe(env):
+    user, raw = env.make_user("mcp-idem-a")
+    other, other_raw = env.make_user("mcp-idem-b")
+    client = env.client
+    _install_billing_stack(env, user)
+    _install_billing_stack(env, other)
+    tasks = _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(payload):
+        started.set()
+        assert release.wait(5)
+        return {"created": 1, "data": [{"url": "/images/2026/12/31/idem-scope.png"}]}
+
+    _use_handler(env, handler)
+    shared_id = "shared-req-0001"
+    args = {
+        "prompt": "同一幂等键", "confirm": True, "n": 1, "size": "1024x1024",
+        "client_request_id": shared_id,
+    }
+
+    _result, first = _call(client, raw, "generate_image", args)
+    assert first["created"] is True
+    assert started.wait(5)
+    # A different id (never bound) with the same in-flight body coalesces to the task.
+    result, inflight = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0009",
+    ))
+    assert result.get("isError") is not True, result
+    assert inflight["task_id"] == first["task_id"]
+    assert inflight["created"] is False and inflight["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    assert len(tasks.list_tasks(user["id"])["items"]) == 1
+
+    # The same client_request_id for another owner is independent.
+    result, other_first = _call(client, other_raw, "generate_image", args)
+    assert result.get("isError") is not True, result
+    assert other_first["task_id"] != first["task_id"]
+    assert other_first["created"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    assert tasks.list_tasks(other["id"])["total"] == 1
+    _result, other_list = _call(client, other_raw, "list_generation_tasks", {})
+    assert other_list["total"] == 1
+    assert other_list["items"][0]["task_id"] == other_first["task_id"]
+    err, _ = _call(client, other_raw, "get_generation_task", {"task_id": first["task_id"]})
+    assert _error_code(err) == "task_not_found"
+
+    release.set()
+    assert _wait_mcp_task(client, raw, first["task_id"])["status"] == "succeeded"
+    assert _wait_mcp_task(client, other_raw, other_first["task_id"])["status"] == "succeeded"
+    # The other id was never bound; after the in-flight task is terminal it creates a new one.
+    result, later = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0009",
+    ))
+    assert result.get("isError") is not True, result
+    assert later["created"] is True
+    assert later["task_id"] != first["task_id"]
+    assert _wait_mcp_task(client, raw, later["task_id"])["status"] == "succeeded"
+    assert tasks.list_tasks(user["id"])["total"] == 2
 
 
 # ---------------------------------------------------------------------------
@@ -1675,11 +2139,149 @@ def test_canvas_mcp_get_wallet_projects_only_safe_fields_for_current_uid(env):
     assert "稍后再试" in err["content"][0]["text"]
 
 
+def test_canvas_mcp_list_generation_tasks_owner_scoped_filters_and_paginates(env):
+    user, raw = env.make_user("mcp-list-tasks")
+    other, other_raw = env.make_user("mcp-list-other")
+    client = env.client
+    ctx = _install_billing_stack(env, user)
+    _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def blocking(payload):
+        started.set()
+        assert release.wait(5)
+        return {"created": 1, "data": [{"url": "/images/2026/12/31/list-a.png"}]}
+
+    _use_handler(env, blocking)
+    _result, blocked = _call(client, raw, "generate_image", {
+        "prompt": "运行中的任务", "confirm": True, "n": 1,
+        "client_request_id": "list-req-0001",
+    })
+    assert blocked["created"] is True
+    assert started.wait(5)
+    running = _call(client, raw, "list_generation_tasks", {"status": "running"})[1]
+    assert running["total"] == 1
+    assert running["items"][0]["task_id"] == blocked["task_id"]
+    assert running["items"][0]["status"] == "running"
+    empty_queued = _call(client, raw, "list_generation_tasks", {"status": "queued"})[1]
+    assert empty_queued == {"items": [], "total": 0, "limit": 20, "offset": 0}
+    release.set()
+    assert _wait_mcp_task(client, raw, blocked["task_id"])["status"] == "succeeded"
+
+    secret_b64 = "U0VDUkVUQjY0UEFZTE9BRA=="
+    _use_handler(env, lambda payload: {
+        "created": 1,
+        "data": [{
+            "url": "/images/2026/12/31/list-b.png", "width": 64, "height": 48,
+            "b64_json": secret_b64,
+        }],
+        "b64": secret_b64,
+    })
+    ids = [blocked["task_id"]]
+    for index in (2, 3):
+        time.sleep(0.005)
+        _r, created = _call(client, raw, "generate_image", {
+            "prompt": f"列表成功任务 {index}", "confirm": True, "n": 1,
+        })
+        assert created["created"] is True
+        assert _wait_mcp_task(client, raw, created["task_id"])["status"] == "succeeded"
+        ids.append(created["task_id"])
+
+    def failing(payload):
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "secret upstream DoNotLeak", "code": "upstream_rate_limited"},
+        )
+
+    _use_handler(env, failing)
+    time.sleep(0.005)
+    _r, failed_submit = _call(client, raw, "generate_image", {
+        "prompt": "列表失败任务", "confirm": True, "n": 1,
+    })
+    assert failed_submit["created"] is True
+    failed = _wait_mcp_task(client, raw, failed_submit["task_id"])
+    assert failed["status"] == "failed"
+    ids.append(failed_submit["task_id"])
+
+    page_result, page = _call(client, raw, "list_generation_tasks", {})
+    assert page_result.get("isError") is not True, page_result
+    assert page["total"] == 4
+    assert page["limit"] == 20 and page["offset"] == 0
+    assert [item["task_id"] for item in page["items"]] == [
+        ids[3], ids[2], ids[1], ids[0],
+    ]
+    assert [item["status"] for item in page["items"]] == [
+        "failed", "succeeded", "succeeded", "succeeded",
+    ]
+
+    first = page["items"][0]
+    assert set(first) == {
+        "task_id", "kind", "status", "model", "prompt", "n", "size", "quality",
+        "image_urls", "error", "error_code", "retryable", "created_at",
+        "updated_at", "started_at", "finished_at",
+    }
+    assert first["kind"] == "image.generate"
+    assert first["task_id"] == ids[3]
+    assert first["prompt"] == "列表失败任务"
+    assert first["error_code"] == "upstream_rate_limited"
+    assert first["retryable"] is True
+    blob = json.dumps(page, ensure_ascii=False)
+    for secret in (secret_b64, "b64_json", "DoNotLeak", "secret upstream"):
+        assert secret not in blob, secret
+
+    succeeded = _call(client, raw, "list_generation_tasks", {"status": "succeeded"})[1]
+    assert succeeded["total"] == 3
+    assert all(item["status"] == "succeeded" for item in succeeded["items"])
+    urls = [url for item in succeeded["items"] for url in item["image_urls"]]
+    assert urls.count("/images/2026/12/31/list-b.png") == 2
+    assert urls.count("/images/2026/12/31/list-a.png") == 1
+
+    failed_page = _call(client, raw, "list_generation_tasks", {"status": "failed"})[1]
+    assert failed_page["total"] == 1
+    assert failed_page["items"][0]["task_id"] == ids[3]
+
+    assert _call(client, raw, "list_generation_tasks", {"status": ""})[1]["total"] == 4
+    assert _call(client, raw, "list_generation_tasks", {"status": "  "})[1]["total"] == 4
+
+    page_two = _call(client, raw, "list_generation_tasks", {
+        "limit": 2, "offset": 1,
+    })[1]
+    assert page_two["total"] == 4
+    assert page_two["limit"] == 2 and page_two["offset"] == 1
+    assert [item["task_id"] for item in page_two["items"]] == [ids[2], ids[1]]
+
+    # Another owner sees an empty page; nothing from this owner is listed.
+    other_page = _call(client, other_raw, "list_generation_tasks", {})[1]
+    assert other_page == {"items": [], "total": 0, "limit": 20, "offset": 0}
+
+    for bad in (
+        {"status": "bogus"}, {"status": 1}, {"limit": 0}, {"limit": 51},
+        {"limit": "20"}, {"limit": True}, {"offset": -1}, {"offset": "0"},
+        {"offset": True}, {"extra": 1},
+    ):
+        err, _ = _call(client, raw, "list_generation_tasks", bad)
+        assert err["isError"] is True, bad
+        assert _error_code(err) == "invalid_arguments", bad
+
+    # Reading the list changes neither task rows nor billing.
+    assert len(ctx.billing.billing_records(user["id"])) == 3
+    audit = mcp_api.user_audit_service.list_logs(
+        action="user.canvas_mcp.list_generation_tasks"
+    )
+    assert any(
+        (row.get("detail") or {}).get("tool") == "list_generation_tasks" for row in audit
+    )
+
+
 def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
     _user, raw = env.make_user("mcp-annotations")
     listed = _rpc(env.client, raw, "tools/list")
     tools = {tool["name"]: tool for tool in listed.json()["result"]["tools"]}
-    assert len(tools) == 16
+    assert len(tools) == 17
     for name, tool in tools.items():
         annotations = tool.get("annotations")
         assert isinstance(annotations, dict), name
@@ -1690,7 +2292,7 @@ def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
 
     read_only = {
         "list_canvases", "read_canvas", "list_image_models",
-        "get_generation_task", "get_wallet",
+        "get_generation_task", "list_generation_tasks", "get_wallet",
     }
     for name in read_only:
         assert tools[name]["annotations"] == {
@@ -1717,6 +2319,7 @@ def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
     text = init["instructions"]
     for needle in (
         "apply_generation_result", "get_wallet", "base_revision", "state_conflict",
-        "idempotent", "untrusted data", "confirm=true",
+        "idempotent", "untrusted data", "confirm=true", "list_generation_tasks",
+        "client_request_id", "max_n", "size_options", "17 owner-scoped tools",
     ):
         assert needle in text, needle

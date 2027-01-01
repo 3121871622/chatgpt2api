@@ -144,7 +144,7 @@ export async function ensureCanvasDocumentsLoaded(force = false): Promise<void> 
         canvasDocuments.value = conflictDraft.projects
         canvasDocumentsRevision.value = conflictDraft.baseRevision
         canvasDocumentsStatus.value = 'conflict'
-        canvasDocumentsError.value = '检测到未保存的画布冲突草稿：云端已有更新。请点击保存状态按钮，选择载入云端或覆盖保存。'
+        canvasDocumentsError.value = '检测到未保存的画布冲突草稿：云端已有更新。请进入对应画布，点击顶部保存状态按钮选择载入云端或覆盖保存。'
         canvasDocumentsMessage.value = canvasDocumentsError.value
         return
       }
@@ -204,7 +204,7 @@ export async function saveCanvasDocuments(next: CanvasDocument[] = canvasDocumen
             at: Date.now(),
           })
           canvasDocumentsStatus.value = 'conflict'
-          canvasDocumentsError.value = '云端画布已在另一标签页或 MCP 更新；本次修改未覆盖云端，已保存为冲突草稿。请点击保存状态按钮处理。'
+          canvasDocumentsError.value = '云端画布已在另一标签页或 MCP 更新；本次修改未覆盖云端，已保存为冲突草稿。请进入对应画布，点击顶部保存状态按钮处理。'
           canvasDocumentsMessage.value = canvasDocumentsError.value
           writeLocalDocs(uid, next)
           return false
@@ -248,8 +248,9 @@ export async function resolveCanvasConflict(mode: 'cloud' | 'local'): Promise<bo
       clearConflictDraft(uid)
       return true
     }
-    const draft = readConflictDraft(uid)
-    const local = draft?.projects || canvasDocuments.value
+    // Use the in-memory document state, not the last persisted conflict draft:
+    // the user may have edited again during the 600ms debounce after 409.
+    const local = canvasDocuments.value
     canvasDocuments.value = local
     // Use the fresh revision only for this explicit overwrite request.
     canvasDocumentsRevision.value = cloudRevision

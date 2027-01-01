@@ -38,15 +38,20 @@ from utils.log import logger
 
 DEFAULT_RATE_LIMIT_PER_MINUTE = 120
 DEFAULT_MAX_REQUEST_BYTES = 80 * 1024 * 1024
+RATE_LIMIT_WINDOW_SECONDS = 60.0
+RATE_LIMIT_PRUNE_INTERVAL_SECONDS = 60.0
 
 _rate_lock = threading.Lock()
 _rate_calls: dict[str, deque[float]] = {}
+_rate_last_prune = 0.0
 
 
 def reset_rate_limits() -> None:
     """Test helper; production callers should not need this."""
+    global _rate_last_prune
     with _rate_lock:
         _rate_calls.clear()
+        _rate_last_prune = 0.0
 
 
 def _rate_limit_per_minute() -> int:
@@ -65,13 +70,26 @@ def _max_request_bytes() -> int:
         return DEFAULT_MAX_REQUEST_BYTES
 
 
+def _prune_rate_buckets_locked(now: float) -> None:
+    """Drop expired timestamps from every bucket; caller holds _rate_lock."""
+    for key in list(_rate_calls):
+        bucket = _rate_calls.get(key)
+        if bucket is None:
+            continue
+        while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW_SECONDS:
+            bucket.popleft()
+        if not bucket:
+            _rate_calls.pop(key, None)
+
+
 def _check_rate_limit(uid: str, cost: int = 1) -> None:
+    global _rate_last_prune
     now = time.monotonic()
     limit = _rate_limit_per_minute()
     cost = max(1, min(int(cost), max(1, limit)))
     with _rate_lock:
         bucket = _rate_calls.setdefault(uid, deque())
-        while bucket and now - bucket[0] >= 60.0:
+        while bucket and now - bucket[0] >= RATE_LIMIT_WINDOW_SECONDS:
             bucket.popleft()
         if len(bucket) + cost > limit:
             raise HTTPException(
@@ -80,13 +98,14 @@ def _check_rate_limit(uid: str, cost: int = 1) -> None:
                 headers={"Retry-After": "60"},
             )
         bucket.extend([now] * cost)
-        # Drop obviously inactive buckets so per-user rate limit state cannot
-        # grow without bound in a long-lived process.
-        if len(_rate_calls) > 1024:
-            for key in list(_rate_calls):
-                other = _rate_calls.get(key)
-                if other is not None and (not other or now - other[-1] >= 60.0):
-                    _rate_calls.pop(key, None)
+        # Drop inactive buckets so per-user rate limit state cannot grow without
+        # bound.  A full sweep on EVERY request would serialize all callers
+        # under the lock, so it is throttled to at most one sweep per interval.
+        # Expired timestamps in live buckets are pruned so a constantly active
+        # bucket stops growing after the window.
+        if now - _rate_last_prune >= RATE_LIMIT_PRUNE_INTERVAL_SECONDS:
+            _rate_last_prune = now
+            _prune_rate_buckets_locked(now)
 
 
 def _require_canvas_mcp_user(authorization: str | None) -> dict[str, Any]:
@@ -119,6 +138,14 @@ def _rpc_result(request_id: object, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
 
+def _request_too_large_response() -> JSONResponse:
+    return JSONResponse(
+        _rpc_error(None, -32600, "Request body too large"),
+        status_code=413,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 def _tool_audit(
     user: dict[str, Any],
     tool_name: str,
@@ -146,7 +173,13 @@ def _tool_audit(
             user,
             f"user.canvas_mcp.{tool_name}",
             target_type=(
-                "creative_task" if task_id else ("user" if tool_name == "get_wallet" else "canvas")
+                "creative_task"
+                if task_id
+                else (
+                    "user"
+                    if tool_name in {"get_wallet", "list_generation_tasks"}
+                    else "canvas"
+                )
             ),
             target_id=task_id or canvas_id or str(user.get("id") or ""),
             summary=f"Canvas MCP：{tool_name} {'成功' if ok else '失败'}",
@@ -189,7 +222,7 @@ async def _handle_message(
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "qingmeng-canvas", "version": str(getattr(config, "app_version", "") or "")},
             "instructions": (
-                "This server exposes 16 owner-scoped tools. "
+                "This server exposes 17 owner-scoped tools. "
                 "Read the user's infinite canvas with list_canvases/read_canvas. "
                 "Write through create_canvas/update_canvas/create_node/update_node/connect_nodes/"
                 "delete_node/group_nodes/ungroup_nodes; upload_reference stores local image bytes. "
@@ -206,10 +239,21 @@ async def _handle_message(
                 "Image generation is a real, billable action on the user's own wallet: first call "
                 "get_wallet and list_image_models (both read-only) to check the balance and callable "
                 "image.generate models and prices. "
+                "list_generation_tasks is a read-only page of the user's own tasks (optional "
+                "status/limit/offset; no result/base64). "
+                "generate_image also validates the selected model's catalog capabilities: "
+                "n <= capabilities.max_n, size must be in capabilities.size_options (omit size for the "
+                "model default), and quality only when the catalog enumerates it; invalid arguments are "
+                "rejected without creating a task. For a safe retry after a network timeout, pass the "
+                "same optional client_request_id (8-128 safe chars) as the first call: the same owner "
+                "and id always returns the original task (created=false, deduplicated=true) even after "
+                "it succeeded or failed, so it never creates a second billable task; use a new id for a "
+                "new generation. Without an id, identical in-flight requests still coalesce. "
                 "Call generate_image only after the user explicitly agrees to spend their balance, and pass "
                 "confirm=true; without confirm=true it refuses and creates no task. It reuses the existing task "
                 "queue, content review and LoggedCall billing (failed tasks are not charged), and never retries "
-                "or submits twice on its own. Poll get_generation_task until status is succeeded or failed, then "
+                "or submits twice on its own. Poll get_generation_task (or list_generation_tasks) until status "
+                "is succeeded or failed, then "
                 "call apply_generation_result with canvas_id, node_id, task_id and base_revision to append the "
                 "task's image_urls to an existing image node (deduplicated), set its primary image and write "
                 "its prompt/model/size/quality metadata. It is idempotent for the same task_id, rejects "
@@ -303,18 +347,24 @@ def create_router() -> APIRouter:
         # messages are charged below so a single HTTP request cannot bypass
         # the per-minute limit.
         _check_rate_limit(uid)
+        max_bytes = _max_request_bytes()
+        # Reject an honestly-declared oversized body before reading a single
+        # chunk.  Requests without Content-Length still hit the streaming cap.
+        declared_length = request.headers.get("content-length")
+        if declared_length is not None:
+            try:
+                declared_bytes = int(declared_length)
+            except (TypeError, ValueError):
+                declared_bytes = -1
+            if declared_bytes > max_bytes:
+                return _request_too_large_response()
         chunks: list[bytes] = []
         total_bytes = 0
-        max_bytes = _max_request_bytes()
         try:
             async for chunk in request.stream():
                 total_bytes += len(chunk)
                 if total_bytes > max_bytes:
-                    return JSONResponse(
-                        _rpc_error(None, -32600, "Request body too large"),
-                        status_code=413,
-                        headers={"Cache-Control": "no-store"},
-                    )
+                    return _request_too_large_response()
                 chunks.append(chunk)
             payload = json.loads(b"".join(chunks))
         except (ValueError, TypeError):

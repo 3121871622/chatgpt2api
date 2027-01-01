@@ -409,6 +409,26 @@ export function resolveMentionPrompt(
     const nextLine = source.indexOf('\n', at + 1)
     if (nextLine >= 0) scanEnd = Math.min(scanEnd, nextLine)
 
+    // Prefer a literal unique title before trying a '#suffix'. This keeps
+    // titles such as "C#1234" working and prevents an unrelated node whose id
+    // ends in 1234 from hijacking `@C#1234`.
+    let plainTitleMatch: { info: CanvasMentionInfo; end: number } | null = null
+    for (const info of legacyTitles) {
+      if (!source.startsWith(info.title, at + 1)) continue
+      const tokenEnd = at + 1 + info.title.length
+      if (source[tokenEnd] === '#') continue
+      if (!isMentionBoundaryChar(source[tokenEnd])) continue
+      plainTitleMatch = { info, end: tokenEnd }
+      break
+    }
+    if (plainTitleMatch) {
+      if (plainTitleMatch.info.node.type === 'text' && textValue(plainTitleMatch.info.node.metadata?.content).trim()) {
+        tokens.push({ start: at, end: plainTitleMatch.end, info: plainTitleMatch.info })
+      }
+      cursor = plainTitleMatch.end
+      continue
+    }
+
     let suffixToken: { info: CanvasMentionInfo; end: number } | null = null
     let sawSuffixShape = false
     if (at + 2 < scanEnd && !/\s/.test(source[at + 1])) {
@@ -419,12 +439,27 @@ export function resolveMentionPrompt(
           while (suffixEnd < source.length && MENTION_SUFFIX_CHAR.test(source[suffixEnd])) suffixEnd += 1
           const suffix = source.slice(hashAt + 1, suffixEnd)
           if (suffix.length >= MENTION_SUFFIX_MIN_LENGTH && isMentionBoundaryChar(source[suffixEnd])) {
-            const matches = infos.filter((info) => mentionSuffixMatches(info.node, suffix))
+            // A '#' inside a real title (e.g. "C#1234") is not an id suffix.
+            // The text before '#' must be that node's normalized title before
+            // suffix matching is allowed; otherwise an unrelated node whose id
+            // happens to end in the same digits could hijack the reference.
+            const baseTitle = normalizeMentionTitle(source.slice(at + 1, hashAt))
+            const baseHasTitle = infos.some((info) => normalizeMentionTitle(info.title) === baseTitle)
+            let matches = infos.filter((info) => (
+              normalizeMentionTitle(info.title) === baseTitle
+              && mentionSuffixMatches(info.node, suffix)
+            ))
+            if (!matches.length && baseHasTitle) {
+              // Duplicate was renamed after a suffixed token was inserted:
+              // the old title still names a sibling, so preserve the stable
+              // id-suffix lookup for that legacy token.
+              matches = infos.filter((info) => mentionSuffixMatches(info.node, suffix))
+            }
             if (matches.length === 1) {
               suffixToken = { info: matches[0], end: suffixEnd }
               break
             }
-            sawSuffixShape = true
+            if (baseHasTitle) sawSuffixShape = true
           }
         }
         hashAt = source.indexOf('#', hashAt + 1)

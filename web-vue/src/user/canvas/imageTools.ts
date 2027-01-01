@@ -312,3 +312,76 @@ export function parseCanvasCutoutHandoff(
     at,
   }
 }
+
+// ------------------------------------------------------------- mask repaint
+
+/** Same wording Klong sends when an edit request carries a mask. */
+export const CANVAS_MASK_INSTRUCTION = '已上传蒙版：请仅重绘蒙版透明区域，其他区域保持原样。'
+
+/**
+ * The prompt shown in the panel stays untouched; only the submitted copy gets
+ * the "repaint the transparent mask area only" instruction appended. An empty
+ * prompt returns '' so callers keep their existing "请先输入提示词" validation.
+ */
+export function canvasMaskPrompt(prompt: string): string {
+  const text = String(prompt ?? '').trim()
+  if (!text) return ''
+  return `${text}\n\n${CANVAS_MASK_INSTRUCTION}`
+}
+
+export interface CanvasMaskSource {
+  nodeId: string
+  /** Image id inside `metadata.images` that was the primary image when painted. */
+  sourceImageId: string
+  /** Normalized absolute URL of that primary image. */
+  sourceUrl: string
+}
+
+export interface CanvasMaskTarget {
+  nodeId: string
+  imageId: string
+  imageUrl: string
+}
+
+/**
+ * A Canvas mask is bound to the exact node AND primary image it was painted
+ * on. Switching thumbnails / upscaling / cropping changes the primary image,
+ * so an old mask must never be uploaded against the new picture.
+ */
+export function canvasMaskSourceMatches(
+  mask: CanvasMaskSource | null | undefined,
+  target: CanvasMaskTarget | null | undefined,
+): boolean {
+  if (!mask || !target) return false
+  return Boolean(mask.nodeId) && mask.nodeId === target.nodeId
+    && Boolean(mask.sourceImageId) && mask.sourceImageId === target.imageId
+    && Boolean(mask.sourceUrl) && mask.sourceUrl === target.imageUrl
+}
+
+export interface CanvasMaskGuardInput {
+  nodeType: string
+  nodeId: string
+  imageId: string
+  imageUrl: string
+  mask: CanvasMaskSource | null | undefined
+  supportsMask: boolean
+}
+
+/**
+ * User-facing reason the pending mask cannot be submitted; '' means the
+ * request may proceed. The generator panel renders this message AND
+ * generateForNode re-checks it before building a request, so an unsupported
+ * model or a stale source image can never produce a paid edit call.
+ */
+export function canvasMaskBlockReason(input: CanvasMaskGuardInput): string {
+  const mask = input.mask
+  if (!mask) return ''
+  if (input.nodeType !== 'image') return '局部重绘蒙版只能用于图片节点，请清除蒙版后重试。'
+  if (mask.nodeId !== input.nodeId) return '局部重绘蒙版属于其他节点，请清除蒙版后重试。'
+  if (!input.imageId || !input.imageUrl) return '当前节点没有可用图片，请清除局部重绘蒙版后重试。'
+  if (!canvasMaskSourceMatches(mask, { nodeId: input.nodeId, imageId: input.imageId, imageUrl: input.imageUrl })) {
+    return '当前主图已变化，请重新绘制或清除局部重绘蒙版。'
+  }
+  if (!input.supportsMask) return '当前模型不支持蒙版局部重绘，请更换支持蒙版的模型或清除蒙版。'
+  return ''
+}
