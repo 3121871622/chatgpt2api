@@ -218,11 +218,16 @@ def test_text_content_filter_sees_instruction_and_content_and_never_calls_provid
             "mode": "rewrite",
             "instruction": "润色指令",
             "content": "待改写原文",
+            "history": [
+                {"role": "user", "content": "历史用户敏感标记"},
+                {"role": "assistant", "content": "历史助手敏感标记"},
+            ],
         },
     )
 
     assert response.status_code == 400
     assert reviewed and "润色指令" in reviewed[0] and "待改写原文" in reviewed[0]
+    assert "历史用户敏感标记" in reviewed[0] and "历史助手敏感标记" in reviewed[0]
     # A filtered request is a failed LoggedCall: no billing record, wallet untouched.
     assert ctx.billing.billing_records(ctx.user["id"]) == []
     assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] == before_balance

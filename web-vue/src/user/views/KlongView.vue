@@ -24,11 +24,37 @@
         </div>
         <div v-if="showSessions" class="up-klong__sessions">
           <div class="up-klong__sessionshead"><strong>历史会话</strong><span class="up-field__hint">{{ sessions.length }} / 20 条已保存</span><button type="button" class="up-btn up-btn--sm" @click="saveSession">保存当前对话</button></div>
-          <p v-if="!sessions.length" class="up-field__hint">还没有保存的历史会话：对话有内容后点「保存当前对话」，之后可载入/删除。</p>
-          <article v-for="item in sessions" :key="item.id" class="up-klong__sessionrow">
-            <button type="button" class="up-linkbtn up-klong__sessionopen" @click="loadSession(item)"><strong>{{ item.title }}</strong><span>{{ item.messages.length }} 条 · {{ new Date(item.updatedAt).toLocaleString('zh-CN') }}</span></button>
-            <button type="button" class="up-linkbtn" @click="deleteSession(item.id)">删除</button>
-          </article>
+          <p v-if="!sessions.length" class="up-field__hint">还没有保存的历史会话：对话有内容后点「保存当前对话」，之后可载入/删除、按文件夹整理。</p>
+          <template v-else>
+            <div class="up-klong__sessiontools">
+              <input v-model="sessionQuery" class="up-input up-klong__sessionsearch" type="search" maxlength="80" placeholder="搜索标题或对话内容" aria-label="搜索历史会话" autocomplete="off" />
+              <button type="button" class="up-btn up-btn--sm" @click="createFolder">新建文件夹</button>
+            </div>
+            <div class="up-klong__folderchips" role="group" aria-label="按文件夹筛选历史会话">
+              <button v-for="option in sessionFolderOptions" :key="option.value" type="button" class="up-klong__folderchip" :class="{ 'is-active': sessionFolderFilterResolved === option.value }" :aria-pressed="sessionFolderFilterResolved === option.value" @click="sessionFolderFilter = option.value"><span class="up-klong__folderchipname">{{ option.label }}</span><span class="up-klong__folderchipcount">{{ option.count }}</span></button>
+            </div>
+            <p v-if="!sessionFolders.length" class="up-field__hint">还没有文件夹：点「新建文件夹」把历史会话分组；删除文件夹不会删除会话。</p>
+            <div v-else-if="activeSessionFolder" class="up-klong__folderactions">
+              <span class="up-field__hint">当前文件夹：{{ activeSessionFolder.name }}</span>
+              <button type="button" class="up-linkbtn" @click="renameFolder(activeSessionFolder.id)">重命名</button>
+              <button type="button" class="up-linkbtn" @click="deleteFolder(activeSessionFolder.id)">删除文件夹</button>
+            </div>
+            <div class="up-klong__sessionmeta">
+              <span class="up-field__hint" role="status" aria-live="polite">命中 {{ filteredSessions.length }} / {{ sessions.length }} 条</span>
+              <button v-if="sessionQuery.trim() || sessionFolderFilterResolved !== 'all'" type="button" class="up-linkbtn" @click="clearSessionFilters">清除筛选</button>
+            </div>
+            <p v-if="sessionFolderMessage" class="up-klong__err" role="alert">{{ sessionFolderMessage }}</p>
+            <p v-if="sessionFoldersWriteFailed" class="up-field__hint">本地存储不可用：文件夹只在本次打开期间有效，刷新后会丢失。</p>
+            <p v-if="!filteredSessions.length" class="up-field__hint">{{ sessionEmptyHint }}</p>
+            <article v-for="item in filteredSessions" :key="item.id" class="up-klong__sessionrow">
+              <button type="button" class="up-linkbtn up-klong__sessionopen" @click="loadSession(item)"><strong>{{ item.title }}</strong><span>{{ item.messages.length }} 条 · {{ new Date(item.updatedAt).toLocaleString('zh-CN') }}</span></button>
+              <select class="up-input up-klong__sessionmove" :value="sessionFolderValue(item)" :aria-label="`「${item.title}」所在的文件夹`" @change="moveSessionFolder(item.id, $event)">
+                <option value="">未分组</option>
+                <option v-for="folder in sessionFolders" :key="folder.id" :value="folder.id">{{ folder.name }}</option>
+              </select>
+              <button type="button" class="up-linkbtn" @click="deleteSession(item.id)">删除</button>
+            </article>
+          </template>
         </div>
         <div v-if="!messages.length" class="up-klong__empty">
           <UiIcon name="sparkles" :size="30" />
@@ -220,6 +246,22 @@ import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import KlongTabs from '../components/KlongTabs.vue'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
+import {
+  KLONG_SESSION_FILTER_ALL,
+  activeKlongSessionFolder,
+  createKlongSessionFolder,
+  deleteKlongSessionFolder,
+  deleteKlongSessionFolderPlan,
+  effectiveKlongSessionFolderId,
+  filterKlongSessions,
+  klongSessionFolderFilterOptions,
+  klongSessionFolderFilterValue,
+  moveKlongSessionToFolder,
+  normalizeKlongSessionFolderFilter,
+  normalizeKlongSessionFolderId,
+  renameKlongSessionFolder,
+} from '../components/klong/klongSessionFolders'
+import { useKlongSessionFolders } from '../components/klong/useKlongSessionFolders'
 import { cancelWorkshopTaskPolls, errorMessage, isWorkshopTaskCancelled, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
 import { useCreativeCloudState } from '../composables/useCreativeCloudState'
@@ -259,7 +301,7 @@ type KlongMessage = {
   /** The settings and billing snapshot of the latest explicit generation for this reply. */
   generation?: KlongGeneration
 }
-type KlongSession = { id: string; title: string; messages: KlongMessage[]; updatedAt: number }
+type KlongSession = { id: string; title: string; messages: KlongMessage[]; updatedAt: number; folderId?: string }
 
 const KLONG_GENERATION_STATUSES: KlongGeneration['status'][] = ['submitting', 'queued', 'running', 'succeeded', 'failed', 'detached']
 
@@ -318,12 +360,16 @@ function normalizeKlongSessions(raw: unknown): KlongSession[] {
   return raw
     .filter((item) => item && typeof item.id === 'string' && typeof item.title === 'string' && Array.isArray(item.messages))
     .slice(0, 20)
-    .map((item): KlongSession => ({
-      id: item.id,
-      title: item.title,
-      messages: Array.isArray(item.messages) ? normalizeKlongMessages(item.messages, 0) : [],
-      updatedAt: Number(item.updatedAt) || Date.now(),
-    }))
+    .map((item): KlongSession => {
+      const folderId = normalizeKlongSessionFolderId(item.folderId)
+      return {
+        id: item.id,
+        title: item.title,
+        messages: Array.isArray(item.messages) ? normalizeKlongMessages(item.messages, 0) : [],
+        updatedAt: Number(item.updatedAt) || Date.now(),
+        ...(folderId ? { folderId } : {}),
+      }
+    })
 }
 
 const KEY = 'qm_klong_agent_chat_v1'
@@ -368,6 +414,31 @@ const klongCloud = useCreativeCloudState({
 })
 const { status: klongCloudStatus, message: klongCloudMessage } = klongCloud
 const showSessions = ref(false)
+const sessionQuery = ref('')
+const sessionFolderFilter = ref(KLONG_SESSION_FILTER_ALL)
+const sessionFolderMessage = ref('')
+const {
+  folders: sessionFolders,
+  writeFailed: sessionFoldersWriteFailed,
+  persist: persistSessionFolders,
+} = useKlongSessionFolders(() => auth.user?.id)
+const sessionFolderFilterResolved = computed(() => normalizeKlongSessionFolderFilter(sessionFolderFilter.value, sessionFolders.value))
+const activeSessionFolder = computed(() => activeKlongSessionFolder(sessionFolderFilterResolved.value, sessionFolders.value))
+const sessionFolderOptions = computed(() => klongSessionFolderFilterOptions(sessions.value, sessionFolders.value))
+const filteredSessions = computed(() => filterKlongSessions(sessions.value, {
+  folder: sessionFolderFilterResolved.value,
+  query: sessionQuery.value,
+}, sessionFolders.value))
+const sessionEmptyHint = computed(() => (
+  sessionQuery.value.trim()
+    ? '没有匹配的历史会话：换个关键词，或点「清除筛选」查看全部。'
+    : '这个筛选下还没有会话；切回「全部」，用会话右侧的下拉把它移进文件夹。'
+))
+watch(() => String(auth.user?.id ?? ''), () => {
+  sessionFolderFilter.value = KLONG_SESSION_FILTER_ALL
+  sessionQuery.value = ''
+  sessionFolderMessage.value = ''
+}, { flush: 'sync' })
 const chatImportInput = ref<HTMLInputElement | null>(null)
 const skillId = ref('none')
 const activeSkill = computed(() => skills.find((skill) => skill.id === skillId.value) || skills[0])
@@ -786,12 +857,14 @@ function saveSession(): void {
   if (value === null) return
   const title = value.trim().slice(0, 60)
   if (!title) { error.value = '会话名称不能为空'; return }
+  const folder = activeSessionFolder.value
   sessions.value = [{
     id: id(), title, messages: JSON.parse(JSON.stringify(messages.value)) as KlongMessage[], updatedAt: Date.now(),
+    ...(folder ? { folderId: folder.id } : {}),
   }, ...sessions.value].slice(0, 20)
   persistSessions()
   error.value = ''
-  toastSuccess(`已保存历史会话「${title}」`)
+  toastSuccess(folder ? `已保存历史会话「${title}」到文件夹「${folder.name}」` : `已保存历史会话「${title}」`)
 }
 function loadSession(item: KlongSession): void {
   if (messages.value.length && !window.confirm(`载入「${item.title}」会替换当前对话，继续吗？`)) return
@@ -805,6 +878,74 @@ function deleteSession(sessionId: string): void {
   sessions.value = sessions.value.filter((item) => item.id !== sessionId)
   persistSessions()
   toastSuccess('已删除历史会话')
+}
+function sessionFolderValue(item: { folderId?: unknown } | null | undefined): string {
+  return effectiveKlongSessionFolderId(item, sessionFolders.value)
+}
+function clearSessionFilters(): void {
+  sessionQuery.value = ''
+  sessionFolderFilter.value = KLONG_SESSION_FILTER_ALL
+  sessionFolderMessage.value = ''
+}
+function createFolder(): void {
+  const value = window.prompt('新建文件夹名称')
+  if (value === null) return
+  const result = createKlongSessionFolder(sessionFolders.value, value, id())
+  if (!result.ok || !result.folder) { sessionFolderMessage.value = result.message; return }
+  sessionFolders.value = result.folders
+  persistSessionFolders()
+  sessionFolderMessage.value = ''
+  toastSuccess(`已新建文件夹「${result.folder.name}」`)
+}
+function renameFolder(folderId: string): void {
+  const folder = sessionFolders.value.find((item) => item.id === folderId)
+  if (!folder) { sessionFolderMessage.value = '文件夹不存在，可能已被删除'; return }
+  const value = window.prompt('重命名文件夹', folder.name)
+  if (value === null) return
+  const result = renameKlongSessionFolder(sessionFolders.value, folderId, value)
+  if (!result.ok || !result.folder) { sessionFolderMessage.value = result.message; return }
+  sessionFolders.value = result.folders
+  persistSessionFolders()
+  sessionFolderMessage.value = ''
+  toastSuccess(`文件夹已重命名为「${result.folder.name}」`)
+}
+function deleteFolder(folderId: string): void {
+  const folder = sessionFolders.value.find((item) => item.id === folderId)
+  if (!folder) { sessionFolderMessage.value = '文件夹不存在，可能已被删除'; return }
+  const plan = deleteKlongSessionFolderPlan(sessions.value, folderId)
+  const detail = plan.cleared
+    ? `其中 ${plan.cleared} 条会话会移到「未分组」，不会被删除。`
+    : '里面没有会话。'
+  if (!window.confirm(`删除文件夹「${folder.name}」吗？${detail}`)) return
+  const result = deleteKlongSessionFolder(sessionFolders.value, folderId)
+  if (!result.ok) { sessionFolderMessage.value = result.message; return }
+  sessionFolders.value = result.folders
+  persistSessionFolders()
+  if (plan.cleared) {
+    sessions.value = plan.sessions
+    persistSessions()
+  }
+  if (sessionFolderFilter.value === klongSessionFolderFilterValue(folderId)) {
+    sessionFolderFilter.value = KLONG_SESSION_FILTER_ALL
+  }
+  sessionFolderMessage.value = ''
+  toastSuccess(plan.cleared
+    ? `已删除文件夹「${folder.name}」，${plan.cleared} 条会话移到未分组`
+    : `已删除文件夹「${folder.name}」`)
+}
+function moveSessionFolder(sessionId: string, event: Event): void {
+  const select = event.target as HTMLSelectElement
+  const result = moveKlongSessionToFolder(sessions.value, sessionId, select.value, sessionFolders.value)
+  if (!result.ok) {
+    sessionFolderMessage.value = result.message
+    select.value = sessionFolderValue(sessions.value.find((item) => item.id === sessionId))
+    return
+  }
+  sessions.value = result.sessions
+  persistSessions()
+  sessionFolderMessage.value = ''
+  const folder = sessionFolders.value.find((item) => item.id === select.value)
+  toastSuccess(folder ? `已移到文件夹「${folder.name}」` : '已移到未分组')
 }
 
 function exportChat(): void {
@@ -866,7 +1007,18 @@ onBeforeUnmount(() => { cancelWorkshopTaskPolls(); save(); clearReference() })
 .up-klong__sessionshead { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .up-klong__sessionshead strong { margin-right: 2px; }
 .up-klong__sessionshead button { margin-left: auto; }
-.up-klong__sessionrow { display: flex; align-items: center; gap: 6px; border-top: 1px solid hsl(var(--border)); padding-top: 5px; }
+.up-klong__sessiontools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.up-klong__sessionsearch { flex: 1 1 170px; min-width: 0; }
+.up-klong__folderchips { display: flex; flex-wrap: wrap; gap: 5px; }
+.up-klong__folderchip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-height: 26px; padding: 2px 8px; border: 1px solid hsl(var(--border)); border-radius: 7px; background: transparent; color: hsl(var(--foreground)); font-size: 11px; line-height: 1.4; cursor: pointer; }
+.up-klong__folderchip:hover { background: hsl(var(--muted) / 0.6); }
+.up-klong__folderchip.is-active { border-color: hsl(var(--primary)); background: hsl(var(--primary) / 0.1); color: hsl(var(--primary)); }
+.up-klong__folderchipname { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.up-klong__folderchipcount { flex: none; font-size: 10px; opacity: .75; }
+.up-klong__folderactions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.up-klong__sessionmeta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.up-klong__sessionrow { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; border-top: 1px solid hsl(var(--border)); padding-top: 5px; }
+.up-klong__sessionmove { flex: 0 1 116px; min-width: 84px; max-width: 140px; font-size: 11px; padding: 2px 5px; }
 .up-klong__sessionopen { flex: 1; text-align: left; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .up-klong__sessionopen strong { font-size: 12px; overflow-wrap: anywhere; }
 .up-klong__sessionopen span { font-size: 10px; color: hsl(var(--muted-foreground)); }

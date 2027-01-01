@@ -91,6 +91,80 @@
           <button v-if="canRestoreSource" type="button" class="up-btn up-btn--sm" :disabled="running" title="回到本次底图最初的图片（可用撤销恢复刚才的编辑）" @click.stop="restoreSourceOrigin">恢复原图</button>
           <span class="up-field__hint">本地处理，不扣费<span v-if="sourceDims"> · 当前 {{ sourceDims.width }} × {{ sourceDims.height }} px</span></span>
         </div>
+        <div v-if="sourcePreview" class="up-genboxedit__erasebar" role="group" aria-label="AI 消除">
+          <button
+            type="button"
+            class="up-btn up-btn--sm"
+            :class="{ 'up-btn--primary': !!eraseDraft }"
+            :disabled="running || eraseLoading"
+            :aria-busy="eraseLoading"
+            :title="eraseDraft ? '重新打开蒙版编辑器，调整已涂抹的消除区域' : '在底图上圈选要移除的对象；应用蒙版并确认后才会调用模型'"
+            data-erase-entry="source"
+            @click="openEraseEditor"
+          >
+            <UiIcon :name="eraseLoading ? 'loader' : 'sparkles'" :size="14" />{{ eraseLoading ? '读取底图…' : 'AI 消除' }}
+          </button>
+          <span class="up-field__hint">圈选要移除的对象；应用蒙版并点「开始消除」后才会上传并计费。</span>
+        </div>
+        <div v-if="eraseError" class="up-alert up-alert--warning" role="alert" data-erase-error><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ eraseError }}</div></div>
+        <section v-if="eraseDraft" class="up-genboxedit__erasepanel" aria-label="AI 消除确认" data-erase-panel>
+          <div class="up-genboxedit__erasehead">
+            <div>
+              <p class="up-kicker">AI ERASE · 确认后才计费</p>
+              <h3>AI 消除（蒙版已就绪）</h3>
+            </div>
+            <button type="button" class="up-linkbtn" :disabled="running || eraseBusy" @click="clearEraseDraft">清除蒙版</button>
+          </div>
+          <div class="up-genboxedit__erasepreviews">
+            <figure>
+              <img :src="eraseDraft.sourcePreview" alt="AI 消除底图" />
+              <figcaption>底图</figcaption>
+            </figure>
+            <figure>
+              <img :src="eraseDraft.maskPreview" alt="AI 消除蒙版（透明区域将被重绘）" />
+              <figcaption>蒙版 · 透明 = 重绘</figcaption>
+            </figure>
+          </div>
+          <p class="up-field__hint">蒙版已应用但尚未调用模型：只有点击「开始消除」才会把当前底图 + 蒙版提交到图像编辑接口并计费。</p>
+          <label for="genbox-erase-prompt" class="up-label">消除要求 <span class="up-required">*</span></label>
+          <textarea
+            id="genbox-erase-prompt"
+            v-model="erasePrompt"
+            class="up-textarea"
+            rows="3"
+            :maxlength="ERASE_PROMPT_MAX"
+            placeholder="说明要移除什么、背景如何补全"
+            :disabled="eraseBusy"
+          ></textarea>
+          <div class="up-genboxedit__erasecontrols">
+            <label>消除模型
+              <select v-model="eraseModel" class="up-input" :disabled="eraseBusy">
+                <option v-for="item in eraseModels" :key="item.model" :value="item.model">{{ item.display_name || item.model }} · {{ priceText(item) }}</option>
+              </select>
+            </label>
+            <label>质量
+              <select v-model="eraseQuality" class="up-input" :disabled="eraseBusy">
+                <option value="auto">自动</option><option value="high">高质量</option><option value="medium">标准</option><option value="low">快速</option>
+              </select>
+            </label>
+            <label>尺寸
+              <select v-model="eraseSize" class="up-input" :disabled="eraseBusy">
+                <option v-for="option in eraseSizeOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
+              </select>
+            </label>
+          </div>
+          <p v-if="imageModelsLoading && !imageModels.length" class="up-field__hint">正在读取支持图片编辑的模型…</p>
+          <p v-else-if="imageModelsLoaded && !eraseModels.length" class="up-field__hint">当前分组没有支持蒙版局部重绘的图片模型，无法提交 AI 消除。</p>
+          <p class="up-field__hint">{{ eraseBillingHint }}</p>
+          <p class="up-field__hint">使用当前账号余额计费；调用失败不扣费（以平台调用账单为准）。只上传当前底图和蒙版，页面上的红色批注不会发送。</p>
+          <div v-if="eraseBlock" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ eraseBlock }}</div></div>
+          <div class="up-genboxedit__eraseactions">
+            <button type="button" class="up-btn up-btn--sm" :disabled="running || eraseBusy" @click="openEraseEditor">重新涂抹</button>
+            <button type="button" class="up-btn up-btn--primary" :disabled="!!eraseBlock || running || eraseBusy" data-erase-confirm @click="startErase">
+              <UiIcon :name="eraseBusy ? 'loader' : 'sparkles'" :size="16" />{{ eraseBusy ? '正在消除…' : '开始消除' }}
+            </button>
+          </div>
+        </section>
         <div v-if="annotationMode" class="up-genboxedit__tools">
           <button v-for="tool in drawTools" :key="tool.id" type="button" class="up-btn up-btn--sm" :class="{ 'up-btn--primary': drawTool === tool.id }" @click.stop="drawTool = tool.id">{{ tool.label }}</button>
           <span style="flex: 1 1 auto"></span>
@@ -151,7 +225,7 @@
         <div class="up-genboxedit__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费；助手优化按文本模型 token 计费。</span>
           <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !modelAvailable || (!sourceFile && !sourceUrl)" @click="generate">
-            <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? '正在改图…' : '生成改图' }}
+            <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? (eraseBusy ? '正在消除…' : '正在改图…') : '生成改图' }}
           </button>
         </div>
         <div v-if="error" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ error }}</div></div>
@@ -177,6 +251,7 @@
           <div class="up-genboxedit__versionactions">
             <button type="button" class="up-btn up-btn--sm up-btn--primary" :disabled="!latest.after" @click="useAsSource(latest.after)">以此结果继续改图</button>
             <button type="button" class="up-btn up-btn--sm" :disabled="!latest.after" @click="saveLatest">存入媒体库</button>
+            <button v-if="latest.after" type="button" class="up-btn up-btn--sm" :disabled="running || eraseLoading" title="以此结果为新底图，圈选并移除对象" data-erase-entry="version" @click="eraseFromVersion(latest.after)">AI 消除</button>
             <a v-if="latest.after" :href="latest.after" target="_blank" rel="noopener noreferrer" class="up-btn up-btn--sm">打开结果原图</a>
             <span v-if="latest.after" class="up-genboxedit__reuselabel">二次创作</span>
             <GenBoxImageActions v-if="latest.after" :url="latest.after" :prompt="latest.prompt" :model="latest.model" />
@@ -205,6 +280,15 @@
       @close="closeTransformDialog"
       @apply="applyTransformResult"
     />
+    <KlongMaskEditor
+      :open="eraseOpen"
+      :reference-file="eraseEditor?.sourceFile || null"
+      :existing-mask="eraseDraft?.mask || null"
+      title="AI 消除 · 圈选要移除的区域"
+      eyebrow="GENBOX · AI 消除"
+      @close="closeEraseEditor"
+      @apply="applyEraseMask"
+    />
   </div>
 </template>
 
@@ -212,20 +296,31 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import CreativeGroupSelect from '../components/CreativeGroupSelect.vue'
+import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import GenBoxCropDialog from '../components/genbox/GenBoxCropDialog.vue'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
 import GenBoxTransformDialog from '../components/genbox/GenBoxTransformDialog.vue'
+import {
+  GENBOX_ERASE_DEFAULT_PROMPT,
+  GENBOX_ERASE_MAX_SOURCE_BYTES,
+  GENBOX_ERASE_PROMPT_MAX,
+  GENBOX_ERASE_SOURCE_MESSAGE,
+  genboxEraseBlockReason,
+  genboxEraseForm,
+  genboxEraseSourceUrl,
+} from '../components/genbox/genboxErase'
 import type { LocalImageEditResult } from '../components/genbox/genboxImageOps'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { errorMessage, workshopApi } from '../api'
 import { useCreativeCatalog } from '../composables/useCreativeCatalog'
+import { normalizeModelCapabilities } from '../composables/useModelCapabilities'
 import { GENBOX_EDIT_ACTIVE_KEY, GENBOX_EDIT_VERSIONS_KEY, readCreativeItem, writeCreativeItem } from '../creativeStorage'
-import { priceText } from '../format'
+import { effectivePriceCents, formatMoney, priceIsFree, priceText, priceUnitShort } from '../format'
 import { addGenBoxLibrary } from '../genboxLibrary'
 import { MAX_STORED_EDIT_VERSIONS, persistableImageUrl, readStoredHistoryArray, writeStoredHistoryArray } from '../genboxHistory'
 import { useUserAuthStore } from '../stores/auth'
-import { toastSuccess } from '../toast'
+import { toastError, toastSuccess } from '../toast'
 
 const route = useRoute()
 
@@ -239,6 +334,9 @@ type ShapeBounds = { left: number; top: number; right: number; bottom: number }
 type Point = { x: number; y: number }
 type EditSnapshot = { prompt: string; annotations: Annotation[]; shapes: DrawShape[]; versions: EditVersion[]; activeId: string; sourceId: string }
 type SourceState = { id: string; file: File | null; url: string; preview: string; objectUrl: string; name: string }
+/** One "AI 消除" selection: the bytes painted on and the frozen version.before value. */
+type EraseSource = { sourceId: string; sourceFile: File; sourcePreview: string; sourceUrl: string; before: string }
+type EraseDraft = EraseSource & { mask: File; maskPreview: string }
 type ShapeInteraction =
   | { kind: 'move'; shapeId: string; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
   | { kind: 'resize'; shapeId: string; handle: ShapeHandle; startPoint: Point; startShape: DrawShape; bounds: ShapeBounds; captureEl: Element | null }
@@ -276,6 +374,26 @@ const modelAvailable = computed(
 const chatModelAvailable = computed(
   () => !!chatModel.value && chatModels.value.some((item) => item.model === chatModel.value),
 )
+/** AI 消除 only offers models whose image.edit capabilities allow a mask. */
+const eraseModels = computed(() =>
+  imageModels.value.filter((item) => normalizeModelCapabilities(item.capabilities).supports_mask),
+)
+const eraseActiveModel = computed(() => eraseModels.value.find((item) => item.model === eraseModel.value) || null)
+const eraseCapabilities = computed(() => normalizeModelCapabilities(eraseActiveModel.value?.capabilities))
+const eraseSizeOptions = computed(() => eraseCapabilities.value.size_options)
+const eraseSupportsMask = computed(() => !!eraseActiveModel.value && eraseCapabilities.value.supports_mask)
+const eraseModelAvailable = computed(
+  () => !!eraseModel.value && eraseModels.value.some((item) => item.model === eraseModel.value),
+)
+const eraseBillingHint = computed(() => {
+  const item = eraseActiveModel.value
+  if (!item) return '请选择支持蒙版的图片编辑模型（暂无可用模型时不会发起调用）。'
+  if (priceIsFree(item)) return '当前消除模型免费，本次不产生模型费用。'
+  const cents = effectivePriceCents(item)
+  if (item.unit === 'image') return `本次约 ${formatMoney(cents)}（1 张 × ${formatMoney(cents)}，按当前单价；实际以调用账单为准）。`
+  if (item.unit === 'token') return `按 token 用量计费（${priceText(item)}），提交前无法精确预估，实际以调用账单为准。`
+  return `按 ${priceUnitShort(item.unit)} 计费（${priceText(item)}），实际以调用账单为准。`
+})
 function reloadModels(): void {
   void reloadImageModels()
   void reloadChatModels()
@@ -292,6 +410,17 @@ const sourceOriginId = ref('')
 const sourceDims = ref<{ width: number; height: number } | null>(null)
 const cropOpen = ref(false)
 const transformOpen = ref(false)
+const eraseOpen = ref(false)
+const eraseEditor = ref<EraseSource | null>(null)
+const eraseDraft = ref<EraseDraft | null>(null)
+const eraseLoading = ref(false)
+const eraseBusy = ref(false)
+const erasePrompt = ref('')
+const eraseModel = ref('')
+const eraseQuality = ref('auto')
+const eraseSize = ref('')
+const eraseError = ref('')
+let eraseLoadSeq = 0
 const versions = ref<EditVersion[]>([])
 const activeId = ref('')
 const auth = useUserAuthStore()
@@ -350,6 +479,15 @@ const uid = (): string => `${Date.now().toString(36)}-${Math.random().toString(3
 const canRestoreSource = computed(
   () => !!sourceOriginId.value && !!currentSourceId.value && currentSourceId.value !== sourceOriginId.value,
 )
+const eraseBlock = computed(() => genboxEraseBlockReason({
+  hasDraft: !!eraseDraft.value,
+  sourceId: eraseDraft.value?.sourceId || '',
+  currentSourceId: currentSourceId.value,
+  prompt: erasePrompt.value,
+  model: eraseModel.value,
+  modelAvailable: eraseModelAvailable.value,
+  supportsMask: eraseSupportsMask.value,
+}))
 
 function adoptSourceState(state: SourceState): void {
   sourceFile.value = state.file
@@ -540,7 +678,7 @@ async function redoHistory(): Promise<void> {
 
 function handleHistoryKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || event.isComposing) return
-  if (cropOpen.value || transformOpen.value) return
+  if (cropOpen.value || transformOpen.value || eraseOpen.value) return
   if (!(event.ctrlKey || event.metaKey) || event.altKey) return
   const key = event.key.toLowerCase()
   const isUndo = key === 'z' && !event.shiftKey
@@ -565,13 +703,15 @@ function pickFile(event: Event): void {
   initHistory()
   error.value = ''
 }
-function useAsSource(url: string, name = '来自上一个改图结果'): void {
+function useAsSource(url: string, name = '来自上一个改图结果', focusPrompt = true): void {
   setSourceOrigin({ file: null, url, preview: url, objectUrl: '', name })
   prompt.value = ''
   resetAnnotationState()
   initHistory()
-  document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
-  document.getElementById('genbox-edit-prompt')?.focus()
+  if (focusPrompt) {
+    document.getElementById('genbox-edit-prompt')?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    document.getElementById('genbox-edit-prompt')?.focus()
+  }
 }
 function onSourceImageLoad(event: Event): void {
   const img = event.target as HTMLImageElement
@@ -1046,6 +1186,173 @@ async function generate(): Promise<void> {
   }
 }
 
+// ------------------------------------------------------------ AI 消除 (mask)
+
+function clearEraseDraft(): void {
+  const draft = eraseDraft.value
+  if (draft?.maskPreview) {
+    URL.revokeObjectURL(draft.maskPreview)
+    createdObjectUrls.delete(draft.maskPreview)
+  }
+  eraseDraft.value = null
+  erasePrompt.value = ''
+  eraseError.value = ''
+  eraseOpen.value = false
+  eraseEditor.value = null
+}
+
+function clearEraseState(): void {
+  eraseLoadSeq += 1
+  eraseLoading.value = false
+  clearEraseDraft()
+}
+
+function closeEraseEditor(): void {
+  // Cancelling the dialog keeps an already-applied mask (KlongMaskEditor's contract).
+  eraseOpen.value = false
+  eraseEditor.value = null
+}
+
+async function openEraseEditor(): Promise<void> {
+  if (running.value || eraseLoading.value) return
+  if (!sourcePreview.value) { eraseError.value = '请先选择底图，再使用 AI 消除'; return }
+  eraseError.value = ''
+  const draft = eraseDraft.value
+  if (draft) {
+    if (draft.sourceId !== currentSourceId.value) { clearEraseDraft(); return }
+    eraseEditor.value = {
+      sourceId: draft.sourceId,
+      sourceFile: draft.sourceFile,
+      sourcePreview: draft.sourcePreview,
+      sourceUrl: draft.sourceUrl,
+      before: draft.before,
+    }
+    eraseOpen.value = true
+    return
+  }
+  const seq = ++eraseLoadSeq
+  const sourceId = currentSourceId.value
+  const preview = sourcePreview.value
+  const normalized = normalizedSource()
+  const before = sourceFile.value ? (sourceObjectUrl.value || normalized) : normalized
+  eraseLoading.value = true
+  try {
+    let file = sourceFile.value
+    if (!file) {
+      // The mask editor must paint on real bytes. Only the local File or a
+      // same-origin URL may be fetched; external links are never proxied here.
+      const url = genboxEraseSourceUrl(sourceUrl.value, window.location.origin)
+      if (!url) throw new Error(GENBOX_ERASE_SOURCE_MESSAGE)
+      const response = await fetch(url, { credentials: 'same-origin' })
+      if (!response.ok) throw new Error(`底图读取失败（${response.status}），请重新选择底图`)
+      const blob = await response.blob()
+      if (!blob.type.startsWith('image/')) throw new Error('底图内容不是图片，无法涂抹消除蒙版')
+      if (blob.size > GENBOX_ERASE_MAX_SOURCE_BYTES) throw new Error('底图不能超过 50MB')
+      const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : blob.type === 'image/gif' ? 'gif' : 'png'
+      file = new File([blob], `genbox-erase-source.${extension}`, { type: blob.type || 'image/png' })
+    }
+    if (seq !== eraseLoadSeq) return
+    if (currentSourceId.value !== sourceId || sourcePreview.value !== preview) return
+    eraseEditor.value = { sourceId, sourceFile: file, sourcePreview: preview, sourceUrl: normalized, before }
+    eraseOpen.value = true
+  } catch (err) {
+    if (seq === eraseLoadSeq) eraseError.value = errorMessage(err, 'AI 消除底图读取失败，请重试')
+  } finally {
+    if (seq === eraseLoadSeq) eraseLoading.value = false
+  }
+}
+
+function applyEraseMask(file: File): void {
+  const editor = eraseEditor.value
+  if (!editor || editor.sourceId !== currentSourceId.value) {
+    eraseOpen.value = false
+    eraseEditor.value = null
+    toastError('底图已变化，请重新点「AI 消除」涂抹蒙版')
+    return
+  }
+  const mask = new File([file], 'genbox-erase-mask.png', { type: 'image/png' })
+  const previousPreview = eraseDraft.value?.maskPreview
+  if (previousPreview) {
+    URL.revokeObjectURL(previousPreview)
+    createdObjectUrls.delete(previousPreview)
+  }
+  const maskPreview = URL.createObjectURL(mask)
+  createdObjectUrls.add(maskPreview)
+  eraseDraft.value = {
+    sourceId: editor.sourceId,
+    sourceFile: editor.sourceFile,
+    sourcePreview: editor.sourcePreview,
+    sourceUrl: editor.sourceUrl,
+    before: editor.before,
+    mask,
+    maskPreview,
+  }
+  if (!erasePrompt.value.trim()) erasePrompt.value = GENBOX_ERASE_DEFAULT_PROMPT
+  eraseOpen.value = false
+  eraseEditor.value = null
+  eraseError.value = ''
+  // Applying a mask only readies the confirm panel: no edit request happens here.
+  toastSuccess('蒙版已就绪：确认消除要求与模型后，点「开始消除」才会调用模型并计费')
+  void nextTick(() => { document.getElementById('genbox-erase-prompt')?.focus() })
+}
+
+async function startErase(): Promise<void> {
+  if (running.value || eraseBusy.value) return
+  const draft = eraseDraft.value
+  if (!draft) return
+  const block = eraseBlock.value
+  if (block) { eraseError.value = block; return }
+  if (draft.sourceId !== currentSourceId.value) { eraseError.value = '底图已变化，请重新点「AI 消除」涂抹并应用蒙版'; return }
+  // Freeze everything the paid request reads: the new version must record
+  // exactly what was sent even if the form changes while it is in flight.
+  const text = erasePrompt.value.trim()
+  const requestModel = eraseModel.value
+  const requestSize = eraseSize.value
+  const requestQuality = eraseQuality.value
+  eraseError.value = ''
+  running.value = true
+  eraseBusy.value = true
+  try {
+    const form = genboxEraseForm({
+      prompt: text,
+      model: requestModel,
+      quality: requestQuality,
+      size: requestSize,
+      image: draft.sourceFile,
+      imageName: draft.sourceFile.name || 'genbox-erase-source.png',
+      mask: draft.mask,
+      maskName: draft.mask.name || 'genbox-erase-mask.png',
+    })
+    const result = await workshopApi.edit(form)
+    const images = (result.data || []).map((item) => String(item.url || '')).filter(Boolean)
+    if (!images.length) throw new Error(result.message || '生成完成，但没有返回图片')
+    commitHistoryNow()
+    const version: EditVersion = { id: uid(), before: draft.before, after: images[0], prompt: text, model: requestModel, at: Date.now() }
+    versions.value = [version, ...versions.value].slice(0, MAX_STORED_EDIT_VERSIONS)
+    activeId.value = version.id
+    if (eraseDraft.value === draft) clearEraseDraft()
+    if (currentSourceId.value === draft.sourceId) resetAnnotationState()
+    toastSuccess('已生成新的 AI 消除版本')
+  } catch (err) {
+    // No automatic retry: keep the applied mask + prompt so the user can press 开始消除 again.
+    eraseError.value = errorMessage(err, 'AI 消除失败，请稍后重试（失败不扣费，可保留蒙版再试）')
+  } finally {
+    running.value = false
+    eraseBusy.value = false
+  }
+}
+
+async function eraseFromVersion(url: string): Promise<void> {
+  if (running.value || eraseLoading.value || !url) return
+  if (!genboxEraseSourceUrl(url, window.location.origin)) {
+    eraseError.value = GENBOX_ERASE_SOURCE_MESSAGE
+    return
+  }
+  useAsSource(url, '来自上一个改图结果', false)
+  await nextTick()
+  await openEraseEditor()
+}
+
 function saveLatest(): void {
   const version = latest.value
   if (!version || !version.after) return
@@ -1131,6 +1438,20 @@ async function enhancePrompt(): Promise<void> {
 restoreVersions()
 watch([versions, activeId], persistVersions, { deep: true, immediate: true })
 watch([prompt, annotations, shapes, versions, activeId, currentSourceId], scheduleHistory, { deep: true })
+watch(eraseModels, (list) => {
+  if (!list.length) return
+  if (list.some((item) => item.model === eraseModel.value)) return
+  eraseModel.value = (list.find((item) => item.model === model.value) || list[0]).model
+}, { immediate: true })
+watch(eraseSizeOptions, (options) => {
+  if (options.some((option) => option.value === eraseSize.value)) return
+  eraseSize.value = options.find((option) => option.value === '')?.value ?? options[0]?.value ?? ''
+}, { immediate: true })
+watch(currentSourceId, () => {
+  if (eraseDraft.value || eraseOpen.value || eraseEditor.value || eraseLoading.value) clearEraseState()
+  else eraseError.value = ''
+})
+watch(activeId, () => { clearEraseState() })
 onMounted(() => {
   initHistory()
   window.addEventListener('keydown', handleHistoryKeydown)
@@ -1142,6 +1463,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   if (historyTimer !== null) { window.clearTimeout(historyTimer); historyTimer = null }
   window.removeEventListener('keydown', handleHistoryKeydown)
+  clearEraseState()
   for (const url of createdObjectUrls) URL.revokeObjectURL(url)
   createdObjectUrls.clear()
   sourceStates.clear()
@@ -1214,10 +1536,25 @@ onBeforeUnmount(() => {
 .up-genboxedit__historyitem img { width: 55px; height: 55px; object-fit: cover; border-radius: 5px; }
 .up-genboxedit__historymissing { display: inline-flex; align-items: center; justify-content: center; width: 55px; height: 55px; border-radius: 5px; background: hsl(var(--muted)); font-size: 10px; color: hsl(var(--muted-foreground)); }
 .up-genboxedit__historyitem span { font-size: 10px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__erasebar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px; border: 1px dashed hsl(var(--border)); border-radius: 8px; }
+.up-genboxedit__erasebar .up-field__hint { min-width: 0; overflow-wrap: anywhere; }
+.up-genboxedit__erasepanel { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--muted) / .25); }
+.up-genboxedit__erasehead { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.up-genboxedit__erasehead h3 { margin: 2px 0 0; font-size: 15px; }
+.up-genboxedit__erasepreviews { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+.up-genboxedit__erasepreviews figure { margin: 0; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.up-genboxedit__erasepreviews img { width: 100%; height: 150px; object-fit: contain; border-radius: 7px; background: hsl(var(--muted)); }
+.up-genboxedit__erasepreviews figcaption { text-align: center; font-size: 11px; color: hsl(var(--muted-foreground)); }
+.up-genboxedit__erasecontrols { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.up-genboxedit__erasecontrols label { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: hsl(var(--muted-foreground)); min-width: 0; }
+.up-genboxedit__erasecontrols select { width: 100%; min-width: 0; }
+.up-genboxedit__eraseactions { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; }
 @media (max-width: 1000px) { .up-genboxedit__grid { grid-template-columns: 1fr; } }
 @media (max-width: 640px) {
   .up-genboxedit__historybar { align-items: flex-start; }
   .up-genboxedit__annotationrow { flex-wrap: wrap; }
   .up-genboxedit__annotationrow .up-input { flex: 1 1 160px; }
+  .up-genboxedit__erasecontrols { grid-template-columns: 1fr; }
+  .up-genboxedit__erasepreviews img { height: 120px; }
 }
 </style>

@@ -710,7 +710,11 @@ def create_router() -> APIRouter:
             *history,
             {"role": "user", "content": prompt_text},
         ]
-        review_text = "\n".join(part for part in (instruction, content) if part)
+        # The model sees prior turns too, so moderation must cover them as well
+        # (history was already filtered to user/assistant and truncated above).
+        review_text = "\n".join(
+            part for part in (*[item["content"] for item in history], instruction, content) if part
+        )
         identity = creative_invocation_service.build_identity(
             uid, name="Canvas AI 文本", operation=CHAT_COMPLETE
         )
@@ -910,10 +914,17 @@ def create_router() -> APIRouter:
         # neither be billed nor sent.  Missing capability metadata keeps the
         # historical permissive default and never blocks mask-free edits.
         decision_capabilities = decision.get("capabilities")
+        # Mirror the API-key edit routes: an explicit false on the model
+        # profile's canonical name (or plan-prefixed codex base alias) blocks
+        # the mask, even when the alias has no profile row of its own.
+        from api.image_tasks import _model_supports_mask
         if (
             mask_sources
-            and isinstance(decision_capabilities, dict)
-            and decision_capabilities.get("supports_mask") is False
+            and (
+                (isinstance(decision_capabilities, dict)
+                    and decision_capabilities.get("supports_mask") is False)
+                or not _model_supports_mask(model)
+            )
         ):
             raise HTTPException(
                 status_code=400,
