@@ -6,6 +6,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
+from api.image_tasks import _model_supports_mask
 from api.support import require_identity, resolve_image_base_url
 from services.auth_service import auth_service
 from services.admission import AdmissionTimeout, admission_gate
@@ -257,6 +258,18 @@ def create_router() -> APIRouter:
         model = _auto_image_model(str(payload["model"]))
         payload["model"] = model
         ensure_image_model(model)
+        # Same mask capability gate as the portal / legacy task edit routes.
+        # It runs before the LoggedCall, trace metadata, content filter, quota
+        # reservation, mask-byte read and upstream call.  Only an explicit
+        # supports_mask=false blocks; missing metadata stays permissive.
+        if mask_sources and not _model_supports_mask(model):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "当前模型不支持蒙版局部重绘，请更换模型",
+                    "code": "mask_not_supported",
+                },
+            )
         call = LoggedCall(identity, "/v1/images/edits", model, "图生图", request_text=prompt)
         attach_trace_headers(call, request)
         call.attach_trace_metadata(payload)

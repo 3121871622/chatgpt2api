@@ -23,6 +23,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
+from urllib.parse import urlsplit
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -56,6 +57,8 @@ TASK_INVALID_RESULT_CODE = "task_invalid_result"
 # Keep request/result JSON comfortably under the 1 MB budget.
 MAX_TASK_REQUEST_BYTES = 900_000
 MAX_TASK_RESULT_BYTES = 900_000
+TASK_SUMMARY_PROMPT_CHARS = 200
+MAX_TASK_RESULT_URL_LENGTH = 4096
 DEFAULT_MAX_CONCURRENT_TASKS = 2
 CLIENT_REQUEST_ID_MIN_LENGTH = 8
 CLIENT_REQUEST_ID_MAX_LENGTH = 128
@@ -259,6 +262,92 @@ def _request_binds_client_request_id(request: dict[str, Any], request_id: str) -
         request.get("client_request_id") == request_id
         or request_id in _client_request_aliases(request)
     )
+
+
+def is_public_task_result_url(value: object) -> bool:
+    """Only local /images/ or absolute http(s) URLs are exposed from results."""
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate or len(candidate) > MAX_TASK_RESULT_URL_LENGTH:
+        return False
+    if candidate.startswith("/images/"):
+        return True
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return False
+    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+
+
+def task_result_image_urls(result: object) -> list[str]:
+    """Ordered, de-duplicated public image URLs from one stored task result.
+
+    The lightweight list path keeps only this URL list and discards the parsed
+    result.  ``user_canvas_mcp_service._image_result_urls`` delegates here so
+    list items and detail views keep the exact same URL projection.
+    """
+    if not isinstance(result, dict):
+        return []
+    raw_items: list[object] = []
+    data = result.get("data")
+    if isinstance(data, dict):
+        raw_items.append(data)
+    elif isinstance(data, list):
+        raw_items.extend(data)
+    for key in ("images", "urls"):
+        value = result.get(key)
+        if isinstance(value, (str, dict)):
+            raw_items.append(value)
+        elif isinstance(value, list):
+            raw_items.extend(value)
+    if isinstance(result.get("url"), str):
+        raw_items.append(result["url"])
+
+    urls: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        if isinstance(item, str):
+            raw = item
+        elif isinstance(item, dict):
+            raw = item.get("url")
+        else:
+            continue
+        if not isinstance(raw, str):
+            continue
+        candidate = raw.strip()
+        if candidate in seen or not is_public_task_result_url(candidate):
+            continue
+        seen.add(candidate)
+        urls.append(candidate)
+    return urls
+
+
+def _inflight_task_select(uid: str, request_key: str, *, for_update: bool = False) -> Any:
+    """Select the matching in-flight task, optionally locking its row.
+
+    ``with_for_update`` is a no-op on SQLite and takes a row lock on
+    PostgreSQL.  It is only requested when a caller-supplied client_request_id
+    may be appended to ``request_json``, so the alias read-modify-write is
+    atomic across workers sharing a PostgreSQL database.  ``populate_existing``
+    refreshes an identity-mapped row with the latest committed request_json
+    once the lock is granted (otherwise a stale pre-wait copy could overwrite
+    another worker's alias).
+    """
+    stmt = (
+        select(CreativeTaskModel)
+        .where(
+            CreativeTaskModel.user_id == uid,
+            CreativeTaskModel.kind == TASK_KIND_IMAGE_GENERATE,
+            CreativeTaskModel.status.in_(UNFINISHED_TASK_STATUSES),
+            CreativeTaskModel.request_key == request_key,
+        )
+        .order_by(CreativeTaskModel.created_ns.desc())
+        .limit(1)
+    )
+    if for_update:
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
+    return stmt
 
 
 def _public_task(row: CreativeTaskModel) -> dict[str, Any]:
@@ -521,6 +610,135 @@ class CreativeTaskService:
                 items = [_public_task(row) for row in rows]
         return {"items": items, "total": total, "limit": limit_value, "offset": offset_value}
 
+    def list_task_summaries(
+        self,
+        user_id: object,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        status: str = "",
+    ) -> dict[str, Any]:
+        """Lightweight page for list views; never loads whole task rows.
+
+        Only summary columns are selected.  The result JSON needed for
+        ``image_urls`` is read in a separate narrow query, streamed row by row
+        and reduced to the URL list immediately, so a page of large results
+        is never held in memory at once.  ``prompt`` is cut to
+        ``TASK_SUMMARY_PROMPT_CHARS`` and flagged with ``prompt_truncated``;
+        ``get_task`` remains the source for the full prompt and result.
+        """
+        uid = _clean_user_id(user_id)
+        try:
+            limit_value = int(limit)
+            offset_value = int(offset)
+        except (TypeError, ValueError):
+            raise CreativeTaskError("分页参数无效", code="invalid_pagination") from None
+        if limit_value < 1 or limit_value > 100:
+            raise CreativeTaskError("limit 必须在 1-100 之间", code="invalid_pagination")
+        if offset_value < 0:
+            raise CreativeTaskError("offset 不能为负数", code="invalid_pagination")
+        status_value = str(status or "").strip().lower()
+        if status_value and status_value not in TASK_STATUSES:
+            raise CreativeTaskError("任务状态筛选无效", code="invalid_task_status")
+
+        with self._lock:
+            self._recover_stale_locked()
+            with self._session() as db:
+                condition = [CreativeTaskModel.user_id == uid]
+                if status_value:
+                    condition.append(CreativeTaskModel.status == status_value)
+                total = int(
+                    db.execute(
+                        select(func.count()).select_from(CreativeTaskModel).where(*condition)
+                    ).scalar()
+                    or 0
+                )
+                rows = db.execute(
+                    select(
+                        CreativeTaskModel.id,
+                        CreativeTaskModel.kind,
+                        CreativeTaskModel.status,
+                        CreativeTaskModel.request_json,
+                        CreativeTaskModel.error,
+                        CreativeTaskModel.error_code,
+                        CreativeTaskModel.created_at,
+                        CreativeTaskModel.updated_at,
+                        CreativeTaskModel.started_at,
+                        CreativeTaskModel.finished_at,
+                    )
+                    .where(*condition)
+                    .order_by(
+                        CreativeTaskModel.created_ns.desc(),
+                        CreativeTaskModel.id.desc(),
+                    )
+                    .limit(limit_value)
+                    .offset(offset_value)
+                ).all()
+                items: list[dict[str, Any]] = []
+                for row in rows:
+                    request = _json_dict(row.request_json)
+                    prompt = str(request.get("prompt") or "")
+                    try:
+                        n = int(request.get("n") or 1)
+                    except (TypeError, ValueError):
+                        n = 1
+                    items.append({
+                        "id": str(row.id),
+                        "kind": str(row.kind or TASK_KIND_IMAGE_GENERATE),
+                        "status": str(row.status or ""),
+                        "model": str(request.get("model") or ""),
+                        "prompt": prompt[:TASK_SUMMARY_PROMPT_CHARS],
+                        "prompt_truncated": len(prompt) > TASK_SUMMARY_PROMPT_CHARS,
+                        "n": n,
+                        "size": request.get("size") or None,
+                        "quality": str(request.get("quality") or "auto"),
+                        "image_urls": [],
+                        "error": str(row.error or ""),
+                        "error_code": str(row.error_code or ""),
+                        "retryable": str(row.status or "") == TASK_STATUS_FAILED,
+                        "created_at": str(row.created_at or ""),
+                        "updated_at": str(row.updated_at or ""),
+                        "started_at": str(row.started_at or ""),
+                        "finished_at": str(row.finished_at or ""),
+                    })
+                if items:
+                    urls_by_id = self._task_summary_image_urls(
+                        db, uid, [item["id"] for item in items]
+                    )
+                    for item in items:
+                        item["image_urls"] = urls_by_id.get(item["id"], [])
+        return {
+            "items": items,
+            "total": total,
+            "limit": limit_value,
+            "offset": offset_value,
+        }
+
+    @staticmethod
+    def _task_summary_image_urls(
+        db: Any, uid: str, task_ids: list[str]
+    ) -> dict[str, list[str]]:
+        """Read only (id, result_json) for the page, stream, reduce to URLs."""
+        urls_by_id: dict[str, list[str]] = {}
+        if not task_ids:
+            return urls_by_id
+        stmt = (
+            select(CreativeTaskModel.id, CreativeTaskModel.result_json)
+            .where(
+                CreativeTaskModel.user_id == uid,
+                CreativeTaskModel.id.in_(task_ids),
+            )
+            .execution_options(yield_per=1)
+        )
+        for row in db.execute(stmt):
+            raw = row.result_json
+            if not raw:
+                continue
+            urls = task_result_image_urls(_json_value(raw))
+            if urls:
+                urls_by_id[str(row.id)] = urls
+        return urls_by_id
+
     def get_task(self, user_id: object, task_id: object) -> dict[str, Any] | None:
         uid = _clean_user_id(user_id)
         tid = str(task_id or "").strip()
@@ -560,7 +778,11 @@ class CreativeTaskService:
 
     @staticmethod
     def _find_task_by_client_request_alias(
-        db: Any, uid: str, request_id: str
+        db: Any,
+        uid: str,
+        request_id: str,
+        *,
+        for_update: bool = False,
     ) -> CreativeTaskModel | None:
         """Fallback for ids coalesced onto another task's request JSON.
 
@@ -568,16 +790,22 @@ class CreativeTaskService:
         just a prefilter (escaped LIKE over the same owner's rows); the parsed
         request JSON must bind the id exactly, so LIKE wildcards such as ``_``
         or quoted id text inside a prompt can never produce a false match.
+        ``for_update`` is used by ``create_task`` (the path that may write an
+        alias) so a concurrent alias commit is seen after the row lock grant;
+        read-only lookups leave it False.
         """
         needle = json.dumps(request_id)  # includes quotes; ids cannot contain quotes
-        candidates = db.execute(
+        stmt = (
             select(CreativeTaskModel)
             .where(
                 CreativeTaskModel.user_id == uid,
                 CreativeTaskModel.request_json.contains(needle, autoescape=True),
             )
             .order_by(CreativeTaskModel.created_ns.asc())
-        ).scalars().all()
+        )
+        if for_update:
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        candidates = db.execute(stmt).scalars().all()
         for candidate in candidates:
             if _request_binds_client_request_id(
                 _json_dict(candidate.request_json), request_id
@@ -592,7 +820,10 @@ class CreativeTaskService:
         """Attach a coalesced id to an in-flight task without changing status.
 
         The original ``client_request_id`` (if any) is preserved; aliases live
-        in ``client_request_ids``.  Returns True when request_json was changed.
+        in ``client_request_ids``.  Callers in ``create_task`` hold the
+        ``with_for_update`` row lock from ``_inflight_task_select`` so
+        concurrent workers on PostgreSQL serialize their read-modify-write.
+        Returns True when request_json was changed.
         """
         request = _json_dict(row.request_json)
         if _request_binds_client_request_id(request, request_id):
@@ -654,19 +885,16 @@ class CreativeTaskService:
                     # The id may have coalesced onto an earlier in-flight task
                     # and now live only as an alias there.
                     alias_row = self._find_task_by_client_request_alias(
-                        db, uid, client_request_id
+                        db, uid, client_request_id, for_update=True
                     )
                     if alias_row is not None:
                         return _public_task(alias_row), False
+                # Only the coalescing path that may append an alias needs the
+                # row lock; an id-less request never mutates request_json.
                 existing = db.execute(
-                    select(CreativeTaskModel)
-                    .where(
-                        CreativeTaskModel.user_id == uid,
-                        CreativeTaskModel.kind == TASK_KIND_IMAGE_GENERATE,
-                        CreativeTaskModel.status.in_(UNFINISHED_TASK_STATUSES),
-                        CreativeTaskModel.request_key == request_key,
+                    _inflight_task_select(
+                        uid, request_key, for_update=bool(client_request_id)
                     )
-                    .order_by(CreativeTaskModel.created_ns.desc())
                 ).scalars().first()
                 if existing is not None:
                     if client_request_id:
@@ -952,6 +1180,7 @@ __all__ = [
     "CreativeTaskStateError",
     "MAX_TASK_REQUEST_BYTES",
     "MAX_TASK_RESULT_BYTES",
+    "TASK_SUMMARY_PROMPT_CHARS",
     "TASK_KIND_IMAGE_GENERATE",
     "TASK_STATUSES",
     "TASK_STATUS_FAILED",
@@ -960,5 +1189,7 @@ __all__ = [
     "TASK_STATUS_SUCCEEDED",
     "compact_task_result",
     "creative_task_service",
+    "is_public_task_result_url",
+    "task_result_image_urls",
     "validate_client_request_id",
 ]

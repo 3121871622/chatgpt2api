@@ -10,6 +10,7 @@ from api.support import require_identity, resolve_image_base_url
 from services.content_filter import check_request
 from services.image_task_service import ImageTaskQueueFullError, image_task_service
 from services.log_service import LoggedCall
+from services.model_profile_service import model_profile_service
 
 
 class ImageGenerationTaskRequest(BaseModel):
@@ -34,6 +35,21 @@ def _queue_full_http_error(exc: ImageTaskQueueFullError) -> HTTPException:
         status_code=503,
         detail={"code": exc.code, "error": str(exc)},
     )
+
+
+def _model_supports_mask(model: object) -> bool:
+    """Return the model-level ``supports_mask`` capability (missing -> True).
+
+    Mirrors the portal edit route / normalizeModelCapabilities: only an explicit
+    ``false`` blocks a masked edit.  The lookup is keyed by model name only, so
+    admin and API-key identities share the same metadata without any per-user
+    data or portal group/pricing dependency.
+    """
+    detail = model_profile_service.get_detail(str(model or "").strip()) or {}
+    capabilities = detail.get("capabilities") if isinstance(detail, dict) else None
+    if not isinstance(capabilities, dict):
+        return True
+    return capabilities.get("supports_mask") is not False
 
 
 async def filter_or_log(call: LoggedCall, text: str) -> None:
@@ -92,6 +108,17 @@ def create_router() -> APIRouter:
             raise HTTPException(status_code=400, detail={"error": "client_task_id is required"})
         prompt = str(payload["prompt"])
         model = str(payload["model"])
+        # The browser / portal route already hides masks for models without the
+        # capability.  This legacy API-key entry must enforce the same gate
+        # before content-filter logging, queue reservation or any upstream I/O.
+        if mask_sources and not _model_supports_mask(model):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "当前模型不支持蒙版局部重绘，请更换模型",
+                    "code": "mask_not_supported",
+                },
+            )
         await filter_or_log(LoggedCall(identity, "/api/image-tasks/edits", model, "图生图任务", request_text=prompt), prompt)
         reservation = None
         try:

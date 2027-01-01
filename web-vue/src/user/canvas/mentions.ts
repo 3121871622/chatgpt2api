@@ -146,37 +146,8 @@ function mentionIdHash(id: string): string {
   return `h${(hash >>> 0).toString(36).padStart(7, '0')}`
 }
 
-function mentionSuffixMatches(node: CanvasNodeData, suffix: string): boolean {
-  const key = mentionIdKey(node.id)
-  return (key !== '' && key.endsWith(suffix)) || mentionIdHash(node.id) === suffix
-}
-
-/**
- * Every id suffix (at least 4 chars) that names exactly one eligible node,
- * shortest first, plus the stable `h<hash>` fallback. Callers walk this list
- * until their token no longer collides with another token in the canvas.
- */
-function mentionSuffixOptions(node: CanvasNodeData, pool: readonly CanvasNodeData[]): string[] {
-  const key = mentionIdKey(node.id)
-  const options: string[] = []
-  for (let length = MENTION_SUFFIX_MIN_LENGTH; length <= key.length; length += 1) {
-    const suffix = key.slice(-length)
-    let matches = 0
-    for (const item of pool) {
-      if (mentionSuffixMatches(item, suffix)) matches += 1
-    }
-    if (matches === 1) options.push(suffix)
-  }
-  const hash = mentionIdHash(node.id)
-  if (!options.includes(hash) && pool.filter((item) => mentionSuffixMatches(item, hash)).length === 1) {
-    options.push(hash)
-  }
-  return options
-}
-
-/** Shortest id suffix that names exactly one eligible node. */
-function mentionSuffixFor(node: CanvasNodeData, pool: readonly CanvasNodeData[]): string {
-  return mentionSuffixOptions(node, pool)[0] || mentionIdHash(node.id)
+function mentionSuffixMatches(info: CanvasMentionInfo, suffix: string): boolean {
+  return (info.idKey !== '' && info.idKey.endsWith(suffix)) || info.idHash === suffix
 }
 
 function eligibleMentionNodes(nodes: readonly CanvasNodeData[], excludeId?: string): CanvasNodeData[] {
@@ -189,26 +160,72 @@ function eligibleMentionNodes(nodes: readonly CanvasNodeData[], excludeId?: stri
 interface CanvasMentionInfo {
   node: CanvasNodeData
   title: string
+  titleKey: string
+  idKey: string
+  idHash: string
   suffix: string
+  /** Unique id suffixes, shortest first, then the stable hash fallback. */
+  suffixOptions: string[]
   ambiguous: boolean
 }
 
 function buildMentionInfos(nodes: readonly CanvasNodeData[], excludeId?: string): CanvasMentionInfo[] {
   const pool = eligibleMentionNodes(nodes, excludeId)
+  const infos: CanvasMentionInfo[] = pool.map((node) => ({
+    node,
+    title: textValue(node.title).trim(),
+    titleKey: normalizeMentionTitle(node.title),
+    idKey: mentionIdKey(node.id),
+    idHash: mentionIdHash(node.id),
+    suffix: '',
+    suffixOptions: [],
+    ambiguous: false,
+  }))
   const titleCounts = new Map<string, number>()
-  for (const node of pool) {
-    const key = normalizeMentionTitle(node.title)
-    titleCounts.set(key, (titleCounts.get(key) || 0) + 1)
+  for (const info of infos) {
+    titleCounts.set(info.titleKey, (titleCounts.get(info.titleKey) || 0) + 1)
   }
-  return pool.map((node) => {
-    const title = textValue(node.title).trim()
-    return {
-      node,
-      title,
-      suffix: mentionSuffixFor(node, pool),
-      ambiguous: (titleCounts.get(normalizeMentionTitle(title)) || 0) > 1,
+  // Count every suffix alias once per node. One pass over the id suffixes
+  // replaces the old per-length O(pool) scans (the main 17x slowdown).
+  const aliasCounts = new Map<string, number>()
+  for (const info of infos) {
+    info.ambiguous = (titleCounts.get(info.titleKey) || 0) > 1
+    const aliases = new Set<string>()
+    for (let length = MENTION_SUFFIX_MIN_LENGTH; length <= info.idKey.length; length += 1) {
+      aliases.add(info.idKey.slice(-length))
     }
-  })
+    aliases.add(info.idHash)
+    for (const alias of aliases) aliasCounts.set(alias, (aliasCounts.get(alias) || 0) + 1)
+  }
+  for (const info of infos) {
+    const options: string[] = []
+    for (let length = MENTION_SUFFIX_MIN_LENGTH; length <= info.idKey.length; length += 1) {
+      const suffix = info.idKey.slice(-length)
+      if (aliasCounts.get(suffix) === 1) options.push(suffix)
+    }
+    if (aliasCounts.get(info.idHash) === 1 && !options.includes(info.idHash)) options.push(info.idHash)
+    info.suffixOptions = options
+    info.suffix = options[0] || info.idHash
+  }
+  return infos
+}
+
+interface CanvasMentionContext {
+  infos: CanvasMentionInfo[]
+  legacyTitles: CanvasMentionInfo[]
+  titleGroups: Map<string, CanvasMentionInfo[]>
+}
+
+function buildMentionContext(nodes: readonly CanvasNodeData[], excludeId?: string): CanvasMentionContext {
+  const infos = buildMentionInfos(nodes, excludeId)
+  const titleGroups = new Map<string, CanvasMentionInfo[]>()
+  for (const info of infos) {
+    const group = titleGroups.get(info.titleKey)
+    if (group) group.push(info)
+    else titleGroups.set(info.titleKey, [info])
+  }
+  const legacyTitles = infos.filter((info) => !info.ambiguous).sort((a, b) => b.title.length - a.title.length)
+  return { infos, legacyTitles, titleGroups }
 }
 
 interface CanvasMentionLookup {
@@ -218,10 +235,6 @@ interface CanvasMentionLookup {
   end: number
   /** True when valid interpretations point at different nodes. */
   ambiguous: boolean
-}
-
-function mentionLegacyTitles(infos: readonly CanvasMentionInfo[]): CanvasMentionInfo[] {
-  return infos.filter((info) => !info.ambiguous).sort((a, b) => b.title.length - a.title.length)
 }
 
 /**
@@ -237,9 +250,9 @@ function mentionLegacyTitles(infos: readonly CanvasMentionInfo[]): CanvasMention
 function lookupMentionAt(
   source: string,
   at: number,
-  infos: readonly CanvasMentionInfo[],
-  legacyTitles: readonly CanvasMentionInfo[],
+  context: CanvasMentionContext,
 ): CanvasMentionLookup | null {
+  const { infos, legacyTitles, titleGroups } = context
   let plain: { info: CanvasMentionInfo; end: number } | null = null
   for (const info of legacyTitles) {
     if (!source.startsWith(info.title, at + 1)) continue
@@ -268,16 +281,13 @@ function lookupMentionAt(
         const suffix = source.slice(hashAt + 1, candidateEnd)
         if (suffix.length >= MENTION_SUFFIX_MIN_LENGTH && isMentionBoundaryChar(source[candidateEnd])) {
           const baseTitle = normalizeMentionTitle(source.slice(at + 1, hashAt))
-          if (infos.some((info) => normalizeMentionTitle(info.title) === baseTitle) && candidateEnd > suffixEnd) {
+          if (titleGroups.has(baseTitle) && candidateEnd > suffixEnd) {
             suffixEnd = candidateEnd
-            suffixMatches = infos.filter((info) => (
-              normalizeMentionTitle(info.title) === baseTitle
-              && mentionSuffixMatches(info.node, suffix)
-            ))
+            suffixMatches = (titleGroups.get(baseTitle) || []).filter((info) => mentionSuffixMatches(info, suffix))
             if (!suffixMatches.length) {
               // A duplicate once had this title, then was renamed: keep the
               // old suffixed token pointing at the node via its id alone.
-              suffixMatches = infos.filter((info) => mentionSuffixMatches(info.node, suffix))
+              suffixMatches = infos.filter((info) => mentionSuffixMatches(info, suffix))
             }
           }
         }
@@ -286,17 +296,28 @@ function lookupMentionAt(
     }
   }
 
-  const suffix = suffixEnd >= 0 && suffixMatches.length === 1
-    ? { info: suffixMatches[0], end: suffixEnd }
-    : null
+  const suffixValid = suffixEnd >= 0 && suffixMatches.length === 1
   const suffixAmbiguous = suffixEnd >= 0 && suffixMatches.length > 1
-  if (plain && suffix) {
-    if (plain.info === suffix.info) return { info: plain.info, end: Math.max(plain.end, suffix.end), ambiguous: false }
-    return { end: Math.max(plain.end, suffix.end), ambiguous: true }
+  if (plain && suffixEnd >= 0) {
+    if (suffixEnd > plain.end) {
+      // The longer suffix span wins. This lets `@猫-1#suffix` resolve the
+      // duplicate `猫-1` even though the shorter unique title `猫` ends at a
+      // boundary; an unknown longer suffix still keeps the text literal.
+      if (suffixValid) return { info: suffixMatches[0], end: suffixEnd, ambiguous: false }
+      if (suffixAmbiguous) return { end: suffixEnd, ambiguous: true }
+      return null
+    }
+    if (plain.end > suffixEnd) return { info: plain.info, end: plain.end, ambiguous: false }
+    // Same span: a literal title and an id suffix disagree → stay literal.
+    if (suffixValid) {
+      if (plain.info === suffixMatches[0]) return { info: plain.info, end: plain.end, ambiguous: false }
+      return { end: plain.end, ambiguous: true }
+    }
+    if (suffixAmbiguous) return { end: plain.end, ambiguous: true }
+    return { info: plain.info, end: plain.end, ambiguous: false }
   }
-  if (plain && suffixAmbiguous) return { end: Math.max(plain.end, suffixEnd), ambiguous: true }
   if (plain) return { info: plain.info, end: plain.end, ambiguous: false }
-  if (suffix) return { info: suffix.info, end: suffix.end, ambiguous: false }
+  if (suffixValid) return { info: suffixMatches[0], end: suffixEnd, ambiguous: false }
   if (suffixAmbiguous) return { end: suffixEnd, ambiguous: true }
   return null
 }
@@ -315,25 +336,23 @@ interface CanvasMentionTokenChoice {
  */
 function mentionTokenChoice(
   info: CanvasMentionInfo,
-  infos: readonly CanvasMentionInfo[],
-  legacyTitles: readonly CanvasMentionInfo[],
+  context: CanvasMentionContext,
 ): CanvasMentionTokenChoice {
   const resolvesToSelf = (body: string): boolean => {
-    const lookup = lookupMentionAt(`@${body} `, 0, infos, legacyTitles)
+    const lookup = lookupMentionAt(`@${body} `, 0, context)
     return !!lookup && !lookup.ambiguous && lookup.info === info
   }
   if (!info.ambiguous && resolvesToSelf(info.title)) {
     return { token: `@${info.title}`, suffix: info.suffix, suffixed: false }
   }
-  const options = mentionSuffixOptions(info.node, infos.map((item) => item.node))
-  for (const suffix of options) {
+  for (const suffix of info.suffixOptions) {
     if (resolvesToSelf(`${info.title}#${suffix}`)) {
       return { token: `@${info.title}#${suffix}`, suffix, suffixed: true }
     }
   }
   // No id suffix survived every collision (only possible with adversarial
   // titles): keep the longest suffix so the id still dominates the choice.
-  const fallback = options[options.length - 1] || info.suffix
+  const fallback = info.suffixOptions[info.suffixOptions.length - 1] || info.suffix
   return { token: `@${info.title}#${fallback}`, suffix: fallback, suffixed: true }
 }
 
@@ -361,9 +380,9 @@ export function canvasMentionCandidates(
   const limit = options.limit === undefined
     ? Number.POSITIVE_INFINITY
     : Math.max(0, Math.trunc(Number.isFinite(options.limit) ? options.limit : Number.POSITIVE_INFINITY))
-  const infos = buildMentionInfos(nodes, options.excludeId)
-  const legacyTitles = mentionLegacyTitles(infos)
-  const choices = infos.map((info) => mentionTokenChoice(info, infos, legacyTitles))
+  const context = buildMentionContext(nodes, options.excludeId)
+  const { infos } = context
+  const choices = infos.map((info) => mentionTokenChoice(info, context))
   const candidates: CanvasMentionCandidate[] = []
   for (let index = 0; index < infos.length; index += 1) {
     const info = infos[index]
@@ -534,11 +553,11 @@ export function resolveMentionPrompt(
   options: CanvasMentionResolveOptions = {},
 ): CanvasMentionResolution {
   const source = textValue(prompt)
-  const infos = buildMentionInfos(nodes, options.excludeId)
+  const context = buildMentionContext(nodes, options.excludeId)
+  const { infos } = context
   if (!infos.length) {
     return { text: source, resolved: 0, truncated: false, resolvedTitles: [] }
   }
-  const legacyTitles = mentionLegacyTitles(infos)
 
   // ---- scan the prompt for token spans -------------------------------------
   const tokens: CanvasMentionFoundToken[] = []
@@ -550,7 +569,7 @@ export function resolveMentionPrompt(
       cursor = at + 1
       continue
     }
-    const lookup = lookupMentionAt(source, at, infos, legacyTitles)
+    const lookup = lookupMentionAt(source, at, context)
     if (!lookup) {
       cursor = at + 1
       continue

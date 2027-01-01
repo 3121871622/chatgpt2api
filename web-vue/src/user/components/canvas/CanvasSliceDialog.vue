@@ -422,7 +422,7 @@ async function apply(): Promise<void> {
     const fallback = done > 0 ? '切图未完成，请稍后重试' : '切图失败，请稍后重试'
     const message = errorMessage(err, fallback)
     error.value = done > 0
-      ? `${message}。已成功上传 ${done} / ${planned.length} 片，但本次没有向画布插入任何节点；修正后可点「重试切图并插入」，只会补传剩余片。`
+      ? `${message}。已成功上传 ${done} / ${planned.length} 片，但本次没有向画布插入任何节点；已上传的分片图片会留在账号素材中且无节点引用，可忽略或之后删除。修正后可点「重试切图并插入」，只会补传剩余片。`
       : `${message}。本次没有向画布插入任何节点，可修正后重试。`
   } finally {
     if (objectUrl) URL.revokeObjectURL(objectUrl)

@@ -57,6 +57,22 @@
             <span class="up-klongmask__value">{{ brushSize }}px</span>
           </label>
 
+          <label class="up-klongmask__size up-klongmask__feather">
+            <span>羽化（导出时应用）</span>
+            <input
+              v-model.number="featherPx"
+              type="range"
+              min="0"
+              max="24"
+              step="1"
+              aria-label="蒙版羽化（导出时应用）"
+              aria-describedby="klongmask-feather-help"
+              :aria-valuetext="`羽化 ${featherPx} 像素，导出时应用`"
+              :disabled="!ready"
+            />
+            <span class="up-klongmask__value">{{ featherPx }}px</span>
+          </label>
+
           <div class="up-klongmask__group" role="group" aria-label="编辑操作">
             <button type="button" class="up-btn up-btn--sm" :disabled="!canUndo" @click="undo">撤销</button>
             <button type="button" class="up-btn up-btn--sm" :disabled="!canRedo" @click="redo">重做</button>
@@ -64,6 +80,10 @@
             <button type="button" class="up-btn up-btn--sm" :disabled="!ready || busy || restoring" @click="invertCanvas">反选</button>
           </div>
         </div>
+
+        <p id="klongmask-feather-help" class="up-field__hint">
+          羽化只作用于导出 / 应用时的蒙版边界（导出时应用，预览不显示羽化）；修改羽化不会清空当前蒙版或撤销历史。
+        </p>
 
         <p class="up-field__hint" aria-live="polite">
           当前工具：{{ tool === 'brush' ? '画笔' : '橡皮' }} · 蓝色覆盖 = 需要重绘（导出为透明）；未覆盖 = 保留。
@@ -108,6 +128,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppDialog from './AppDialog.vue'
 import { toastError } from '../toast'
+import { clampMaskFeather, featherMaskImageData } from '../canvas/maskFeather'
 
 const props = withDefaults(defineProps<{
   open: boolean
@@ -142,6 +163,7 @@ const error = ref('')
 const notice = ref('')
 const sizeMismatch = ref('')
 const brushSize = ref(36)
+const featherPx = ref(0)
 const tool = ref<'brush' | 'eraser'>('brush')
 const history = ref<string[]>([])
 const historyIndex = ref(-1)
@@ -195,6 +217,7 @@ function resetEditor(): void {
   error.value = ''
   notice.value = ''
   sizeMismatch.value = ''
+  featherPx.value = 0
   referenceWidth.value = 0
   referenceHeight.value = 0
   history.value = []
@@ -349,6 +372,7 @@ async function initialize(): Promise<void> {
   sizeMismatch.value = ''
   history.value = []
   historyIndex.value = -1
+  featherPx.value = 0
   drawing = false
   activePointerId = null
   lastPoint = null
@@ -597,6 +621,15 @@ async function apply(): Promise<void> {
     ctx.globalCompositeOperation = 'destination-out'
     ctx.drawImage(paintCanvas, 0, 0)
 
+    // Feather is export-only: changing it never touches paintCanvas, its
+    // history or the live overlay. At 0 the legacy export path stays untouched.
+    const feather = clampMaskFeather(featherPx.value)
+    if (feather > 0) {
+      const pixels = ctx.getImageData(0, 0, width, height)
+      featherMaskImageData(pixels, feather)
+      ctx.putImageData(pixels, 0, 0)
+    }
+
     const blob = await new Promise<Blob | null>((resolve) => {
       try {
         out.toBlob(resolve, 'image/png')
@@ -693,6 +726,17 @@ onBeforeUnmount(() => {
   font-family: var(--font-mono);
   font-size: 11px;
   color: hsl(var(--foreground));
+}
+
+.up-klongmask__feather {
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.up-klongmask__feather input[type='range'] {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .up-klongmask__stagewrap {

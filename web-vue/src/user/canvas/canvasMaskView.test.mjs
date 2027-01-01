@@ -117,5 +117,40 @@ assert.ok(
   'guard returns before the automatic paid generate',
 )
 
+// 2.8.55 KL-09: shared KlongMaskEditor feather control (export-only, default 0).
+const maskFeather = await readFile(path.resolve(here, 'maskFeather.ts'), 'utf8')
+assert.ok(
+  editor.includes("import { clampMaskFeather, featherMaskImageData } from '../canvas/maskFeather'"),
+  'KlongMaskEditor uses the pure alpha feather helper',
+)
+assert.ok(editor.includes('const featherPx = ref(0)'), 'feather defaults to 0 px')
+assert.ok(editor.includes('v-model.number="featherPx"'), 'feather is a numeric two-way bound range control')
+assert.match(editor, /v-model\.number="featherPx"\s+type="range"\s+min="0"\s+max="24"\s+step="1"/, 'feather slider spans 0-24 px in 1 px steps')
+assert.ok(editor.includes('aria-label="蒙版羽化（导出时应用）"'), 'feather slider has an accessible label')
+assert.ok(editor.includes(':aria-valuetext="`羽化 ${featherPx} 像素，导出时应用`"'), 'feather slider exposes aria-valuetext')
+assert.ok(editor.includes('aria-describedby="klongmask-feather-help"'), 'feather slider is described by its hint')
+assert.ok(editor.includes('id="klongmask-feather-help"'), 'feather hint target exists')
+assert.ok(editor.includes('羽化（导出时应用）') && editor.includes('导出时应用，预览不显示羽化'), 'UI copy says the preview is not feathered and feather is applied at export')
+assert.ok(editor.includes('修改羽化不会清空当前蒙版或撤销历史'), 'UI states changing feather keeps the current mask/history')
+assert.equal((editor.match(/featherPx\.value = 0/g) || []).length, 2, 'opening and closing the editor reset feather to the 0 px default')
+
+const applyStart = editor.indexOf('async function apply(): Promise<void> {')
+const applyEnd = editor.indexOf('\n}\n\nwatch(', applyStart)
+assert.ok(applyStart > 0 && applyEnd > applyStart, 'apply() body was found')
+const applyBody = editor.slice(applyStart, applyEnd)
+assert.ok(applyBody.includes('const feather = clampMaskFeather(featherPx.value)'), 'export reads the clamped feather px')
+assert.ok(
+  applyBody.indexOf('const feather = clampMaskFeather(featherPx.value)') < applyBody.indexOf('await new Promise'),
+  'feather amount is snapshotted before the async PNG export',
+)
+assert.ok(applyBody.includes('if (feather > 0) {'), '0 px skips feather entirely (legacy export path stays intact)')
+assert.ok(applyBody.includes('ctx.getImageData(0, 0, width, height)'), 'export reads the composed white/alpha mask pixels')
+assert.ok(applyBody.includes('featherMaskImageData(pixels, feather)'), 'export feathers the exported mask pixels')
+assert.ok(applyBody.includes('ctx.putImageData(pixels, 0, 0)'), 'feathered alpha is written back before toBlob')
+assert.ok(maskFeather.includes('MASK_FEATHER_MAX = 24') && maskFeather.includes('MASK_FEATHER_MIN = 0'), 'helper clamps to the 0-24 px range')
+assert.ok(maskFeather.includes('clampIndex'), 'helper clamps blur taps to the border instead of fading edge alpha')
+assert.ok(editor.includes('.up-klongmask__feather'), 'feather control has a scoped layout hook for narrow viewports')
+
 console.log('PASS Canvas mask entry / request / lifecycle static contract')
+console.log('PASS KlongMaskEditor feather control / export wiring static contract')
 console.log('\nCanvas mask SFC + static contract checks passed')

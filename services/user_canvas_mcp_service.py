@@ -36,8 +36,11 @@ from services import user_billing_service as billing_module
 from services.creative_catalog_service import IMAGE_GENERATE, creative_catalog_service
 from services.creative_task_service import (
     TASK_STATUSES,
+    TASK_SUMMARY_PROMPT_CHARS,
     CreativeTaskError,
     creative_task_service,
+    is_public_task_result_url,
+    task_result_image_urls,
     validate_client_request_id,
 )
 from services.user_billing_service import BillingError, NotFoundError
@@ -67,7 +70,7 @@ MAX_TASK_ID = 64
 MAX_APPLIED_TASK_IDS = 50
 WALLET_RECENT_USAGE_LIMIT = 5
 DEFAULT_TASK_LIST_LIMIT = 20
-MAX_TASK_LIST_LIMIT = 50
+MAX_TASK_LIST_LIMIT = 20
 CLIENT_REQUEST_ID_PATTERN = r"^[A-Za-z0-9._:-]{8,128}$"
 _BASE64_RESULT_KEYS = {"b64_json", "b64", "base64", "data_base64"}
 DUPLICATE_DEFAULT_OFFSET = 60
@@ -262,18 +265,7 @@ def _strip_base64_result(value: Any) -> Any:
 
 
 def _is_public_result_url(value: object) -> bool:
-    if not isinstance(value, str):
-        return False
-    candidate = value.strip()
-    if not candidate or len(candidate) > MAX_IMAGE_URL:
-        return False
-    if candidate.startswith("/images/"):
-        return True
-    try:
-        parsed = urlsplit(candidate)
-    except ValueError:
-        return False
-    return parsed.scheme in {"http", "https"} and bool(parsed.netloc)
+    return is_public_task_result_url(value)
 
 
 def _image_dimension(value: object) -> int | None:
@@ -338,7 +330,7 @@ def _image_result_items(result: object) -> list[dict[str, Any]]:
 
 def _image_result_urls(result: object) -> list[str]:
     """URL list view used by task snapshots (order preserved, duplicates removed)."""
-    return [item["url"] for item in _image_result_items(result)]
+    return task_result_image_urls(result)
 
 
 def _mcp_error_from_http(exc: HTTPException) -> CanvasMcpError:
@@ -806,11 +798,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_generation_tasks",
         "description": (
-            "只读列出当前账号自己的生图任务，按创建时间从新到旧稳定排序，可按 status 过滤并分页。"
-            "items 的每项含 task_id / kind / status / model / prompt / n / size / quality / image_urls / "
-            "error / error_code / retryable / created_at / updated_at / started_at / finished_at，"
-            "不含 result、base64 数据、call_id 或内部字段。返回 {items, total, limit, offset}；"
-            "无任务时 items=[]、total=0。只读、不扣费、不创建任务。"
+            "只读列出当前账号自己的生图任务（轻量摘要），按创建时间从新到旧稳定排序，可按 status 过滤并分页。"
+            "items 的每项含 task_id / kind / status / model / prompt / prompt_truncated / n / size / quality / "
+            "image_urls / error / error_code / retryable / created_at / updated_at / started_at / finished_at；"
+            f"prompt 在列表里最多前 {TASK_SUMMARY_PROMPT_CHARS} 个字符（prompt_truncated=true 时原文用 "
+            "get_generation_task 获取），不含 result、base64 数据、call_id、request_json 或内部字段。"
+            "返回 {items, total, limit, offset}；limit 1-20 默认 20，无任务时 items=[]、total=0。"
+            "只读、不扣费、不创建任务。"
         ),
         "inputSchema": {
             "type": "object",
@@ -1538,27 +1532,33 @@ class UserCanvasMcpService:
             "call_id": str(task.get("call_id") or ""),
         }
 
-    @classmethod
-    def _generation_task_list_item(cls, task: dict[str, Any]) -> dict[str, Any]:
-        """List projection: no result/base64 payload, call_id or request_json."""
-        view = cls._generation_task_view(task, include_result=False)
+    @staticmethod
+    def _generation_task_list_item(task: dict[str, Any]) -> dict[str, Any]:
+        """Project a lightweight list summary; never exposes result/base64."""
+        raw_urls = task.get("image_urls")
+        image_urls = (
+            [url for url in raw_urls if isinstance(url, str)]
+            if isinstance(raw_urls, list)
+            else []
+        )
         return {
-            "task_id": view["task_id"],
-            "kind": view["kind"],
-            "status": view["status"],
-            "model": view["model"],
-            "prompt": view["prompt"],
-            "n": view["n"],
-            "size": view["size"],
-            "quality": view["quality"],
-            "image_urls": view["image_urls"],
-            "error": view["error"],
-            "error_code": view["error_code"],
-            "retryable": view["retryable"],
-            "created_at": view["created_at"],
-            "updated_at": view["updated_at"],
-            "started_at": view["started_at"],
-            "finished_at": view["finished_at"],
+            "task_id": str(task.get("id") or task.get("task_id") or ""),
+            "kind": str(task.get("kind") or "image.generate"),
+            "status": str(task.get("status") or ""),
+            "model": str(task.get("model") or ""),
+            "prompt": str(task.get("prompt") or ""),
+            "prompt_truncated": bool(task.get("prompt_truncated")),
+            "n": _int_value(task.get("n")) or 1,
+            "size": task.get("size") or None,
+            "quality": str(task.get("quality") or "auto"),
+            "image_urls": image_urls,
+            "error": str(task.get("error") or ""),
+            "error_code": str(task.get("error_code") or ""),
+            "retryable": bool(task.get("retryable")),
+            "created_at": str(task.get("created_at") or ""),
+            "updated_at": str(task.get("updated_at") or ""),
+            "started_at": str(task.get("started_at") or ""),
+            "finished_at": str(task.get("finished_at") or ""),
         }
 
     def list_image_models(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1771,7 +1771,7 @@ class UserCanvasMcpService:
         return self._generation_task_view(task)
 
     def list_generation_tasks(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Owner-scoped read-only page of this user's generation tasks."""
+        """Owner-scoped read-only lightweight page of this user's tasks."""
         _reject_unknown_args(args, {"status", "limit", "offset"})
         status_arg = args.get("status")
         if status_arg is None:
@@ -1799,7 +1799,7 @@ class UserCanvasMcpService:
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise CanvasMcpError("offset 必须是非负整数", "invalid_arguments")
         try:
-            page = creative_task_service.list_tasks(
+            page = creative_task_service.list_task_summaries(
                 uid, limit=limit, offset=offset, status=status
             )
         except CreativeTaskError as exc:

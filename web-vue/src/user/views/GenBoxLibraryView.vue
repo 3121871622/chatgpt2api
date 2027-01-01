@@ -22,6 +22,19 @@
       <button type="button" class="up-btn up-btn--sm" @click="importInput?.click()">导入媒体库</button>
       <button type="button" class="up-btn up-btn--sm" :disabled="!filtered.length" @click="toggleSelectFiltered">{{ allFilteredSelected ? '取消全选' : '全选当前' }}</button>
       <button type="button" class="up-btn up-btn--sm" :disabled="!selectedIds.length" @click="removeSelected">删除选中{{ selectedIds.length ? ` (${selectedIds.length})` : '' }}</button>
+      <button
+        type="button"
+        class="up-btn up-btn--sm"
+        :disabled="!compareSelection.canCompare"
+        :title="compareSelection.title"
+        @click="openCompare"
+      >对比所选{{ compareSelection.count ? ` (${compareSelection.count})` : '' }}</button>
+      <span
+        v-if="compareSelection.hint"
+        class="up-genboxlibrary__comparehint"
+        :class="{ 'is-over': compareSelection.count > GENBOX_COMPARE_MAX }"
+        role="status"
+      >{{ compareSelection.hint }}</span>
       <input ref="importInput" type="file" accept="application/json,.json" hidden @change="importLibrary" />
     </div>
 
@@ -52,13 +65,16 @@
         </div>
       </article>
     </div>
+    <GenBoxLibraryCompareDialog v-if="compareOpen" :items="compareSnapshot" @close="closeCompare" />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import CreativeCloudStatus from '../components/CreativeCloudStatus.vue'
+import GenBoxLibraryCompareDialog from '../components/genbox/GenBoxLibraryCompareDialog.vue'
 import GenBoxImageActions from '../components/genbox/GenBoxImageActions.vue'
+import { GENBOX_COMPARE_MAX, genboxCompareSelection } from '../components/genbox/genboxCompare'
 import PageHead from '../components/PageHead.vue'
 import UiIcon from '../components/UiIcon.vue'
 import { copyText } from '../clipboard'
@@ -70,6 +86,8 @@ const query = ref('')
 const sourceFilter = ref('')
 const selectedIds = ref<string[]>([])
 const importInput = ref<HTMLInputElement | null>(null)
+const compareOpen = ref(false)
+const compareSnapshot = ref<GenBoxLibraryItem[]>([])
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
   return items.value.filter((item) => {
@@ -78,6 +96,11 @@ const filtered = computed(() => {
   })
 })
 const allFilteredSelected = computed(() => filtered.value.length > 0 && filtered.value.every((item) => selectedIds.value.includes(item.id)))
+// The selection is resolved against the full library list (not `filtered`) in
+// the library's own order, so a search filter can never hide or reorder a
+// selected item. Over-limit selections stay intact: the button disables and
+// the hint tells the user what to uncheck instead of silently dropping one.
+const compareSelection = computed(() => genboxCompareSelection(items.value, selectedIds.value))
 function toggleSelected(idValue: string): void {
   selectedIds.value = selectedIds.value.includes(idValue) ? selectedIds.value.filter((id) => id !== idValue) : [...selectedIds.value, idValue]
 }
@@ -104,6 +127,19 @@ function removeSelected(): void {
   selectedIds.value = []
   load()
   toastSuccess('已删除选中的媒体记录')
+}
+function openCompare(): void {
+  if (!compareSelection.value.canCompare) return
+  // Snapshot the resolved items so deleting a record or changing the filter
+  // while the dialog is open cannot empty or reorder the columns. The
+  // snapshot is local only: no API call, no new library record, no billing.
+  compareSnapshot.value = compareSelection.value.items.slice()
+  compareOpen.value = true
+}
+function closeCompare(): void {
+  compareOpen.value = false
+  compareSnapshot.value = []
+  // selectedIds is intentionally left untouched: closing keeps the selection.
 }
 async function copyPrompt(item: GenBoxLibraryItem): Promise<void> {
   if (await copyText(item.prompt)) toastSuccess('提示词已复制')
@@ -152,6 +188,8 @@ onBeforeUnmount(() => {
 .up-genboxlibrary__tools { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
 .up-genboxlibrary__tools .up-search { flex: 1 1 280px; }
 .up-genboxlibrary__filter { width: auto; min-width: 150px; }
+.up-genboxlibrary__comparehint { flex: 1 1 220px; min-width: 0; color: hsl(var(--muted-foreground)); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.up-genboxlibrary__comparehint.is-over { color: hsl(var(--tone-warning-foreground)); font-weight: 600; }
 .up-genboxlibrary__empty { display: flex; flex-direction: column; gap: 7px; align-items: center; text-align: center; padding: 45px 14px; color: hsl(var(--muted-foreground)); font-size: 12px; border: 1px dashed hsl(var(--border)); border-radius: 12px; }
 .up-genboxlibrary__empty strong { color: hsl(var(--foreground)); font-size: 15px; }
 .up-genboxlibrarygrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 11px; }

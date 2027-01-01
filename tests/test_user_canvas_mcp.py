@@ -173,7 +173,7 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
     assert tools["get_generation_task"]["inputSchema"]["required"] == ["task_id"]
     list_tasks_schema = tools["list_generation_tasks"]["inputSchema"]
     assert list_tasks_schema["properties"]["limit"]["minimum"] == 1
-    assert list_tasks_schema["properties"]["limit"]["maximum"] == 50
+    assert list_tasks_schema["properties"]["limit"]["maximum"] == 20
     assert list_tasks_schema["properties"]["limit"]["default"] == 20
     assert list_tasks_schema["properties"]["offset"]["minimum"] == 0
     assert tools["list_generation_tasks"]["inputSchema"]["additionalProperties"] is False
@@ -2980,13 +2980,14 @@ def test_canvas_mcp_list_generation_tasks_owner_scoped_filters_and_paginates(env
 
     first = page["items"][0]
     assert set(first) == {
-        "task_id", "kind", "status", "model", "prompt", "n", "size", "quality",
-        "image_urls", "error", "error_code", "retryable", "created_at",
-        "updated_at", "started_at", "finished_at",
+        "task_id", "kind", "status", "model", "prompt", "prompt_truncated",
+        "n", "size", "quality", "image_urls", "error", "error_code",
+        "retryable", "created_at", "updated_at", "started_at", "finished_at",
     }
     assert first["kind"] == "image.generate"
     assert first["task_id"] == ids[3]
     assert first["prompt"] == "列表失败任务"
+    assert first["prompt_truncated"] is False
     assert first["error_code"] == "upstream_rate_limited"
     assert first["retryable"] is True
     blob = json.dumps(page, ensure_ascii=False)
@@ -3019,7 +3020,8 @@ def test_canvas_mcp_list_generation_tasks_owner_scoped_filters_and_paginates(env
     assert other_page == {"items": [], "total": 0, "limit": 20, "offset": 0}
 
     for bad in (
-        {"status": "bogus"}, {"status": 1}, {"limit": 0}, {"limit": 51},
+        {"status": "bogus"}, {"status": 1}, {"limit": 0}, {"limit": 21},
+        {"limit": 51},
         {"limit": "20"}, {"limit": True}, {"offset": -1}, {"offset": "0"},
         {"offset": True}, {"extra": 1},
     ):
@@ -3035,6 +3037,110 @@ def test_canvas_mcp_list_generation_tasks_owner_scoped_filters_and_paginates(env
     assert any(
         (row.get("detail") or {}).get("tool") == "list_generation_tasks" for row in audit
     )
+
+
+def test_canvas_mcp_list_generation_tasks_is_lightweight_for_large_pages(env):
+    user, raw = env.make_user("mcp-list-light")
+    client = env.client
+    _install_billing_stack(env, user)
+    tasks = _install_task_stack(env)
+    big_prompt = "长提示词" * 12500
+    assert len(big_prompt) == 50_000
+    big_b64 = "U0VDUkVUQjY0" + "A" * 700_000
+    secret_marker = "SECRET-MARKER-DO-NOT-RETURN"
+    now = "2027-01-01T00:00:00+08:00"
+    base_ns = time.time_ns()
+    with tasks._session() as db:
+        for index in range(50):
+            request = {
+                "model": "gpt-image-2", "prompt": big_prompt, "n": 1,
+                "size": "1024x1024", "quality": "auto", "base_url": "",
+            }
+            result = {
+                "created": 1,
+                "data": [{
+                    "url": f"/images/2026/12/31/big-{index}.png",
+                    "width": 1024, "height": 1024,
+                    "b64_json": big_b64,
+                }],
+                "marker": secret_marker,
+            }
+            result_json = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            assert len(result_json.encode("utf-8")) < 900_000
+            db.add(CreativeTaskModel(
+                id=uuid.uuid4().hex, user_id=user["id"], kind="image.generate",
+                status="succeeded",
+                request_json=json.dumps(request, ensure_ascii=False, separators=(",", ":")),
+                result_json=result_json, request_key="",
+                call_id=uuid.uuid4().hex[:16],
+                created_ns=base_ns + index, created_at=now, updated_at=now,
+                started_at=now, finished_at=now,
+            ))
+        db.commit()
+
+    # The MCP list path must use the summary query, never the full-row service.
+    full_list = tasks.list_tasks
+
+    def full_row_bomb(*args, **kwargs):
+        raise AssertionError("list_generation_tasks must not use the full-row list_tasks path")
+
+    env.monkeypatch.setattr(tasks, "list_tasks", full_row_bomb)
+    response = _rpc(client, raw, "tools/call", {
+        "name": "list_generation_tasks", "arguments": {},
+    }, request_id=11)
+    assert response.status_code == 200
+    body = response.json()
+    result = body["result"]
+    page = json.loads(result["content"][0]["text"])
+    assert result["structuredContent"] == page
+    assert page["total"] == 50
+    assert page["limit"] == 20 and page["offset"] == 0
+    assert len(page["items"]) == 20
+    assert [item["image_urls"] for item in page["items"]] == [
+        [f"/images/2026/12/31/big-{index}.png"] for index in range(49, 29, -1)
+    ]
+    for item in page["items"]:
+        assert len(item["prompt"]) == 200
+        assert item["prompt_truncated"] is True
+        assert "result" not in item
+    # Old path would be >1M prompt characters (twice, structured + text).
+    assert len(response.content) < 100_000
+    for secret in (secret_marker, "b64_json", big_b64[:500]):
+        assert secret not in response.text
+
+    # The detail tool still returns the full prompt and the (sanitized) result.
+    _result, detail = _call(client, raw, "get_generation_task", {
+        "task_id": page["items"][0]["task_id"],
+    })
+    assert detail["prompt"] == big_prompt
+    assert len(detail["prompt"]) == 50_000
+    assert detail["result"]["data"][0]["url"] == "/images/2026/12/31/big-49.png"
+    detail_blob = json.dumps(detail, ensure_ascii=False)
+    assert "b64_json" not in detail_blob
+    assert big_b64[:500] not in detail_blob
+
+    # The service summary path itself also stays small at its full 1-100 limit.
+    summaries = tasks.list_task_summaries(user["id"], limit=50, offset=0)
+    assert summaries["total"] == 50
+    assert len(summaries["items"]) == 50
+    assert all(
+        len(item["prompt"]) == 200 and item["prompt_truncated"] is True
+        for item in summaries["items"]
+    )
+    summary_blob = json.dumps(summaries, ensure_ascii=False)
+    assert "result" not in summaries["items"][0]
+    assert len(summary_blob) < 200_000
+    assert secret_marker not in summary_blob
+    assert "b64_json" not in summary_blob
+
+    # The public service list_tasks contract is unchanged (still full rows).
+    legacy = full_list(user["id"], limit=1)
+    assert len(legacy["items"][0]["prompt"]) == 50_000
+    assert legacy["items"][0]["result"]["data"][0]["url"] == "/images/2026/12/31/big-49.png"
+
+    err, _ = _call(client, raw, "list_generation_tasks", {"limit": 21})
+    assert err["isError"] is True
+    assert _error_code(err) == "invalid_arguments"
 
 
 def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):

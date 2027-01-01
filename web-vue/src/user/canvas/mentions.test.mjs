@@ -475,4 +475,95 @@ test('qa253: without the suffix rival a unique # title stays selectable and reso
   assert.equal(mentions.resolveMentionPrompt('@C#1234 请继续', [solo]).text, '【引用节点「C#1234」】\nA正文 请继续')
 })
 
+// ------------------------------------------ QA 254 P2: shorter unique-title prefix
+const prefixCat = textNode('node-cat-1111', '猫', '猫正文')
+const prefixA = textNode('node-a-aaaa', '猫-1', '甲正文')
+const prefixB = textNode('node-b-bbbb', '猫-1', '乙正文')
+const prefixNodes = [prefixCat, prefixA, prefixB]
+
+test('qa254: a shorter unique-title prefix must not steal the suffixed duplicate token', () => {
+  assert.equal(mentions.resolveMentionPrompt('@猫 ', prefixNodes).text, '【引用节点「猫」】\n猫正文 ')
+  const list = mentions.canvasMentionCandidates(prefixNodes)
+  assert.deepEqual(list.map((item) => item.token), ['@猫', '@猫-1#aaaa', '@猫-1#bbbb'])
+  assert.equal(mentions.resolveMentionPrompt('@猫-1#aaaa ', prefixNodes).text, '【引用节点「猫-1」】\n甲正文 ')
+  assert.equal(mentions.resolveMentionPrompt('@猫-1#bbbb ', prefixNodes).text, '【引用节点「猫-1」】\n乙正文 ')
+  for (const item of list) {
+    const result = mentions.resolveMentionPrompt(`${item.token} `, prefixNodes)
+    assert.equal(result.resolved, 1)
+    assert.equal(result.resolvedTitles[0], item.title)
+  }
+  // A longer unknown suffix still keeps the text literal instead of resolving `猫`.
+  assert.equal(mentions.resolveMentionPrompt('@猫-1#zzzz ', prefixNodes).text, '@猫-1#zzzz ')
+})
+test('qa254: randomized duplicate/prefix title sets keep every candidate token self-resolving', () => {
+  let seed = 0x51ed270b
+  const next = () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+    return seed / 0x100000000
+  }
+  const titles = [
+    '猫', '猫-1', '猫-1-2', '猫耳', 'C', 'C#1234', 'C#1234#x', 'C#12', 'A', 'A#1234', 'A#1234#x',
+    '文本 节点', '文本  节点 ', '文本节点', '同名', '同名图', 'X', 'X#abcd', 'X-abcd', '图', '图-1',
+    '图-2', 'A+B (1)', 'A+B', '中#文', '中#文-1', '节点 1', '节点 10', 'D', 'D-1234', 'D#1234',
+    'D#1234#x', 'E#1234', 'E-1234',
+  ]
+  const suffixParts = ['1234', 'abcd', 'aaaa', 'bbbb', '0000', '-1234', 'x1234', 'c-1234', 'ode-b-1234', 'zzzz', '12345']
+  let checked = 0
+  const failures = []
+  for (let round = 0; round < 2000; round += 1) {
+    const count = 2 + Math.floor(next() * 7)
+    const nodes = []
+    for (let index = 0; index < count; index += 1) {
+      const title = titles[Math.floor(next() * titles.length)]
+      const suffix = suffixParts[Math.floor(next() * suffixParts.length)]
+      const id = `node-${index.toString(36)}-${suffix}`
+      const content = `正文-${round}-${index}`
+      const image = next() < 0.2
+      nodes.push(image
+        ? { id, type: 'image', title, position: { x: 0, y: 0 }, width: 100, height: 100, metadata: { images: [{ id: `img-${index}`, url: `/images/${round}-${index}.png` }], primaryImageId: `img-${index}` } }
+        : textNode(id, title, content))
+    }
+    const candidates = mentions.canvasMentionCandidates(nodes)
+    if (new Set(candidates.map((item) => item.token)).size !== candidates.length) {
+      failures.push(`duplicate token @ round ${round}`)
+    }
+    for (const item of candidates) {
+      checked += 1
+      const result = mentions.resolveMentionPrompt(`${item.token} `, nodes)
+      if (item.type === 'text') {
+        const source = nodes.find((node) => node.id === item.id)
+        const expected = `【引用节点「${item.title}」】\n${source.metadata.content} `
+        if (result.text !== expected || result.resolved !== 1) {
+          failures.push(`text ${item.token} -> ${result.resolved} ${JSON.stringify(result.text.slice(0, 80))}`)
+        }
+      } else if (result.resolved !== 0 || result.text !== `${item.token} `) {
+        failures.push(`image ${item.token} -> ${result.resolved} ${JSON.stringify(result.text.slice(0, 80))}`)
+      }
+    }
+  }
+  assert.deepEqual(failures.slice(0, 8), [], failures.slice(0, 8).join('\n'))
+  assert.ok(checked > 1000, `expected a meaningful random scan, checked=${checked}`)
+  console.log(`PERF random scan: 2000 groups, ${checked} candidates self-resolved`)
+})
+
+// ------------------------------------------------------------ performance probe
+{
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({
+    id: `node-${i.toString(36)}-${(i * 2654435761 >>> 0).toString(36)}`,
+    type: i % 3 === 0 ? 'image' : 'text',
+    title: `节点 ${i}`,
+    position: { x: 0, y: 0 },
+    width: 100,
+    height: 100,
+    metadata: { content: `内容 ${i}` },
+  }))
+  for (const n of [100, 200, 400, 800]) {
+    const nodes = mk(n)
+    mentions.canvasMentionCandidates(nodes, { excludeId: 'none' })
+    const t0 = performance.now()
+    mentions.canvasMentionCandidates(nodes, { excludeId: 'none' })
+    console.log(`PERF candidates ${n}: ${(performance.now() - t0).toFixed(1)}ms`)
+  }
+}
+
 console.log(`\n${passed} assertions passed`)

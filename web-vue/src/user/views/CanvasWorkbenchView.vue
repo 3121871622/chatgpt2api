@@ -402,10 +402,10 @@
                   <strong>{{ candidate.token }}</strong>
                   <small>{{ candidate.excerpt }}</small>
                 </span>
-                <span class="up-cwork__mentionkind">{{ candidate.type === 'image' ? '参考图' : '文本' }}{{ candidate.ambiguous ? ' · 同名' : '' }}</span>
+                <span class="up-cwork__mentionkind">{{ candidate.type === 'image' ? '参考图' : '文本' }}{{ candidate.ambiguous ? ' · 带ID' : '' }}</span>
               </button>
             </div>
-            <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。同名节点自动加 #短ID 精确引用。</p>
+            <p class="up-cwork__genhint">发送时 @ 文本节点会替换为节点内容（单条 {{ CANVAS_MENTION_PER_REFERENCE_LIMIT }} 字、合计 {{ CANVAS_MENTION_TOTAL_LIMIT }} 字）；@ 图片节点会加入参考图。同名或冲突节点自动加 #短ID 精确引用。</p>
           </div>
           <div v-if="hasPendingMask" class="up-cwork__maskready" role="status">
             <img :src="maskPreviewUrl" alt="局部重绘蒙版预览" />

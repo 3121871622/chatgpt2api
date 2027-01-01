@@ -609,3 +609,82 @@ def test_client_request_id_binds_to_inflight_task_and_survives_terminal(
     assert fresh.get_task_by_client_request_id(
         ctx.user["id"], "aliasXreqX0001"
     ) is None
+
+
+def test_inflight_alias_select_row_lock_is_pg_only_and_wired(tmp_path, monkeypatch):
+    from sqlalchemy.dialects import postgresql, sqlite
+
+    import services.creative_task_service as creative_task_module
+
+    locked = creative_task_module._inflight_task_select(
+        "user-1", "request-key", for_update=True
+    )
+    locked_pg = str(locked.compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" in locked_pg
+    assert "portal_creative_tasks" in locked_pg
+    locked_sqlite = str(locked.compile(dialect=sqlite.dialect()))
+    assert "FOR UPDATE" not in locked_sqlite
+    unlocked_pg = str(
+        creative_task_module._inflight_task_select(
+            "user-1", "request-key"
+        ).compile(dialect=postgresql.dialect())
+    )
+    assert "FOR UPDATE" not in unlocked_pg
+
+    class _EmptyResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class _FakeDb:
+        def __init__(self):
+            self.statements = []
+
+        def execute(self, statement):
+            self.statements.append(statement)
+            return _EmptyResult()
+
+    fake_db = _FakeDb()
+    creative_task_module.CreativeTaskService._find_task_by_client_request_alias(
+        fake_db, "user-1", "request-key", for_update=True
+    )
+    alias_pg = str(fake_db.statements[0].compile(dialect=postgresql.dialect()))
+    assert "FOR UPDATE" in alias_pg
+
+    ctx = _setup(tmp_path, monkeypatch)
+    client = _client(ctx)
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(payload):
+        started.set()
+        assert release.wait(5)
+        return _good_result()
+
+    _set_handler(monkeypatch, handler)
+    call_flags: list[bool] = []
+    original = creative_task_module._inflight_task_select
+
+    def spy(uid, request_key, *, for_update=False):
+        call_flags.append(bool(for_update))
+        return original(uid, request_key, for_update=for_update)
+
+    monkeypatch.setattr(creative_task_module, "_inflight_task_select", spy)
+    base = {
+        "model": "gpt-image-2", "prompt": "行锁接线", "n": 1,
+        "size": None, "quality": "auto", "base_url": "",
+    }
+    first, created = ctx.tasks.create_task(ctx.user["id"], base)
+    assert created is True
+    assert started.wait(5)
+    second, _second_created = ctx.tasks.create_task(
+        ctx.user["id"], dict(base, client_request_id="lock-req-0001")
+    )
+    assert second["id"] == first["id"]
+    # The id-less path does not mutate request_json and stays unlocked; the
+    # alias-coalescing path requests the row lock.
+    assert call_flags == [False, True]
+    release.set()
+    assert _wait_for_task(client, first["id"])["status"] == "succeeded"

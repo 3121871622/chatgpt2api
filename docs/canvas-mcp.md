@@ -79,7 +79,7 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 | `list_image_models` | — | 列出当前账号可调用的 `image.generate` 模型与价格；只读、不扣费（详见下文「生图」） |
 | `generate_image` | `prompt`, `confirm: true`, `model?`, `n?`, `size?`, `quality?`, `client_request_id?` | 提交真实文生图任务；**必须显式 `confirm=true`，会通过当前用户端钱包真实计费**；按所选模型的 `capabilities` 校验 `n`/`size`/可选 `quality`；返回 `task_id`，用 `get_generation_task` 轮询或用 `list_generation_tasks` 列出；不自动重试；可选 `client_request_id` 为账号下持久幂等键 |
 | `get_generation_task` | `task_id` | 按 id 查询**当前账号自己的**生图任务；返回 status / `image_urls` / sanitized `result` / error；只读、不扣费 |
-| `list_generation_tasks` | `status?`, `limit?`, `offset?` | 只读列出**当前账号自己的**生图任务（新→旧稳定排序）：`status` 可 `queued` / `running` / `succeeded` / `failed` 或空；`limit` 1–50 默认 20；`offset` ≥0；items 不含 `result`/base64/内部字段，返回 `total` |
+| `list_generation_tasks` | `status?`, `limit?`, `offset?` | 只读列出**当前账号自己的**生图任务轻量摘要（新→旧稳定排序）：`status` 可 `queued` / `running` / `succeeded` / `failed` 或空；`limit` 1–20 默认 20；`offset` ≥0；`prompt` 截断到 200 字符并带 `prompt_truncated`，不含 `result`/base64/内部字段，返回 `total` |
 | `apply_generation_result` | `canvas_id`, `node_id`, `task_id`, `base_revision` | 把**当前账号自己的、status=succeeded** 的 task 结果追加到已有 image 节点的 `metadata.images`（按 URL 去重、保留已有），设主图并写回 prompt/model/size/quality/count；`base_revision` 必填，冲突返回 `state_conflict`；重复调用同一 `task_id` 不重复加图；不创建任务、不重试、不扣费（详见下文） |
 | `get_wallet` | — | 只读当前账号钱包：可用余额 `balance_cents`、冻结 `held_cents`、套餐/订阅、近 30 天用量与最多 5 条消费摘要；单位人民币分（详见下文） |
 
@@ -159,16 +159,22 @@ URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成�
      `failed`（`error_code=task_interrupted`）；重试需用户确认，会是一次新的计费提交。
 
 4. **`list_generation_tasks({status?, limit?, offset?})`（只读、不扣费）**
-   - 复用 `creative_task_service.list_tasks(uid, limit=..., offset=..., status=...)`，只列当前 uid 自己的任务；
-     排序稳定：`created_ns` 从新到旧（相同时间按 id 倒序）。
+   - 复用 `creative_task_service.list_task_summaries(uid, limit=..., offset=..., status=...)`，只列当前 uid
+     自己的任务；排序稳定：`created_ns` 从新到旧（相同时间按 id 倒序）。这是**轻量摘要路径**：不取整行，
+     也不把整页 `result_json` 一次性装入内存；`image_urls` 从 `(id, result_json)` 窄查询逐行读取、
+     解析后立即丢弃，只保留 URL 列表。
    - 参数全部可选：`status` ∈ `queued` / `running` / `succeeded` / `failed` 或空字符串（省略/空 = 不过滤）；
-     `limit` 1–50（默认 20）；`offset` ≥0（默认 0）。非法值返回 `invalid_arguments`。
+     `limit` 1–20（默认 20，**MCP 上限 20**）；`offset` ≥0（默认 0）。非法值返回 `invalid_arguments`。
+     （`creative_task_service.list_tasks` 本身的公共分页契约仍是 1–100，未改；仅 MCP schema 收紧。）
    - 返回 `{items, total, limit, offset}`，其中 `total` 是当前筛选下的总数（不受 `limit` 影响）。
      空态：`items: []`、`total: 0`。
    - 每项是 `get_generation_task` 的精简投影：
-     `{task_id, kind, status, model, prompt, n, size, quality, image_urls, error, error_code, retryable,
-     created_at, updated_at, started_at, finished_at}`；**不包含 `result`、base64 数据、`call_id`、
-     `request_json` 或 `client_request_id`**。prompt 仅返回给 owner 本人。
+     `{task_id, kind, status, model, prompt, prompt_truncated, n, size, quality, image_urls, error,
+     error_code, retryable, created_at, updated_at, started_at, finished_at}`；**不包含 `result`、base64 数据、
+     `call_id`、`request_json` 或 `client_request_id`**。
+   - **`prompt` 在列表里最多前 200 个字符**；原文更长时 `prompt_truncated=true`（不足/等于 200 时为 false）。
+     完整 prompt 与 full `result` 请用 `get_generation_task`（该工具保持全文，不受列表截断影响）。
+     prompt 仅返回给 owner 本人。
    - 别人的任务不可见（仅按当前 uid 过滤，没有 owner 参数）；只读、不扣费、不创建任务。
      `tools/call` 审计 `target_type=user`、`target_id=当前 uid`，不写 prompt 正文。
 
@@ -229,9 +235,12 @@ URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成�
   - 幂等键存在任务 request JSON 中：首次带 id 的提交以 (uid, id) 派生的确定性 task id（主键）快路径
     命中；在途合并进来的新 id 作为 alias 写入该 task request_json 的 `client_request_ids`（唯一列表，
     原 `client_request_id` 保留），查找时先走确定性主键，未命中再在同 owner 的 request_json 上
-    SQL 预筛 + 精确校验回退。**无需数据库迁移**，进程重启后仍有效，SQLite / PostgreSQL 行为一致；
-    不同 uid 可用同一个 id。request JSON 仍受 `MAX_TASK_REQUEST_BYTES`（900KB）约束；追加 alias 会超限
-    时返回 `task_request_too_large`，不新建任务也不改动原 task。
+    SQL 预筛 + 精确校验回退。**无需数据库迁移**，进程重启后仍有效；默认单进程部署下 SQLite / PostgreSQL
+    行为一致。PostgreSQL 多 worker / 多实例共享库并发给同一在途 task 绑不同 alias 时，带
+    `client_request_id` 的 in-flight 命中行用 `SELECT ... FOR UPDATE` 行锁串行化读取-追加-写回，
+    避免丢 alias；SQLite 的 `FOR UPDATE` 是 no-op，多进程 SQLite 不在保证范围。不同 uid 可用同一个 id。
+    request JSON 仍受 `MAX_TASK_REQUEST_BYTES`（900KB）约束；追加 alias 会超限时返回
+    `task_request_too_large`，不新建任务也不改动原 task。
   - **同 id 第一次成功提交生效**：重放时只要 `confirm=true` 且基本参数格式合法，即使 prompt/n/size 等不同
     也返回原 task（不会重新做目录能力校验）。要发起一次新的生成请换一个从未用过的 id，或省略 id。
   - 原任务 `failed` 时，同 id 重放返回的还是那个 failed task，不会重新执行；需要重新生成（会是一次新的
@@ -268,7 +277,7 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
   -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_generation_task","arguments":{"task_id":"<task_id>"}}}'
 
-# 3b) 也可以只读列出自己的任务（status 可省略；limit 1-50 默认 20；offset ≥0）
+# 3b) 也可以只读列出自己的任务（status 可省略；limit 1-20 默认 20；offset ≥0）
 curl -sS https://free.317ak.cc/api/user/canvas/mcp \
   -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_generation_tasks","arguments":{"status":"succeeded","limit":20,"offset":0}}}'
