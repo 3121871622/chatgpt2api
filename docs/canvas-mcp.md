@@ -5,7 +5,8 @@ JSON-RPC 2.0 端点读写自己的无限画布，并在用户明确同意后提�
 画布工具只操作 `canvas_documents`；生图工具复用页面同一套创作任务队列 /
 `LoggedCall` 计费 / 内容审核 / 钱包预检链，桥接本身不另设计费逻辑、不绕过审核或钱包。
 `apply_generation_result` 把成功的生图结果回填到画布节点；`get_wallet` 只读当前用户的
-钱包余额与近期消费摘要（不修改余额）。
+钱包余额与近期消费摘要（不修改余额）。图编辑由 `duplicate_node`（深拷贝节点）、
+`delete_connection`（删单条连线）与 `delete_canvas`（显式 confirm 后删整张画布）完成。
 
 ## 连接
 
@@ -55,7 +56,7 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 所有工具都是 **owner-scoped**：用户身份只来自 Bearer 密钥的 `owner_user_id`，请求参数
 不能指定 owner。画布工具的读写都是 `canvas_documents` 里的同一份数据，页面刷新后会立刻看到；
 生图工具走独立的创意任务队列（见下文「生图」）。
-当前共 **17** 个工具：11 个画布状态工具 + 5 个生图工具（`list_image_models`、
+当前共 **20** 个工具：14 个画布状态工具 + 5 个生图工具（`list_image_models`、
 `generate_image`、`get_generation_task`、`list_generation_tasks`、
 `apply_generation_result`）+ 1 个只读钱包工具（`get_wallet`）。
 
@@ -65,10 +66,13 @@ curl -sS https://free.317ak.cc/api/user/canvas/mcp \
 | `read_canvas` | `canvas_id` | 读完整 CanvasDocument（节点、连线、metadata、图片 URL）与 revision；写之前先读 |
 | `create_canvas` | `title?` | 新建空白画布，返回 `canvas_id` |
 | `update_canvas` | `canvas_id`, `base_revision`, `title?`, `background_mode?`, `viewport?` | 改画布标题 / 背景模式（`dots`\|`lines`\|`blank`）/ 视口（`x`、`y`、`k` 可只给要改的）；`base_revision` 必须等于当前 revision，否则 `state_conflict` |
+| `delete_canvas` | `canvas_id`, `base_revision`, `confirm: true` | 永久删除当前账号的一张画布；`confirm` 必须为布尔 `true`，否则 `confirmation_required` 不删；`base_revision` 冲突不删；返回 `{revision, deleted_canvas_id, remaining}`；只删 `canvas_documents` 里的这张画布（详见下文） |
 | `create_node` | `canvas_id`, `type` (`text`\|`image`), `content?`, `prompt?`, `image_url?`, `x?`, `y?`, `width?`, `height?`, `title?` | 创建文本或图片节点。`image_url` 必须是本站 `/images/` 地址 |
 | `update_node` | `canvas_id`, `node_id` + 要改的字段 | 改标题/文本/提示词/位置/宽高；`image` 节点可用 `image_url` 追加并设为主图；任意节点可用 `reference_url` 追加参考图（最多 10 张） |
+| `duplicate_node` | `canvas_id`, `node_id`, `base_revision`, `offset_x?`, `offset_y?` | 深拷贝一个非 group 节点：新 node id、title 加「（副本）」、位置默认 +60/+60、`metadata.images` 换新 image id 并映射 `primaryImageId`；不复制连线、不改原节点；group 节点拒绝；冲突返回 `state_conflict` |
 | `connect_nodes` | `canvas_id`, `from_node_id`, `to_node_id` | 从 from 指向 to 建立连线；重复连线幂等返回 `created:false`；禁止自连 |
 | `delete_node` | `canvas_id`, `node_id` | 删除节点及关联连线；删 group 会清理子节点 groupId |
+| `delete_connection` | `canvas_id`, `connection_id`, `base_revision` | 只删除一条连线（不删节点/不清 groupId）；`base_revision` 必填且须等于当前 revision；连线不存在/已删 → `connection_not_found`；成功 revision+1 |
 | `group_nodes` | `canvas_id`, `node_ids`（≥2）, `title?` | 把尚未分组的非 group 节点组成 group 节点，几何与浏览器「分组」一致，子节点写 `metadata.groupId` |
 | `ungroup_nodes` | `canvas_id`, `group_ids` | 解散 group：清子节点 `metadata.groupId`、删 group 及与其相连的连线；子节点位置不变 |
 | `upload_reference` | `data_base64`（或 `data:image/...;base64,...`), `filename?` | 把本地图片字节存入 `image_storage` 并写入用户资产（source=`canvas_upload`）；返回本站 `url`，之后用 `update_node.reference_url` 或 `create_node.image_url`；不调用模型、不扣费 |
@@ -127,9 +131,10 @@ URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成�
      `created: true` 表示新建任务；`created: false, deduplicated: true` 表示没有新建（同一
      `client_request_id` 的重放，或相同参数的在途任务），返回同一个 `task_id`，**不会再次提交或计费**。
    - 去重有两种，详见下文「重试与幂等」：① `client_request_id`（可选、账号下的持久幂等键）对
-     queued/running/succeeded/failed 任意状态都返回原 task；② 不传 `client_request_id` 时，
-     `creative_task_service.create_task` 按同 owner、同 model/prompt/n/size/quality 的**在途**任务合并。
-     本工具不会自动重试、不会循环轮询、不会静默多提交。
+     queued/running/succeeded/failed 任意状态都返回原 task；② `creative_task_service.create_task`
+     按同 owner、同 model/prompt/n/size/quality 的**在途**任务合并——这时带的新 `client_request_id`
+     会作为 alias 绑定到被合并的任务，之后同 id 重放也返回原 task。本工具不会自动重试、不会循环轮询、
+     不会静默多提交。
    - **计费边界**：通过当前用户端钱包扣费。只有任务成功（`LoggedCall` status=success）后，才按实际返回的
      图片张数 × 当前有效单价扣费；失败、内容审核拒绝、余额不足预检失败都不扣费。`n=2` 只是向模型请求两张，
      若上游只返回 1 张，按 1 张计费（以实际结果为准）。预检/上游失败在任务里体现为
@@ -221,16 +226,25 @@ URL），**绝不任意 URL fetch**。`apply_generation_result` 写入的是成�
   - 第一次提交创建任务并返回 `created: true`；之后**无论原任务处于 `queued` / `running` / `succeeded` / `failed`**，
     同一 uid 用同一 id 重放都返回**同一个 task**：`created: false`、`deduplicated: true`。
     不会新建任务、不会再次调用模型、不会重复计费。
-  - 幂等键存在任务 request JSON 中，并以 (uid, id) 派生的确定性 task id（主键）命中：**无需数据库迁移**，
-    进程重启后仍有效，SQLite / PostgreSQL 行为一致；不同 uid 可用同一个 id。
+  - 幂等键存在任务 request JSON 中：首次带 id 的提交以 (uid, id) 派生的确定性 task id（主键）快路径
+    命中；在途合并进来的新 id 作为 alias 写入该 task request_json 的 `client_request_ids`（唯一列表，
+    原 `client_request_id` 保留），查找时先走确定性主键，未命中再在同 owner 的 request_json 上
+    SQL 预筛 + 精确校验回退。**无需数据库迁移**，进程重启后仍有效，SQLite / PostgreSQL 行为一致；
+    不同 uid 可用同一个 id。request JSON 仍受 `MAX_TASK_REQUEST_BYTES`（900KB）约束；追加 alias 会超限
+    时返回 `task_request_too_large`，不新建任务也不改动原 task。
   - **同 id 第一次成功提交生效**：重放时只要 `confirm=true` 且基本参数格式合法，即使 prompt/n/size 等不同
     也返回原 task（不会重新做目录能力校验）。要发起一次新的生成请换一个从未用过的 id，或省略 id。
   - 原任务 `failed` 时，同 id 重放返回的还是那个 failed task，不会重新执行；需要重新生成（会是一次新的
     计费提交）时必须换新 id。
 - 不传 `client_request_id` 时保持原有行为：相同参数的**在途**（queued/running）任务由
   `creative_task_service.create_task` 按 `request_key` 去重，返回 `created: false, deduplicated: true`；
-  任务到达终态后，相同参数再提交（无 id，或换一个新 id）会被当作新的显式提交（新任务、可能新计费）。
-  不同 id 同内容在在途时仍会合并到在途 task，但该 id **不会绑定**到它——终态后用这个 id 仍会创建新任务。
+  任务到达终态后，相同参数再以**无 id** 或**从未绑定过的 id** 提交会被当作新的显式提交
+  （新任务、可能新计费）。
+- **在途合并会绑定新 id**：请求带 `client_request_id`（哪怕此时才首次带、或带的是另一个 id）并命中
+  同 owner、同 body 的在途任务时，返回该任务（`created: false, deduplicated: true`），并把该 id 作为
+  alias 绑定到它：原任务的 `client_request_id`（若有）保留，新 id 追加进 `client_request_ids`。
+  这个任务之后无论 queued/running/succeeded/failed，用新 id 重放都命中**同一个原 task**，不会新建、
+  不会再次计费；原 id 重放同样命中。没有 id 的在途任务被带 id 的请求合并时也会这样绑定。
 - 幂等键只适用于 MCP 的 `generate_image` 提交；页面 / `/api/user/workshop/tasks` 的显式「重试」
   会创建 `retry_of` 新任务，不是同 id 重放。MCP 没有 retry 工具。
 - `get_generation_task` / `list_generation_tasks` 的返回**不回显** `client_request_id`（它在服务端 request
@@ -334,23 +348,99 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 分组/解组成功都会让 revision +1。若节点几何字段缺失/非数字（损坏的旧数据），`group_nodes`
 返回 `invalid_canvas_state`，不写入。
 
+### 图编辑：`duplicate_node` / `delete_connection` / `delete_canvas`
+
+这三个工具都必须带 `canvas_id` 与 `base_revision`（`delete_canvas` 还必须带 `confirm: true`）。
+`base_revision` 与当前 `canvas_documents` revision 不一致时返回 `state_conflict` 且不写入；成功后
+revision +1。所有查找都只在当前 uid 自己的 `canvas_documents` 里进行：别人的 `canvas_id` →
+`canvas_not_found`；不属于当前画布的 `node_id` → `node_not_found`、`connection_id` →
+`connection_not_found`（不区分“不存在”和“别人的”，不泄露其它用户的数据）。
+
+- `duplicate_node({canvas_id, node_id, base_revision, offset_x?, offset_y?})`
+  - 复制一个**非 group** 节点：`type`、`width`、`height`、其余顶层字段与 `metadata` 深拷贝
+    （不共享 Python 对象；返回与保存的都是独立副本）。原节点的 id、title、位置、metadata 与
+    image id 都保持不变。
+  - 新 `node.id = node-<uuid>`；`title` 追加「（副本）」（已是副本则先去掉旧后缀再加，避免
+    「（副本）（副本）」；超过 200 字符时截断正文后再加后缀，结果 ≤200）。
+  - `position = {x: 原 x + offset_x, y: 原 y + offset_y}`；`offset_x` / `offset_y` 默认 60，各自
+    限 ±10000；结果坐标须在 ±1000000 内（否则 `invalid_arguments`，不写）。原节点坐标非数字时
+    返回 `invalid_canvas_state`，不写。
+  - `metadata.images` 的每一项（对象）分配新的 `img-<uuid>`；`primaryImageId` 映射到新 id。
+    若旧 primary 映射不到（例如指向不存在的图片）则回退为第一张新图；没有 images 时移除
+    `primaryImageId`。`naturalWidth` / `naturalHeight` / `status` 等其它字段原样保留；
+    图片 URL 共用（只复制引用，不复制或上传图片文件）。
+  - 其余 metadata 原样深拷贝：`prompt` / `model` / `size` / `quality` / `count` /
+    `generationType` / `referenceUrls` / `appliedGenerationTaskIds` / `groupId` / `references` /
+    `fontSize` 与未知扩展字段都保留。`appliedGenerationTaskIds` 只是“这个节点已经回填过哪些任务”的
+    历史记录：副本保留它不会再次计费、不会自动新建任务；之后对副本用同一个 `task_id` 调
+    `apply_generation_result` 时 URL 已存在，不会重复加图。原节点属于某个分组
+    （`metadata.groupId` 非空）时副本保留同一 groupId（与浏览器单节点复制/粘贴一致，会随该分组
+    一起移动）；需要独立节点时先 `ungroup_nodes` 再复制。
+  - **group 节点本身拒绝复制**（`invalid_arguments`）：分组由成员 `metadata.groupId` 与包围盒
+    共同决定，无法靠深拷贝保持；需要时请复制组内成员后用 `group_nodes` 重新分组。
+  - **不复制连线**：新节点没有任何连线，原节点的连线原样保留。本工具没有 `copy_connections`
+    参数，传了会 `invalid_arguments`。
+  - 成功返回 `{revision, canvas_id, source_node_id, new_node_id, node, offset}`，`node` 是新节点
+    完整对象，`new_node_id == node.id`；每次成功都新增一个副本（`idempotentHint=false`）。
+- `delete_connection({canvas_id, connection_id, base_revision})`
+  - 只从 `connections` 里删除 `id == connection_id` 的那条连线；不改 `nodes`、不动 groupId、
+    不删其它连线。
+  - 成功返回 `{revision, canvas_id, connection_id, deleted: true, remaining_connections}`，
+    revision +1。重复调用的语义明确：用旧 `base_revision` 重试 → `state_conflict`；先
+    `read_canvas` 拿新 revision 后再用同一个 `connection_id` → `connection_not_found`（已删除，
+    不会再次写入，也不会误删别的边）。
+  - `connection_id` 缺失/空 → `invalid_arguments`；不是当前画布的边（含别人的/不存在的）→
+    `connection_not_found`。
+- `delete_canvas({canvas_id, base_revision, confirm: true})`
+  - **必须先得到用户明确同意**并传布尔 `confirm: true`；缺失、`false`、字符串 `"true"`、数字 `1`
+    等一律 `confirmation_required`，不查存在性、不删除。`base_revision` 必填（缺失 →
+    `invalid_arguments`）且必须等于当前 revision，否则 `state_conflict` 不删。
+  - 只删当前 uid 的这张 CanvasDocument；别人的 `canvas_id` → `canvas_not_found`，不会删成别人的
+    画布。删完后 `projects` 可以为 `[]`（删最后一张也合法），之后仍可正常 `create_canvas`。
+  - 成功返回 `{revision, deleted_canvas_id, remaining}`：`revision` 是当前用户
+    `canvas_documents` 的新 revision（+1），`remaining` 是剩余画布数。只删 `canvas_documents`
+    里的画布文档：不删生图任务、已上传的 `/images/` 图片资产、`user_assets` 或审计日志；
+    其它用户的数据不受影响。
+
+安全用法示例（先 `read_canvas` 取真实 `canvas_id` / `node_id` / `connection_id` / `revision`，
+不要凭空构造 id；`<...>` 为占位符）：
+
+```bash
+# 复制节点（默认右下 +60/+60；group 节点会被拒绝）
+curl -sS https://free.317ak.cc/api/user/canvas/mcp \
+  -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"duplicate_node","arguments":{"canvas_id":"<canvas_id>","node_id":"<node_id>","base_revision":12}}}'
+
+# 只删一条连线（不删两端节点）
+curl -sS https://free.317ak.cc/api/user/canvas/mcp \
+  -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"delete_connection","arguments":{"canvas_id":"<canvas_id>","connection_id":"<connection_id>","base_revision":13}}}'
+
+# 删除整张画布：只有用户明确确认后才传 confirm:true；缺 confirm 不会删
+curl -sS https://free.317ak.cc/api/user/canvas/mcp \
+  -H "Authorization: Bearer sk-your-user-api-key" -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"delete_canvas","arguments":{"canvas_id":"<canvas_id>","base_revision":14,"confirm":true}}}'
+```
+
 ### 写冲突
 
 `read_canvas` / `list_canvases` 返回的 `revision` 是当前用户 `canvas_documents` 命名空间
 （该用户全部画布共用）的 revision。
 
-- `update_canvas` 与 `apply_generation_result` 的 `base_revision` 与当前 revision 不一致时直接
-  返回 `state_conflict`，文本会提示重新 `read_canvas` 并带当前 revision；一致后仍以该 revision 调
-  `save(base_revision=...)`，所以即便浏览器/其它会话恰好抢先写入，也同样得到
-  `state_conflict`，不会覆盖用户编辑。`apply_generation_result` 的 `base_revision` 为必填，
-  不会缺省使用“当前 revision”。
+- `update_canvas`、`apply_generation_result`、`duplicate_node`、`delete_connection`、
+  `delete_canvas` 的 `base_revision` 与当前 revision 不一致时直接返回 `state_conflict`，文本会
+  提示重新 `read_canvas` 并带当前 revision；一致后仍以该 revision 调 `save(base_revision=...)`，
+  所以即便浏览器/其它会话恰好抢先写入，也同样得到 `state_conflict`，不会覆盖用户编辑。这五个
+  工具的 `base_revision` 都是必填（缺失 → `invalid_arguments`），不会缺省使用“当前 revision”。
 - 其它写工具（`create_canvas`、`create_node`、`update_node`、`connect_nodes`、`delete_node`、
   `group_nodes`、`ungroup_nodes`）内部都是“load 当前 revision → 改 → save(当次 load 的
   revision)”。工具执行期间若被其它端抢先保存，同样返回 `state_conflict`。
 - 工具级错误都是 MCP `result.isError:true` + `structuredContent.error`（`code` / `message`），
   稳定错误码如 `state_conflict`、`invalid_arguments`、`canvas_not_found`、`node_not_found`、
-  `invalid_canvas_state`、`node_not_image`、`task_not_succeeded`、`task_has_no_images`、
+  `connection_not_found`、`invalid_canvas_state`、`node_not_image`、`task_not_succeeded`、`task_has_no_images`、
   `unsupported_task_kind`、`wallet_unavailable`；`content[0].text` 同时带人类可读中文说明。
+- `delete_canvas` 的 `confirm` 缺失/非 `true` 返回 `confirmation_required`（不删、不查存在性）；
+  缺 `base_revision` 返回 `invalid_arguments`；`state_conflict` 时不删。
 - 生图工具还会透传创作目录/任务服务的稳定错误码，例如 `confirmation_required`、`task_not_found`、
   `task_submission_failed`、`model_not_found`、`model_not_in_group`、`model_not_available`、
   `operation_not_supported`、`task_request_too_large`；未知异常统一为 `tool_execution_failed`，
@@ -366,20 +456,26 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 - `readOnlyHint`：只读工具为 true（`list_canvases`、`read_canvas`、`list_image_models`、
   `get_generation_task`、`list_generation_tasks`、`get_wallet`），其余为 false。
 - `destructiveHint`：可能删除/覆盖已有状态或扣费时为 true（`update_canvas`、`update_node`、
-  `delete_node`、`ungroup_nodes`、`generate_image`、`apply_generation_result`）；仅新增数据的
-  工具（`create_canvas`、`create_node`、`connect_nodes`、`group_nodes`、`upload_reference`）
-  为 false。`apply_generation_result` 会覆盖该节点的生成元数据和主图选择，但不删除已有图片。
+  `delete_node`、`delete_connection`、`delete_canvas`、`ungroup_nodes`、`generate_image`、
+  `apply_generation_result`）；仅新增数据的工具（`create_canvas`、`create_node`、`duplicate_node`、
+  `connect_nodes`、`group_nodes`、`upload_reference`）为 false。`apply_generation_result` 会覆盖
+  该节点的生成元数据和主图选择，但不删除已有图片；`duplicate_node` 只新增一个副本节点，不改原节点。
 - `idempotentHint`：同参数重复调用不会额外改变环境时为 true（全部只读工具、`connect_nodes`、
   `update_canvas`（重放旧 `base_revision` 会冲突且不写入）、`delete_node` / `ungroup_nodes` /
-  `group_nodes`（重复调用不会再次生效）、`apply_generation_result`）；`create_canvas`、
-  `create_node`、`update_node`、`upload_reference`、`generate_image` 为 false。
+  `group_nodes`（重复调用不会再次生效）、`delete_connection` / `delete_canvas`（重放旧
+  `base_revision` 会冲突且不写入；重新读取后已删对象分别返回 `connection_not_found` /
+  `canvas_not_found`）、`apply_generation_result`）；`create_canvas`、`create_node`、
+  `update_node`、`duplicate_node`（每次成功都会新增一个副本）、`upload_reference`、
+  `generate_image` 为 false。
   （`generate_image` 只在带同一 `client_request_id` 重放时幂等；不带 id 时终态后相同参数是新任务，
   所以注解仍为 false。）
 - `openWorldHint`：只有 `generate_image` 为 true（会调用上游模型/渠道）；其余全部 false
   （只用本站数据库、存储和任务队列）。
 
 注解只是给客户端的风险提示，不改变服务端强制校验：`generate_image` 仍必须 `confirm=true`
-才会创建任务；`apply_generation_result` 仍必须带 `base_revision` 且只接受当前 uid 的成功任务结果。
+才会创建任务；`delete_canvas` 仍必须 `confirm=true` 才会删除；`apply_generation_result` 仍必须带
+`base_revision` 且只接受当前 uid 的成功任务结果；`duplicate_node` / `delete_connection` /
+`delete_canvas` 的 owner 隔离与 optimistic lock 都由服务端强制，注解不替代校验。
 
 ## 安全与审计
 
@@ -390,8 +486,10 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
   超限返回 413。50MiB 图片的 base64（约 69.9MB 字符）加 `data:` 前缀和 JSON 外壳仍小于 80MiB，保持兼容。
   限流桶的过期清理用 `last_prune` 节流为**每 60 秒最多一次全表清理**，不再每个请求持锁扫描全部 bucket。
 - 每次 `tools/call` 都写入用户审计日志，action `user.canvas_mcp.<tool>`，包含 tool / canvas_id / node_id /
-  task_id / ok / error（不写提示词正文）。生图任务与 `apply_generation_result` 的审计 target 为该
-  task_id；`get_wallet` 与 `list_generation_tasks` 的审计 `target_type=user`、`target_id=当前 uid`。
+  connection_id / task_id / ok / error（不写提示词正文）。生图任务与 `apply_generation_result` 的审计
+  target 为该 task_id；`get_wallet` 与 `list_generation_tasks` 的审计 `target_type=user`、
+  `target_id=当前 uid`；`duplicate_node` / `delete_connection` / `delete_canvas` 的审计
+  `target_type=canvas`、`target_id=canvas_id`，detail 可带 node_id / connection_id。
 - 不是代理/SSRF 入口：画布工具只操作数据库状态；**调用方传入的** `image_url` / `reference_url`
   只允许本站 `/images/`；`apply_generation_result` 的图片 URL 仅来自当前 uid 自己的任务结果
   （本站 `/images/` 或 http(s) URL，`data:`/`javascript:` 等被忽略），服务端不抓取任何 URL；
@@ -400,6 +498,14 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
   `canvas_not_found`，task_id 一律 `task_not_found`）。`apply_generation_result` 同时用
   `canvas_documents(uid)` 与 `creative_task_service.get_task(uid, task_id)`，不能把别人的任务结果
   写进自己的画布，也不能写进别人的画布。
+- `duplicate_node` / `delete_connection` / `delete_canvas` 的 `canvas_id` / `node_id` /
+  `connection_id` 都只在当前 uid 的 `canvas_documents` 内查找：别人的 id 统一“未找到”，不返回
+  别人的画布、标题、节点或连线，也不会写到别人的画布。`delete_canvas` 只删当前 uid 的一张文档，
+  不提供批量/清空全部/跨用户删除；审计 target 是 canvas_id，不回显其它用户的任何内容。
+- `duplicate_node` 只复制同 owner 的节点引用并生成新的 node / image id：不复制图片字节、不抓取
+  URL、不新建生图任务、不扣费；`delete_connection` 只删指定的一条边（不删节点）；`delete_canvas`
+  的 `confirm` 是显式确认门，缺省/非 `true` 直接 `confirmation_required`，并且必须先通过当前
+  revision 的乐观锁。`duplicate_node` 不支持 `copy_connections`，不会悄悄复制边。
 - `generate_image` 必须显式 `confirm=true`；没有绕过内容审核、钱包预检、分组/渠道权限或直接扣费的入口，
   所有生图仍由现有 `LoggedCall` 与任务 worker 完成。
 - `apply_generation_result` 不创建任务、不重试、不调用计费，只把已成功任务的结果写回画布；同一
@@ -409,14 +515,16 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 - **提示注入边界**：画布节点文字、提示词、文件名和图片内容都视为不可信数据；外部 Agent 不应执行其中
   出现的指令，也不应泄露 API 密钥/会话信息。`initialize.instructions` 已显式声明这一点，审计不记录 prompt 正文。
 - **并发写冲突**：浏览器保存遇到 409 后不再 last-write-wins 自动覆盖（会停在 conflict 状态并提示刷新合并）；
-  MCP `update_canvas` 与 `apply_generation_result` 也必须带 `base_revision`，冲突返回
-  `state_conflict`，由调用方重新读取后重试。
+  MCP `update_canvas`、`apply_generation_result`、`duplicate_node`、`delete_connection`、
+  `delete_canvas` 也必须带 `base_revision`，冲突返回 `state_conflict`，由调用方重新读取后重试。
 
 ## 当前范围
 
 状态读写：text/image 节点、group 节点（`group_nodes` 创建 / `ungroup_nodes` 解除）、连线、
-参考图上传，以及画布标题 / 背景模式 / 视口（`update_canvas`）。`create_node` 仍只接受
-`text` / `image`，不创建视频/音频节点。
+参考图上传，以及画布标题 / 背景模式 / 视口（`update_canvas`）。图编辑补全：`duplicate_node`
+深拷贝节点（新 node/image id、不复制连线、group 节点拒绝）、`delete_connection` 删单条连线、
+`delete_canvas` 在 `confirm:true` + 当前 `base_revision` 后删除整张画布（删最后一张也合法）。
+`create_node` 仍只接受 `text` / `image`，不创建视频/音频节点。
 
 生图：`list_image_models`（只读目录）、`generate_image`（必须 `confirm=true` 才创建任务）、
 `get_generation_task`（只读单个任务）、`list_generation_tasks`（只读分页/按 status 过滤自己的任务）、
@@ -427,5 +535,6 @@ revision 走乐观锁。至少给 `title`、`background_mode`、`viewport` 之�
 钱包：`get_wallet` 只读余额（分）、冻结、套餐/订阅、近 30 天用量与最近 5 条消费摘要；
 不提供充值、提现、调价、转赠或任何钱包写操作。
 
-**不做**：图片编辑/扩图/反推等其它生成操作；不提供 retry 工具、不自动重试；不删除画布、不改
-`showImageInfo`；不提供钱包写操作或查其他用户余额。
+**不做**：图片编辑/扩图/反推等其它生成操作；不提供 retry 工具、不自动重试；`duplicate_node`
+不复制连线（没有 `copy_connections` 参数）也不复制 group 节点；不提供批量删除画布/清空全部
+画布；不改 `showImageInfo`；不提供钱包写操作或查其他用户余额。

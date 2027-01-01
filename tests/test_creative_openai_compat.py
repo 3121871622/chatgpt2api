@@ -22,6 +22,7 @@ from services.creative_catalog_service import CreativeCatalogError, CreativeCata
 from services.creative_invocation_service import creative_invocation_service
 from services.image_storage_service import StoredImage
 from services.model_channel_service import ModelChannelService
+from services.model_profile_service import model_profile_service
 from services.user_billing_service import UserBillingService
 from services.user_portal_service import UserPortalService, require_portal_user
 
@@ -378,6 +379,109 @@ def test_openai_image_edit_multipart_and_b64_response(tmp_path, monkeypatch, loc
     assert b'name="image"; filename="pixel.png"' in raw
     assert b'name="mask"; filename="mask.png"' in raw
     assert content_type.split("boundary=", 1)[1].encode() in raw
+
+
+def test_catalog_resolve_for_invoke_returns_model_capabilities(tmp_path, monkeypatch):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    catalog = _catalog(ctx)
+
+    decision = catalog.resolve_for_invoke(ctx.user["id"], "image.generate", "seedream-5.5")
+    assert decision["capabilities"]["supports_mask"] is True
+
+    model_profile_service.save_profile(
+        "seedream-5.5", {"capabilities": {"supports_mask": False}}
+    )
+    decision = catalog.resolve_for_invoke(ctx.user["id"], "image.edit", "seedream-5.5")
+    assert decision["capabilities"]["supports_mask"] is False
+
+
+def test_openai_image_edit_mask_capability_rejects_without_upstream_or_billing(
+    tmp_path, monkeypatch, local_media
+):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="mask capability test")
+    client = _client(ctx)
+    captured: list[object] = []
+    b64 = base64.b64encode(_ONE_PIXEL_PNG).decode()
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(request)
+        return _FakeResponse(json.dumps({"data": [{"b64_json": b64}], "created": 1}).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    model_profile_service.save_profile(
+        "seedream-5.5", {"capabilities": {"supports_mask": False}}
+    )
+    before_records = ctx.billing.billing_records(ctx.user["id"])
+    before_balance = ctx.billing.wallet(ctx.user["id"])["balance_cents"]
+
+    blocked = client.post(
+        "/api/user/workshop/edit",
+        data={"model": "seedream-5.5", "prompt": "把背景改成海边", "n": "1", "quality": "auto"},
+        files={
+            "images": ("pixel.png", _ONE_PIXEL_PNG, "image/png"),
+            "mask": ("mask.png", _ONE_PIXEL_PNG, "image/png"),
+        },
+    )
+    assert blocked.status_code == 400, blocked.text
+    assert blocked.json()["detail"] == {
+        "error": "当前模型不支持蒙版局部重绘，请更换模型",
+        "code": "mask_not_supported",
+    }
+    assert captured == []
+    assert local_media.saved == []
+    assert ctx.billing.billing_records(ctx.user["id"]) == before_records
+    assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] == before_balance
+
+    # Same model, no mask: the normal edit path still works and is billed once.
+    allowed = client.post(
+        "/api/user/workshop/edit",
+        data={"model": "seedream-5.5", "prompt": "把背景改成海边", "n": "1", "quality": "auto"},
+        files={"images": ("pixel.png", _ONE_PIXEL_PNG, "image/png")},
+    )
+    assert allowed.status_code == 200, allowed.text
+    assert len(captured) == 1
+    assert len(ctx.billing.billing_records(ctx.user["id"])) == len(before_records) + 1
+    assert ctx.billing.wallet(ctx.user["id"])["balance_cents"] < before_balance
+
+
+def test_openai_image_edit_mask_capability_missing_keeps_permissive_default(
+    tmp_path, monkeypatch, local_media
+):
+    ctx = _setup(tmp_path, monkeypatch)
+    _add_openai_channel(ctx)
+    ctx.billing.adjust_balance(ctx.user["id"], 1000, note="mask missing capability test")
+    client = _client(ctx)
+    captured: list[object] = []
+    b64 = base64.b64encode(_ONE_PIXEL_PNG).decode()
+
+    def fake_urlopen(request, timeout=None):
+        captured.append(request)
+        return _FakeResponse(json.dumps({"data": [{"b64_json": b64}], "created": 1}).encode())
+
+    monkeypatch.setattr(openai_compat.urllib.request, "urlopen", fake_urlopen)
+    real_get_detail = model_profile_service.get_detail
+
+    def get_detail_without_capabilities(model):
+        detail = real_get_detail(model)
+        detail.pop("capabilities", None)
+        return detail
+
+    monkeypatch.setattr(
+        model_profile_service, "get_detail", get_detail_without_capabilities
+    )
+    response = client.post(
+        "/api/user/workshop/edit",
+        data={"model": "seedream-5.5", "prompt": "把背景改成海边", "n": "1", "quality": "auto"},
+        files={
+            "images": ("pixel.png", _ONE_PIXEL_PNG, "image/png"),
+            "mask": ("mask.png", _ONE_PIXEL_PNG, "image/png"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert len(captured) == 1
 
 
 def test_openai_chat_success_uses_channel(tmp_path, monkeypatch):

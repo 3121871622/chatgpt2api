@@ -350,6 +350,11 @@ class CreativeCatalogService:
             "protocol": _clean(channel.get("protocol")) or "official",
             "channel_id": channel.get("id"),
             "channel_name": _clean(channel.get("name")),
+            # Model-level input capabilities are non-secret metadata already
+            # exposed by list_catalog.  The invoke response carries the same
+            # view so callers can enforce optional-input guards (e.g. masks)
+            # at the point where a model has been resolved.
+            "capabilities": detail.get("capabilities") or {},
         }
 
     @staticmethod

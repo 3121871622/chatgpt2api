@@ -12,6 +12,11 @@
  * alone identifies the node at resolve time (title comparison is only used to
  * decide whether a bare legacy token is safe). Bare tokens for duplicated
  * titles are deliberately left untouched.
+ *
+ * A suffixed token must not collide with a literal title either: if
+ * `@C#1234` could mean title `C#1234` or title `C` plus an id suffix `1234`,
+ * candidates escalate to longer suffixes (the plain-title candidate gets its
+ * own suffix too) and the ambiguous bare span stays literal in prompts.
  */
 import type { CanvasNodeData } from './types'
 
@@ -46,13 +51,16 @@ export interface CanvasMentionCandidate {
   /** Short single-line preview shown beneath the title. */
   excerpt: string
   /**
-   * Exact token inserted for this candidate: `@标题` when that title is
-   * unique, otherwise `@标题#suffix` so the id can pick the right node.
+   * Exact token inserted for this candidate: `@标题` when that plain token
+   * resolves uniquely, otherwise `@标题#suffix` so the id picks the right node.
    */
   token: string
   /** Short id-derived suffix (also displayed when the title is shared). */
   idSuffix: string
-  /** True when another eligible text/image node shares the normalized title. */
+  /**
+   * True when the token needs a `#suffix`: another node shares the normalized
+   * title, or the plain title token would collide with an id-suffix token.
+   */
   ambiguous: boolean
 }
 
@@ -144,21 +152,31 @@ function mentionSuffixMatches(node: CanvasNodeData, suffix: string): boolean {
 }
 
 /**
- * Shortest id suffix (at least 4 chars) that names exactly one eligible node.
- * A 4-char suffix is tried first, then longer ones, so collisions extend it.
- * Ids without usable characters fall back to a stable `h<hash>` suffix.
+ * Every id suffix (at least 4 chars) that names exactly one eligible node,
+ * shortest first, plus the stable `h<hash>` fallback. Callers walk this list
+ * until their token no longer collides with another token in the canvas.
  */
-function mentionSuffixFor(node: CanvasNodeData, pool: readonly CanvasNodeData[]): string {
+function mentionSuffixOptions(node: CanvasNodeData, pool: readonly CanvasNodeData[]): string[] {
   const key = mentionIdKey(node.id)
+  const options: string[] = []
   for (let length = MENTION_SUFFIX_MIN_LENGTH; length <= key.length; length += 1) {
     const suffix = key.slice(-length)
     let matches = 0
     for (const item of pool) {
       if (mentionSuffixMatches(item, suffix)) matches += 1
     }
-    if (matches === 1) return suffix
+    if (matches === 1) options.push(suffix)
   }
-  return mentionIdHash(node.id)
+  const hash = mentionIdHash(node.id)
+  if (!options.includes(hash) && pool.filter((item) => mentionSuffixMatches(item, hash)).length === 1) {
+    options.push(hash)
+  }
+  return options
+}
+
+/** Shortest id suffix that names exactly one eligible node. */
+function mentionSuffixFor(node: CanvasNodeData, pool: readonly CanvasNodeData[]): string {
+  return mentionSuffixOptions(node, pool)[0] || mentionIdHash(node.id)
 }
 
 function eligibleMentionNodes(nodes: readonly CanvasNodeData[], excludeId?: string): CanvasNodeData[] {
@@ -193,6 +211,132 @@ function buildMentionInfos(nodes: readonly CanvasNodeData[], excludeId?: string)
   })
 }
 
+interface CanvasMentionLookup {
+  /** Chosen target node when exactly one interpretation exists. */
+  info?: CanvasMentionInfo
+  /** End offset (exclusive) of the token span. */
+  end: number
+  /** True when valid interpretations point at different nodes. */
+  ambiguous: boolean
+}
+
+function mentionLegacyTitles(infos: readonly CanvasMentionInfo[]): CanvasMentionInfo[] {
+  return infos.filter((info) => !info.ambiguous).sort((a, b) => b.title.length - a.title.length)
+}
+
+/**
+ * Interpret the token starting at `at` (an `@`) against the current nodes.
+ *
+ * A bare unique title and an id-suffix token can describe the same text:
+ * with a title `C#1234` and a node `C` whose id ends in `1234`, both
+ * interpretations cover `@C#1234`. When valid interpretations point at
+ * different nodes the span is ambiguous and must stay literal. A longer
+ * suffix token (`@C#ode-b-1234`) or a suffixed title (`@C#1234#sA`) has a
+ * single, longer interpretation and keeps working.
+ */
+function lookupMentionAt(
+  source: string,
+  at: number,
+  infos: readonly CanvasMentionInfo[],
+  legacyTitles: readonly CanvasMentionInfo[],
+): CanvasMentionLookup | null {
+  let plain: { info: CanvasMentionInfo; end: number } | null = null
+  for (const info of legacyTitles) {
+    if (!source.startsWith(info.title, at + 1)) continue
+    const end = at + 1 + info.title.length
+    if (source[end] === '#') continue
+    if (!isMentionBoundaryChar(source[end])) continue
+    plain = { info, end }
+    break
+  }
+
+  // Find the longest '#'-shaped span that starts at this '@' and has a real
+  // title before the '#'. Shorter suffix readings of the same text lose.
+  let suffixEnd = -1
+  let suffixMatches: CanvasMentionInfo[] = []
+  let scanEnd = Math.min(source.length, at + 1 + MENTION_LABEL_SCAN_LIMIT)
+  const nextAt = source.indexOf('@', at + 1)
+  if (nextAt >= 0) scanEnd = Math.min(scanEnd, nextAt)
+  const nextLine = source.indexOf('\n', at + 1)
+  if (nextLine >= 0) scanEnd = Math.min(scanEnd, nextLine)
+  if (at + 2 < scanEnd && !/\s/.test(source[at + 1])) {
+    let hashAt = source.indexOf('#', at + 2)
+    while (hashAt >= 0 && hashAt < scanEnd) {
+      if (!/\s/.test(source[hashAt - 1])) {
+        let candidateEnd = hashAt + 1
+        while (candidateEnd < source.length && MENTION_SUFFIX_CHAR.test(source[candidateEnd])) candidateEnd += 1
+        const suffix = source.slice(hashAt + 1, candidateEnd)
+        if (suffix.length >= MENTION_SUFFIX_MIN_LENGTH && isMentionBoundaryChar(source[candidateEnd])) {
+          const baseTitle = normalizeMentionTitle(source.slice(at + 1, hashAt))
+          if (infos.some((info) => normalizeMentionTitle(info.title) === baseTitle) && candidateEnd > suffixEnd) {
+            suffixEnd = candidateEnd
+            suffixMatches = infos.filter((info) => (
+              normalizeMentionTitle(info.title) === baseTitle
+              && mentionSuffixMatches(info.node, suffix)
+            ))
+            if (!suffixMatches.length) {
+              // A duplicate once had this title, then was renamed: keep the
+              // old suffixed token pointing at the node via its id alone.
+              suffixMatches = infos.filter((info) => mentionSuffixMatches(info.node, suffix))
+            }
+          }
+        }
+      }
+      hashAt = source.indexOf('#', hashAt + 1)
+    }
+  }
+
+  const suffix = suffixEnd >= 0 && suffixMatches.length === 1
+    ? { info: suffixMatches[0], end: suffixEnd }
+    : null
+  const suffixAmbiguous = suffixEnd >= 0 && suffixMatches.length > 1
+  if (plain && suffix) {
+    if (plain.info === suffix.info) return { info: plain.info, end: Math.max(plain.end, suffix.end), ambiguous: false }
+    return { end: Math.max(plain.end, suffix.end), ambiguous: true }
+  }
+  if (plain && suffixAmbiguous) return { end: Math.max(plain.end, suffixEnd), ambiguous: true }
+  if (plain) return { info: plain.info, end: plain.end, ambiguous: false }
+  if (suffix) return { info: suffix.info, end: suffix.end, ambiguous: false }
+  if (suffixAmbiguous) return { end: suffixEnd, ambiguous: true }
+  return null
+}
+
+interface CanvasMentionTokenChoice {
+  token: string
+  suffix: string
+  suffixed: boolean
+}
+
+/**
+ * Pick the shortest candidate token that resolves to exactly this node.
+ * A id suffix can collide with another node's literal title (`@C#1234`), so
+ * each candidate is tested against the same interpreter the resolver uses
+ * and escalated to longer id suffixes/forced suffixing until unique.
+ */
+function mentionTokenChoice(
+  info: CanvasMentionInfo,
+  infos: readonly CanvasMentionInfo[],
+  legacyTitles: readonly CanvasMentionInfo[],
+): CanvasMentionTokenChoice {
+  const resolvesToSelf = (body: string): boolean => {
+    const lookup = lookupMentionAt(`@${body} `, 0, infos, legacyTitles)
+    return !!lookup && !lookup.ambiguous && lookup.info === info
+  }
+  if (!info.ambiguous && resolvesToSelf(info.title)) {
+    return { token: `@${info.title}`, suffix: info.suffix, suffixed: false }
+  }
+  const options = mentionSuffixOptions(info.node, infos.map((item) => item.node))
+  for (const suffix of options) {
+    if (resolvesToSelf(`${info.title}#${suffix}`)) {
+      return { token: `@${info.title}#${suffix}`, suffix, suffixed: true }
+    }
+  }
+  // No id suffix survived every collision (only possible with adversarial
+  // titles): keep the longest suffix so the id still dominates the choice.
+  const fallback = options[options.length - 1] || info.suffix
+  return { token: `@${info.title}#${fallback}`, suffix: fallback, suffixed: true }
+}
+
 function primaryImageUrl(node: CanvasNodeData): string {
   const images = Array.isArray(node.metadata?.images) ? node.metadata.images : []
   const usable = images.filter((image) => image && typeof image.url === 'string' && image.url.trim())
@@ -218,15 +362,20 @@ export function canvasMentionCandidates(
     ? Number.POSITIVE_INFINITY
     : Math.max(0, Math.trunc(Number.isFinite(options.limit) ? options.limit : Number.POSITIVE_INFINITY))
   const infos = buildMentionInfos(nodes, options.excludeId)
+  const legacyTitles = mentionLegacyTitles(infos)
+  const choices = infos.map((info) => mentionTokenChoice(info, infos, legacyTitles))
   const candidates: CanvasMentionCandidate[] = []
-  for (const info of infos) {
+  for (let index = 0; index < infos.length; index += 1) {
+    const info = infos[index]
+    const choice = choices[index]
     const { node } = info
-    const token = info.ambiguous ? `@${info.title}#${info.suffix}` : `@${info.title}`
+    const token = choice.token
+    const ambiguous = info.ambiguous || choice.suffixed
     const titleNorm = normalizeMentionTitle(info.title)
     const tokenBodyNorm = normalizeMentionTitle(token.slice(1))
     if (query) {
       const matches = titleNorm.includes(query)
-        || (info.ambiguous && tokenBodyNorm.includes(query))
+        || (ambiguous && tokenBodyNorm.includes(query))
       if (!matches) continue
     }
     if (node.type === 'image') {
@@ -238,8 +387,8 @@ export function canvasMentionCandidates(
         previewUrl: url,
         excerpt: url ? '图片 · 将加入参考图' : '图片 · 暂无可用图片',
         token,
-        idSuffix: info.suffix,
-        ambiguous: info.ambiguous,
+        idSuffix: choice.suffix,
+        ambiguous,
       })
     } else {
       const content = textValue(node.metadata?.content).trim()
@@ -250,8 +399,8 @@ export function canvasMentionCandidates(
         previewUrl: '',
         excerpt: content ? `文本 · ${excerptOf(content)}` : '文本 · 暂无内容',
         token,
-        idSuffix: info.suffix,
-        ambiguous: info.ambiguous,
+        idSuffix: choice.suffix,
+        ambiguous,
       })
     }
   }
@@ -389,9 +538,7 @@ export function resolveMentionPrompt(
   if (!infos.length) {
     return { text: source, resolved: 0, truncated: false, resolvedTitles: [] }
   }
-  const legacyTitles = infos
-    .filter((info) => !info.ambiguous)
-    .sort((a, b) => b.title.length - a.title.length)
+  const legacyTitles = mentionLegacyTitles(infos)
 
   // ---- scan the prompt for token spans -------------------------------------
   const tokens: CanvasMentionFoundToken[] = []
@@ -403,97 +550,21 @@ export function resolveMentionPrompt(
       cursor = at + 1
       continue
     }
-    let scanEnd = Math.min(source.length, at + 1 + MENTION_LABEL_SCAN_LIMIT)
-    const nextAt = source.indexOf('@', at + 1)
-    if (nextAt >= 0) scanEnd = Math.min(scanEnd, nextAt)
-    const nextLine = source.indexOf('\n', at + 1)
-    if (nextLine >= 0) scanEnd = Math.min(scanEnd, nextLine)
-
-    // Prefer a literal unique title before trying a '#suffix'. This keeps
-    // titles such as "C#1234" working and prevents an unrelated node whose id
-    // ends in 1234 from hijacking `@C#1234`.
-    let plainTitleMatch: { info: CanvasMentionInfo; end: number } | null = null
-    for (const info of legacyTitles) {
-      if (!source.startsWith(info.title, at + 1)) continue
-      const tokenEnd = at + 1 + info.title.length
-      if (source[tokenEnd] === '#') continue
-      if (!isMentionBoundaryChar(source[tokenEnd])) continue
-      plainTitleMatch = { info, end: tokenEnd }
-      break
-    }
-    if (plainTitleMatch) {
-      if (plainTitleMatch.info.node.type === 'text' && textValue(plainTitleMatch.info.node.metadata?.content).trim()) {
-        tokens.push({ start: at, end: plainTitleMatch.end, info: plainTitleMatch.info })
-      }
-      cursor = plainTitleMatch.end
-      continue
-    }
-
-    let suffixToken: { info: CanvasMentionInfo; end: number } | null = null
-    let sawSuffixShape = false
-    if (at + 2 < scanEnd && !/\s/.test(source[at + 1])) {
-      let hashAt = source.indexOf('#', at + 2)
-      while (hashAt >= 0 && hashAt < scanEnd) {
-        if (!/\s/.test(source[hashAt - 1])) {
-          let suffixEnd = hashAt + 1
-          while (suffixEnd < source.length && MENTION_SUFFIX_CHAR.test(source[suffixEnd])) suffixEnd += 1
-          const suffix = source.slice(hashAt + 1, suffixEnd)
-          if (suffix.length >= MENTION_SUFFIX_MIN_LENGTH && isMentionBoundaryChar(source[suffixEnd])) {
-            // A '#' inside a real title (e.g. "C#1234") is not an id suffix.
-            // The text before '#' must be that node's normalized title before
-            // suffix matching is allowed; otherwise an unrelated node whose id
-            // happens to end in the same digits could hijack the reference.
-            const baseTitle = normalizeMentionTitle(source.slice(at + 1, hashAt))
-            const baseHasTitle = infos.some((info) => normalizeMentionTitle(info.title) === baseTitle)
-            let matches = infos.filter((info) => (
-              normalizeMentionTitle(info.title) === baseTitle
-              && mentionSuffixMatches(info.node, suffix)
-            ))
-            if (!matches.length && baseHasTitle) {
-              // Duplicate was renamed after a suffixed token was inserted:
-              // the old title still names a sibling, so preserve the stable
-              // id-suffix lookup for that legacy token.
-              matches = infos.filter((info) => mentionSuffixMatches(info.node, suffix))
-            }
-            if (matches.length === 1) {
-              suffixToken = { info: matches[0], end: suffixEnd }
-              break
-            }
-            if (baseHasTitle) sawSuffixShape = true
-          }
-        }
-        hashAt = source.indexOf('#', hashAt + 1)
-      }
-    }
-
-    if (suffixToken) {
-      if (suffixToken.info.node.type === 'text' && textValue(suffixToken.info.node.metadata?.content).trim()) {
-        tokens.push({ start: at, end: suffixToken.end, info: suffixToken.info })
-      }
-      cursor = suffixToken.end
-      continue
-    }
-    if (sawSuffixShape) {
-      // An id-bearing token with an unknown/ambiguous suffix: leave it exactly
-      // as written and never interpret its title part as a plain reference.
+    const lookup = lookupMentionAt(source, at, infos, legacyTitles)
+    if (!lookup) {
       cursor = at + 1
       continue
     }
-
-    let matched = false
-    for (const info of legacyTitles) {
-      if (!source.startsWith(info.title, at + 1)) continue
-      const tokenEnd = at + 1 + info.title.length
-      if (source[tokenEnd] === '#') continue
-      if (!isMentionBoundaryChar(source[tokenEnd])) continue
-      matched = true
-      if (info.node.type === 'text' && textValue(info.node.metadata?.content).trim()) {
-        tokens.push({ start: at, end: tokenEnd, info })
-      }
-      cursor = tokenEnd
-      break
+    if (lookup.ambiguous || !lookup.info) {
+      // A literal unique title and an id suffix (or several suffixes) point
+      // at different nodes: leave the whole span untouched.
+      cursor = Math.max(at + 1, lookup.end)
+      continue
     }
-    if (!matched) cursor = at + 1
+    if (lookup.info.node.type === 'text' && textValue(lookup.info.node.metadata?.content).trim()) {
+      tokens.push({ start: at, end: lookup.end, info: lookup.info })
+    }
+    cursor = Math.max(at + 1, lookup.end)
   }
 
   // ---- expand the found tokens within the length budgets -------------------

@@ -94,6 +94,7 @@
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地 2×/4× 超分，不扣费" @click="openSelectedUpscale">超分</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="cutoutOpening" title="本地纯色背景抠图，不扣费" @click="openSelectedCutout">{{ cutoutOpening ? '打开中…' : '抠图' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地矩形裁剪，不扣费" @click="openSelectedCrop">裁剪</button>
+          <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="按网格切成多张图片并新建节点，不扣费" @click="openSelectedSlice">切图</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="genBusy || maskOpening" title="涂抹需要重绘的区域，仅支持蒙版的模型可用" @click="openSelectedMaskEditor">{{ maskOpening ? '读取图片…' : '局部重绘' }}</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openPromptReverseFromSelection">反推提示词</button>
           <a v-if="selectedImageUrl" class="up-btn up-btn--sm" :href="selectedImageUrl" :download="selectedImageDownloadName">下载</a>
@@ -313,6 +314,7 @@
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedUpscale()">超分</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="cutoutOpening" @click="closeContextMenu(); openSelectedCutout()">抠图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedCrop()">裁剪</button>
+          <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openSelectedSlice()">切图</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" :disabled="genBusy || maskOpening" @click="closeContextMenu(); openSelectedMaskEditor()">局部重绘</button>
           <button v-if="selectedImageUrl" type="button" role="menuitem" @click="closeContextMenu(); openPromptReverseFromSelection()">反推提示词</button>
           <a v-if="selectedImageUrl" :href="selectedImageUrl" target="_blank" rel="noopener noreferrer" role="menuitem" @click="closeContextMenu">查看原图</a>
@@ -512,7 +514,7 @@
           <span><kbd>Shift</kbd>/<kbd>Ctrl</kbd>/<kbd>Cmd</kbd> + 拖动空白</span><span>框选节点（可追加）</span>
           <span>滚轮</span><span>以指针位置为中心缩放画布</span>
           <span>拖动节点 / 小地图</span><span>对齐参考线与吸附；小地图点击/拖动可定位视口</span>
-          <span>右键节点</span><span>节点操作菜单（生成/编辑、局部重绘、扩图、裁剪、复制、重命名、删除…）</span>
+          <span>右键节点</span><span>节点操作菜单（生成/编辑、局部重绘、扩图、裁剪、切图、复制、重命名、删除…）</span>
           <span>悬停 / Tab 聚焦节点</span><span>节点上方快捷工具条（生成/编辑、复制、更多、删除）；鼠标移出或焦点离开后收起</span>
           <span>双击空白</span><span>在指针位置添加文本节点</span>
         </div>
@@ -537,8 +539,8 @@
           <button type="button" class="up-btn up-btn--sm" @click="copyMcpText(mcpConfigText, 'config')">{{ mcpCopied === 'config' ? '已复制' : '复制配置' }}</button>
         </div>
         <pre>{{ mcpConfigText }}</pre>
-        <p><strong>可用工具（17 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、connect_nodes、delete_node、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）、list_generation_tasks（只读列出/筛选自己的生图任务）、apply_generation_result（成功任务回填已有 image 节点，需 base_revision，按 task_id 幂等，不扣费）、get_wallet（只读余额/冻结/近30天用量/最近5条消费，单位分）。</p>
-        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas / apply_generation_result 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试）；调用方传入的 image_url / reference_url 只接受本站 /images/（任务结果 URL 除外）；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格（generate_image 会按目录 capabilities 校验张数/尺寸），仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，成功后用 apply_generation_result 回填。重试同一次生成请带同一个 client_request_id：同账号同 id 无论 queued/running/succeeded/failed 都返回原任务、不重复计费；换新 id 或省略 id 时，任务终态后再调用才会新计费。可用 list_generation_tasks 查看任务，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
+        <p><strong>可用工具（20 个）：</strong>list_canvases、read_canvas、create_canvas、create_node（text / image）、update_node、duplicate_node（复制节点，新 id/主图）、connect_nodes、delete_connection、delete_node、delete_canvas（必须 base_revision + confirm=true）、upload_reference、update_canvas（改标题/背景/视口）、group_nodes、ungroup_nodes、list_image_models（只读目录/价格）、generate_image（必须 confirm=true，真实计费）、get_generation_task（轮询任务）、list_generation_tasks（只读列出/筛选自己的生图任务）、apply_generation_result（成功任务回填已有 image 节点，需 base_revision，按 task_id 幂等，不扣费）、get_wallet（只读余额/冻结/近30天用量/最近5条消费，单位分）。</p>
+        <p class="up-field__hint">安全边界：画布读写只限自己的 canvas_documents；写入带 revision 冲突保护（update_canvas / apply_generation_result / duplicate_node / delete_connection / delete_canvas 需 base_revision，冲突返回 state_conflict 后先 read_canvas 再重试；delete_canvas 还必须 confirm=true）；调用方传入的 image_url / reference_url 只接受本站 /images/（任务结果 URL 除外）；上传走本地校验（≤50MB）。<strong>生成计费</strong>：先 list_image_models 看模型与价格（generate_image 会按目录 capabilities 校验张数/尺寸），仅在用户明确同意后调用 generate_image(confirm=true)——它走现有任务队列 / LoggedCall / 内容审核，按当前账号钱包计费，失败不扣费；用 get_generation_task 轮询，成功后用 apply_generation_result 回填。重试同一次生成请带同一个 client_request_id：同账号同 id 无论 queued/running/succeeded/failed 都返回原任务、不重复计费；换新 id 或省略 id 时，任务终态后再调用才会新计费。可用 list_generation_tasks 查看任务，不要重复提交。每用户 120 次/分钟并写审计 user.canvas_mcp.*。完整说明见仓库 docs/canvas-mcp.md。</p>
       </div>
     </AppDialog>
 
@@ -594,6 +596,13 @@
       @close="cropOpen = false"
       @apply="applyCropResult"
     />
+    <CanvasSliceDialog
+      v-if="sliceOpen"
+      :source="sliceSource"
+      :title="sliceSourceTitle"
+      @close="sliceOpen = false"
+      @apply="applySliceResult"
+    />
     <KlongMaskEditor
       :open="maskEditorOpen"
       :reference-file="maskEditor?.sourceFile || null"
@@ -612,6 +621,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { toastError, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
 import CanvasCropDialog from '../components/canvas/CanvasCropDialog.vue'
+import CanvasSliceDialog from '../components/canvas/CanvasSliceDialog.vue'
 import GenBoxUpscaleDialog from '../components/genbox/GenBoxUpscaleDialog.vue'
 import KlongMaskEditor from '../components/KlongMaskEditor.vue'
 import { assetsApi, billingApi, errorMessage, workshopApi } from '../api'
@@ -647,6 +657,8 @@ import {
   parseCanvasCutoutHandoff,
 } from '../canvas/imageTools'
 import type { CropPixelRect } from '../canvas/imageTools'
+import { buildSliceNodes } from '../canvas/slice'
+import type { CanvasSliceResult } from '../canvas/slice'
 import {
   canvasDocuments,
   canvasDocumentsError,
@@ -833,6 +845,11 @@ const cropOpen = ref(false)
 const cropSource = ref('')
 const cropSourceImageId = ref('')
 const cropTargetNodeId = ref('')
+const sliceOpen = ref(false)
+const sliceSource = ref('')
+const sliceSourceImageId = ref('')
+const sliceSourceTitle = ref('')
+const sliceTargetNodeId = ref('')
 const cutoutOpening = ref(false)
 const canvasMask = ref<CanvasMaskDraft | null>(null)
 const maskEditorOpen = ref(false)
@@ -2401,6 +2418,56 @@ function applyCropResult(result: { url: string; width: number; height: number; s
   toastSuccess(`已把裁剪结果加入当前节点（${result.width} × ${result.height}）`)
 }
 
+// ------------------------------------------------------- image tools: grid slice
+
+function openSelectedSlice(): void {
+  const node = selectedActionNode.value
+  const url = selectedImageUrl.value
+  if (!node || !url || node.type !== 'image') return
+  sliceTargetNodeId.value = node.id
+  sliceSourceImageId.value = activeImageId(node)
+  sliceSourceTitle.value = node.title
+  sliceSource.value = absoluteImageUrl(url)
+  sliceOpen.value = true
+}
+
+/**
+ * Called only after the slice dialog has uploaded EVERY tile. All new nodes go
+ * into one undo snapshot; the source node is kept untouched.
+ */
+function applySliceResult(result: CanvasSliceResult): void {
+  sliceOpen.value = false
+  const current = doc.value
+  const node = current?.nodes.find((item) => item.id === sliceTargetNodeId.value)
+  if (!current || !node || node.type !== 'image') {
+    toastError('目标图片节点已不存在，切图结果未写入画布')
+    return
+  }
+  // The dialog may have been open while something else (undo / remote sync)
+  // changed the primary image. Never mix slices of a stale image into the canvas.
+  if (activeImageId(node) !== sliceSourceImageId.value || absoluteImageUrl(primaryImage(node)) !== sliceSource.value) {
+    toastError('当前主图已变化，切图结果未写入画布，请重新打开切图')
+    return
+  }
+  const nodes = buildSliceNodes({
+    source: node,
+    grid: result.grid,
+    tiles: result.tiles,
+    sourceImageId: sliceSourceImageId.value,
+    sourceUrl: sliceSource.value,
+  })
+  if (!nodes.length) {
+    toastError('切图结果不完整，未写入画布，请重新切图')
+    return
+  }
+  const before = takeSnapshot()
+  current.nodes.push(...nodes)
+  rememberSnapshot(before)
+  selectedIds.value = nodes.map((item) => item.id)
+  selectedEdgeId.value = ''
+  toastSuccess(`已切为 ${nodes.length} 张图片并新建节点，可一次撤销`)
+}
+
 /**
  * Cutout is a separate page, so a blob:/data: source has to become a durable
  * same-origin URL first (the in-memory blob would not survive a reload there).
@@ -2529,6 +2596,24 @@ function resetMaskState(): void {
   maskEditor.value = null
   maskOpening.value = false
   clearCanvasMask()
+}
+
+/**
+ * QA 2.8.53 P2-3: after a masked attempt the panel may close, which runs
+ * resetMaskState(). The error retry button must then refuse to auto-send the
+ * stored prompt as a mask-less paid edit the user did not ask for.
+ */
+const CANVAS_MASK_RETRY_BLOCKED = '蒙版已清除，请重新绘制蒙版后再生成；本次不会自动重试'
+
+/** True while the in-memory mask still belongs to this node + its current primary image. */
+function hasPendingMaskForNode(node: CanvasNodeData): boolean {
+  const mask = canvasMask.value
+  if (!mask || mask.nodeId !== node.id) return false
+  return canvasMaskSourceMatches(mask, {
+    nodeId: node.id,
+    imageId: activeImageId(node),
+    imageUrl: absoluteImageUrl(primaryImage(node)),
+  })
 }
 
 /** Called only by the mask editor's 「应用为蒙版」 button (a deliberate user action). */
@@ -2713,7 +2798,14 @@ async function generateForNode(expectedNodeId?: string): Promise<void> {
   node.metadata.quality = requestQuality
   node.metadata.count = requestCount
   node.metadata.generationType = isEdit ? 'edit' : 'generation'
-  if (isEdit) node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
+  if (maskDraft) {
+    // The mask request only uploads this primary image (plus the mask). Do not
+    // record connected/referenceUrls that were never sent: besides being
+    // accurate provenance, this keeps a later retry from restoring them.
+    node.metadata.references = [{ kind: 'image' as const, url: maskDraft.sourceUrl }]
+  } else if (isEdit) {
+    node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))
+  }
   if (maskDraft) node.metadata.imageEditMode = 'mask'
   else if (node.metadata.imageEditMode === 'mask') delete node.metadata.imageEditMode
   node.metadata.generationStartedAt = Date.now()
@@ -2842,6 +2934,14 @@ async function retryGenerationForNode(node: CanvasNodeData): Promise<void> {
       if (generatorNodeId.value !== node.id || selectedActionNode.value?.id !== node.id) return
       // Missing model/catalog errors stay visible in the panel; no request is sent.
       if (genError.value) return
+    }
+    // QA 2.8.53 P2-3: a failed masked attempt whose mask was cleared (closing
+    // the panel runs resetMaskState) must not silently become a mask-less paid
+    // edit here. Reopen the panel, say why, and stop: only a fresh user click
+    // after re-drawing the mask may send again.
+    if (node.metadata.imageEditMode === 'mask' && !hasPendingMaskForNode(node)) {
+      genError.value = CANVAS_MASK_RETRY_BLOCKED
+      return
     }
     await generateForNode(node.id)
   } finally {
@@ -3110,7 +3210,7 @@ async function persist(): Promise<void> {
 function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
-  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
+  if (shortcutsOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -3284,6 +3384,7 @@ async function loadDoc(): Promise<void> {
   ready = false
   upscaleOpen.value = false
   cropOpen.value = false
+  sliceOpen.value = false
   cutoutOpening.value = false
   resetMaskState()
   selectedIds.value = []

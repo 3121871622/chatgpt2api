@@ -23,6 +23,7 @@ from services.auth_service import auth_service
 from services.creative_invocation_service import creative_invocation_service
 from services.creative_task_service import CreativeTaskError, CreativeTaskService
 from services.model_channel_service import ModelChannelService
+from services.storage.creative_task_model import CreativeTaskModel
 from services.user_creative_state_service import (
     CreativeStateConflictError,
     UserCreativeStateService,
@@ -155,8 +156,9 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
         "group_nodes", "ungroup_nodes", "upload_reference",
         "list_image_models", "generate_image", "get_generation_task",
         "list_generation_tasks", "apply_generation_result", "get_wallet",
+        "duplicate_node", "delete_connection", "delete_canvas",
     }
-    assert len(tools) == 17
+    assert len(tools) == 20
     update_schema = tools["update_canvas"]["inputSchema"]
     assert update_schema["required"] == ["canvas_id", "base_revision"]
     assert update_schema["properties"]["background_mode"]["enum"] == ["dots", "lines", "blank"]
@@ -183,6 +185,24 @@ def test_canvas_mcp_tool_round_trip_and_owner_isolation(env):
     assert apply_schema["required"] == ["canvas_id", "node_id", "task_id", "base_revision"]
     assert apply_schema["properties"]["base_revision"]["minimum"] == 0
     assert tools["get_wallet"]["inputSchema"]["properties"] == {}
+    duplicate_schema = tools["duplicate_node"]["inputSchema"]
+    assert duplicate_schema["required"] == ["canvas_id", "node_id", "base_revision"]
+    assert duplicate_schema["properties"]["offset_x"]["default"] == 60
+    assert duplicate_schema["properties"]["offset_y"]["default"] == 60
+    assert duplicate_schema["properties"]["offset_x"]["minimum"] == -10_000
+    assert duplicate_schema["properties"]["offset_x"]["maximum"] == 10_000
+    assert duplicate_schema["additionalProperties"] is False
+    delete_connection_schema = tools["delete_connection"]["inputSchema"]
+    assert delete_connection_schema["required"] == [
+        "canvas_id", "connection_id", "base_revision",
+    ]
+    assert delete_connection_schema["properties"]["base_revision"]["minimum"] == 0
+    assert delete_connection_schema["additionalProperties"] is False
+    delete_canvas_schema = tools["delete_canvas"]["inputSchema"]
+    assert delete_canvas_schema["required"] == ["canvas_id", "base_revision", "confirm"]
+    assert delete_canvas_schema["properties"]["confirm"]["enum"] == [True]
+    assert delete_canvas_schema["properties"]["confirm"]["type"] == "boolean"
+    assert delete_canvas_schema["additionalProperties"] is False
 
     result, data = _call(client, raw, "list_canvases")
     assert data == {"revision": 0, "canvases": []}
@@ -651,6 +671,610 @@ def test_canvas_mcp_group_nodes_matches_browser_geometry(env):
     assert _error_code(err) == "invalid_canvas_state"
     _result, still_corrupt = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
     assert still_corrupt["revision"] == saved_corrupt["revision"]
+
+
+# ---------------------------------------------------------------------------
+# Graph edits: delete_connection / duplicate_node / delete_canvas.
+# ---------------------------------------------------------------------------
+
+
+def _node_by_id(canvas: dict, node_id: str) -> dict:
+    return next(node for node in canvas["nodes"] if node["id"] == node_id)
+
+
+def test_canvas_mcp_delete_connection_only_removes_one_edge(env):
+    user, raw = env.make_user("mcp-delconn")
+    _other, other_raw = env.make_user("mcp-delconn-other")
+    client = env.client
+    _result, created = _call(client, raw, "create_canvas", {"title": "删连线"})
+    canvas_id = created["canvas"]["id"]
+    node_ids: list[str] = []
+    for title in ("A", "B", "C"):
+        _result, node = _call(client, raw, "create_node", {
+            "canvas_id": canvas_id, "type": "text", "title": title,
+            "content": f"TOPSECRET-EDGE-TEXT-{title}",
+        })
+        node_ids.append(node["node"]["id"])
+    a_id, b_id, c_id = node_ids
+    _result, first_edge = _call(client, raw, "connect_nodes", {
+        "canvas_id": canvas_id, "from_node_id": a_id, "to_node_id": b_id,
+    })
+    _result, second_edge = _call(client, raw, "connect_nodes", {
+        "canvas_id": canvas_id, "from_node_id": b_id, "to_node_id": c_id,
+    })
+    edge_id = first_edge["connection"]["id"]
+    other_edge_id = second_edge["connection"]["id"]
+    _result, before = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    revision = before["revision"]
+    assert [edge["id"] for edge in before["canvas"]["connections"]] == [edge_id, other_edge_id]
+    nodes_before = json.loads(json.dumps(before["canvas"]["nodes"], ensure_ascii=False))
+
+    # Owner isolation: another user's canvas is not found; another user's edge
+    # id inside one's own canvas is connection_not_found.
+    _result, other_canvas = _call(client, other_raw, "create_canvas", {"title": "对方画布"})
+    other_canvas_id = other_canvas["canvas"]["id"]
+    _result, other_read = _call(client, other_raw, "read_canvas", {"canvas_id": other_canvas_id})
+    other_revision = other_read["revision"]
+    err, _ = _call(client, other_raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": edge_id, "base_revision": other_revision,
+    })
+    assert _error_code(err) == "canvas_not_found"
+    err, _ = _call(client, other_raw, "delete_connection", {
+        "canvas_id": other_canvas_id, "connection_id": edge_id, "base_revision": other_revision,
+    })
+    assert _error_code(err) == "connection_not_found"
+    err, _ = _call(client, raw, "delete_connection", {
+        "canvas_id": other_canvas_id, "connection_id": edge_id, "base_revision": revision,
+    })
+    assert _error_code(err) == "canvas_not_found"
+
+    # Missing/invalid/unknown arguments and stale revisions never write.
+    invalid_calls = [
+        {"canvas_id": canvas_id, "connection_id": edge_id},
+        {"canvas_id": canvas_id, "connection_id": edge_id, "base_revision": None},
+        {"canvas_id": canvas_id, "connection_id": edge_id, "base_revision": "3"},
+        {"canvas_id": canvas_id, "connection_id": edge_id, "base_revision": -1},
+        {"canvas_id": canvas_id, "connection_id": edge_id, "base_revision": True},
+        {"canvas_id": canvas_id, "connection_id": "", "base_revision": revision},
+        {"canvas_id": canvas_id, "connection_id": edge_id, "base_revision": revision, "force": True},
+    ]
+    for args in invalid_calls:
+        err, _ = _call(client, raw, "delete_connection", args)
+        assert err["isError"] is True, args
+        assert _error_code(err) == "invalid_arguments", args
+    err, _ = _call(client, raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": edge_id, "base_revision": revision - 1,
+    })
+    assert _error_code(err) == "state_conflict"
+    assert "read_canvas" in err["content"][0]["text"]
+    err, _ = _call(client, raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": "edge-missing", "base_revision": revision,
+    })
+    assert _error_code(err) == "connection_not_found"
+    _result, unchanged = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert unchanged["revision"] == revision
+    assert [edge["id"] for edge in unchanged["canvas"]["connections"]] == [edge_id, other_edge_id]
+    assert unchanged["canvas"]["nodes"] == nodes_before
+
+    _result, deleted = _call(client, raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": edge_id, "base_revision": revision,
+    })
+    assert deleted["revision"] == revision + 1
+    assert deleted["canvas_id"] == canvas_id
+    assert deleted["connection_id"] == edge_id
+    assert deleted["deleted"] is True
+    assert deleted["remaining_connections"] == 1
+    _result, after = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert [edge["id"] for edge in after["canvas"]["connections"]] == [other_edge_id]
+    assert after["canvas"]["nodes"] == nodes_before  # nodes/groupIds are untouched
+    assert after["canvas"]["nodes"][0]["metadata"].get("groupId") is None
+
+    # Retrying the old revision conflicts; after re-reading, the deleted edge
+    # is simply gone (connection_not_found) and nothing else is removed.
+    err, _ = _call(client, raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": edge_id, "base_revision": revision,
+    })
+    assert _error_code(err) == "state_conflict"
+    err, _ = _call(client, raw, "delete_connection", {
+        "canvas_id": canvas_id, "connection_id": edge_id, "base_revision": after["revision"],
+    })
+    assert _error_code(err) == "connection_not_found"
+    _result, final = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert final["revision"] == after["revision"]
+    assert [edge["id"] for edge in final["canvas"]["connections"]] == [other_edge_id]
+
+    audit = mcp_api.user_audit_service.list_logs(
+        action="user.canvas_mcp.delete_connection"
+    )
+    ok_rows = [
+        row for row in audit
+        if (row.get("detail") or {}).get("connection_id") == edge_id
+        and row.get("detail", {}).get("ok") is True
+    ]
+    assert ok_rows
+    assert ok_rows[0]["target_type"] == "canvas"
+    assert ok_rows[0]["target_id"] == canvas_id
+    assert ok_rows[0]["detail"]["canvas_id"] == canvas_id
+    assert any(row.get("detail", {}).get("ok") is False for row in audit)
+    assert "TOPSECRET-EDGE-TEXT" not in json.dumps([row.get("detail") for row in audit], ensure_ascii=False)
+
+
+def test_canvas_mcp_duplicate_node_deep_copies_with_fresh_ids(env):
+    user, raw = env.make_user("mcp-duplicate")
+    _other, other_raw = env.make_user("mcp-duplicate-other")
+    client = env.client
+    _result, created = _call(client, raw, "create_canvas", {"title": "复制节点"})
+    canvas_id = created["canvas"]["id"]
+    _result, text_created = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "text", "title": "原文",
+        "content": "TOPSECRET-DUPLICATE-TEXT", "x": 100, "y": 200,
+    })
+    text_id = text_created["node"]["id"]
+    _result, image_created = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "image", "title": "主图",
+        "image_url": "/images/2026/12/31/a.png", "x": 500, "y": 600,
+    })
+    image_id = image_created["node"]["id"]
+    _result, edge_created = _call(client, raw, "connect_nodes", {
+        "canvas_id": canvas_id, "from_node_id": text_id, "to_node_id": image_id,
+    })
+
+    # Give the image node the browser's full metadata shape before copying.
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    stored = _node_by_id(state["projects"][0], image_id)
+    stored["metadata"].update({
+        "prompt": "TOPSECRET-DUPLICATE-PROMPT",
+        "model": "gpt-image-2",
+        "size": "1024x1024",
+        "quality": "high",
+        "count": 2,
+        "status": "success",
+        "generationType": "generation",
+        "appliedGenerationTaskIds": ["task-old-1"],
+        "referenceUrls": ["/images/ref-1.png"],
+        "customField": {"nested": [1, 2]},
+    })
+    stored["metadata"]["images"].append({
+        "id": "img-old-2", "url": "/images/2026/12/31/b.png",
+        "naturalWidth": 640, "naturalHeight": 480,
+    })
+    stored["metadata"]["primaryImageId"] = "img-old-2"
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    _result, before = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    revision = before["revision"]
+    assert revision == saved["revision"]
+    source = _node_by_id(before["canvas"], image_id)
+    original_text = _node_by_id(before["canvas"], text_id)
+
+    _result, duplicated = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": image_id, "base_revision": revision,
+    })
+    assert duplicated["revision"] == revision + 1
+    assert duplicated["source_node_id"] == image_id
+    assert duplicated["new_node_id"] == duplicated["node"]["id"]
+    assert duplicated["offset"] == {"x": 60, "y": 60}
+    copy_node = duplicated["node"]
+    assert copy_node["id"] != image_id
+    assert copy_node["title"] == "主图（副本）"
+    assert copy_node["type"] == "image"
+    assert copy_node["width"] == source["width"]
+    assert copy_node["height"] == source["height"]
+    assert copy_node["position"] == {"x": 560, "y": 660}
+    assert copy_node["metadata"]["prompt"] == "TOPSECRET-DUPLICATE-PROMPT"
+    assert copy_node["metadata"]["model"] == "gpt-image-2"
+    assert copy_node["metadata"]["size"] == "1024x1024"
+    assert copy_node["metadata"]["quality"] == "high"
+    assert copy_node["metadata"]["count"] == 2
+    assert copy_node["metadata"]["status"] == "success"
+    assert copy_node["metadata"]["generationType"] == "generation"
+    assert copy_node["metadata"]["appliedGenerationTaskIds"] == ["task-old-1"]
+    assert copy_node["metadata"]["referenceUrls"] == ["/images/ref-1.png"]
+    assert copy_node["metadata"]["customField"] == {"nested": [1, 2]}
+    old_images = source["metadata"]["images"]
+    new_images = copy_node["metadata"]["images"]
+    assert [item["url"] for item in new_images] == [item["url"] for item in old_images]
+    assert new_images[1]["naturalWidth"] == 640
+    assert new_images[1]["naturalHeight"] == 480
+    old_image_ids = [item["id"] for item in old_images]
+    new_image_ids = [item["id"] for item in new_images]
+    assert len(new_image_ids) == 2
+    assert len(set(new_image_ids)) == 2
+    assert set(new_image_ids).isdisjoint(old_image_ids)
+    assert copy_node["metadata"]["primaryImageId"] == new_image_ids[1]
+    assert copy_node["metadata"]["primaryImageId"] != source["metadata"]["primaryImageId"]
+
+    # The original node, its image ids and the only edge are unchanged; the
+    # copy is appended to nodes and no connection is duplicated.
+    _result, after = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert after["revision"] == revision + 1
+    assert {node["id"] for node in after["canvas"]["nodes"]} == {
+        text_id, image_id, copy_node["id"],
+    }
+    assert after["canvas"]["nodes"][-1] == copy_node
+    assert _node_by_id(after["canvas"], image_id) == source
+    assert _node_by_id(after["canvas"], text_id) == original_text
+    assert after["canvas"]["connections"] == before["canvas"]["connections"]
+    assert len(after["canvas"]["connections"]) == 1
+
+    # Duplicating a copy does not stack the suffix; ids stay fresh again.
+    _result, again = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": copy_node["id"],
+        "base_revision": after["revision"],
+    })
+    assert again["node"]["title"] == "主图（副本）"
+    assert again["node"]["id"] not in {image_id, copy_node["id"]}
+    assert again["node"]["metadata"]["primaryImageId"] == again["node"]["metadata"]["images"][1]["id"]
+    assert again["node"]["metadata"]["primaryImageId"] not in new_image_ids
+
+    # Explicit offsets (fractional values allowed) and a text-node copy.
+    _result, offset_copy = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": text_id,
+        "base_revision": again["revision"], "offset_x": -150.5, "offset_y": 10,
+    })
+    assert offset_copy["offset"] == {"x": -150.5, "y": 10}
+    assert offset_copy["node"]["position"] == {"x": -50.5, "y": 210}
+    assert offset_copy["node"]["type"] == "text"
+    assert offset_copy["node"]["title"] == "原文（副本）"
+    assert offset_copy["node"]["metadata"]["content"] == "TOPSECRET-DUPLICATE-TEXT"
+    assert "images" not in offset_copy["node"]["metadata"]
+
+    revision_now = offset_copy["revision"]
+    _result, snapshot = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert snapshot["revision"] == revision_now
+    before_nodes = snapshot["canvas"]["nodes"]
+    before_connections = snapshot["canvas"]["connections"]
+
+    invalid_calls = [
+        {"canvas_id": canvas_id, "node_id": text_id},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": None},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": "3"},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": True},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now, "unknown": 1},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now, "copy_connections": True},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now, "offset_x": 10_001},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now, "offset_y": -10_001},
+        {"canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now, "offset_x": True},
+    ]
+    for args in invalid_calls:
+        err, _ = _call(client, raw, "duplicate_node", args)
+        assert err["isError"] is True, args
+        assert _error_code(err) == "invalid_arguments", args
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": text_id, "base_revision": revision_now - 1,
+    })
+    assert _error_code(err) == "state_conflict"
+    assert "read_canvas" in err["content"][0]["text"]
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": "node-missing", "base_revision": revision_now,
+    })
+    assert _error_code(err) == "node_not_found"
+
+    # Owner isolation for both canvas_id and node_id.
+    _result, other_canvas = _call(client, other_raw, "create_canvas", {"title": "对方画布"})
+    other_canvas_id = other_canvas["canvas"]["id"]
+    _result, other_node = _call(client, other_raw, "create_node", {
+        "canvas_id": other_canvas_id, "type": "text", "content": "other",
+    })
+    other_node_id = other_node["node"]["id"]
+    _result, other_read = _call(client, other_raw, "read_canvas", {"canvas_id": other_canvas_id})
+    other_revision = other_read["revision"]
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": other_canvas_id, "node_id": text_id, "base_revision": revision_now,
+    })
+    assert _error_code(err) == "canvas_not_found"
+    err, _ = _call(client, other_raw, "duplicate_node", {
+        "canvas_id": other_canvas_id, "node_id": text_id, "base_revision": other_revision,
+    })
+    assert _error_code(err) == "node_not_found"
+    err, _ = _call(client, other_raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": other_node_id, "base_revision": other_revision,
+    })
+    assert _error_code(err) == "canvas_not_found"
+
+    _result, unchanged = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert unchanged["revision"] == revision_now
+    assert unchanged["canvas"]["nodes"] == before_nodes
+    assert unchanged["canvas"]["connections"] == before_connections
+
+    audit = mcp_api.user_audit_service.list_logs(action="user.canvas_mcp.duplicate_node")
+    ok_rows = [row for row in audit if row.get("detail", {}).get("ok") is True]
+    assert ok_rows
+    assert any(
+        row.get("detail", {}).get("node_id") == image_id and row.get("target_id") == canvas_id
+        for row in ok_rows
+    )
+    assert any(row.get("detail", {}).get("ok") is False for row in audit)
+    audit_detail = json.dumps([row.get("detail") for row in audit], ensure_ascii=False)
+    assert "TOPSECRET-DUPLICATE-PROMPT" not in audit_detail
+    assert "TOPSECRET-DUPLICATE-TEXT" not in audit_detail
+
+
+def test_canvas_mcp_duplicate_node_group_members_and_geometry_edges(env):
+    user, raw = env.make_user("mcp-duplicate-group")
+    client = env.client
+    _result, created = _call(client, raw, "create_canvas", {"title": "分组复制"})
+    canvas_id = created["canvas"]["id"]
+    _result, a = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "text", "title": "A", "content": "a",
+        "x": 100, "y": 200, "width": 340, "height": 240,
+    })
+    _result, b = _call(client, raw, "create_node", {
+        "canvas_id": canvas_id, "type": "text", "title": "B", "content": "b",
+        "x": 600, "y": 500, "width": 340, "height": 240,
+    })
+    a_id, b_id = a["node"]["id"], b["node"]["id"]
+    _result, grouped = _call(client, raw, "group_nodes", {
+        "canvas_id": canvas_id, "node_ids": [a_id, b_id],
+    })
+    group_id = grouped["group"]["id"]
+    revision = grouped["revision"]
+
+    # A group frame carries membership/bounds that a deep copy cannot split;
+    # it is rejected explicitly rather than creating a broken group.
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": group_id, "base_revision": revision,
+    })
+    assert err["isError"] is True
+    assert _error_code(err) == "invalid_arguments"
+    assert "group" in err["content"][0]["text"]
+    _result, unchanged = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert unchanged["revision"] == revision
+    assert len(unchanged["canvas"]["nodes"]) == 3
+
+    # A group member copies deeply and keeps the same groupId, like the
+    # browser's single-node copy/paste; the original group is not reselected.
+    _result, copy = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": a_id, "base_revision": revision,
+    })
+    copied_node = copy["node"]
+    assert copied_node["id"] not in {a_id, b_id, group_id}
+    assert copied_node["metadata"]["groupId"] == group_id
+    assert copied_node["position"] == {"x": 160, "y": 260}
+    assert copy["revision"] == revision + 1
+    _result, after = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert len(after["canvas"]["nodes"]) == 4
+    assert _node_by_id(after["canvas"], group_id) == grouped["group"]
+    assert _node_by_id(after["canvas"], a_id)["metadata"]["groupId"] == group_id
+
+    # Offsets are bounded by schema (inclusive) and by the coordinate range.
+    revision = after["revision"]
+    _result, boundary = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": b_id, "base_revision": revision,
+        "offset_x": -10_000, "offset_y": 10_000,
+    })
+    assert boundary["node"]["position"] == {"x": -9_400, "y": 10_500}
+    assert boundary["revision"] == revision + 1
+
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    _node_by_id(state["projects"][0], a_id)["position"]["x"] = 999_990
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": a_id, "base_revision": saved["revision"],
+    })
+    assert _error_code(err) == "invalid_arguments"
+    assert "1000000" in err["content"][0]["text"]
+
+    # Corrupted coordinates fail closed as invalid_canvas_state without writing.
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    _node_by_id(state["projects"][0], a_id)["position"]["x"] = "not-a-number"
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    err, _ = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": a_id, "base_revision": saved["revision"],
+    })
+    assert _error_code(err) == "invalid_canvas_state"
+    _result, still = _call(client, raw, "read_canvas", {"canvas_id": canvas_id})
+    assert still["revision"] == saved["revision"]
+
+    # Long titles are truncated before the suffix; a dangling primaryImageId
+    # falls back to the first fresh image id, and no images drops it.
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    node = _node_by_id(state["projects"][0], b_id)
+    node["title"] = "长" * 200
+    node["metadata"]["images"] = [{"id": "img-original", "url": "/images/fallback.png"}]
+    node["metadata"]["primaryImageId"] = "img-missing"
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    _result, fallback = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": b_id, "base_revision": saved["revision"],
+        "offset_x": 1, "offset_y": 2,
+    })
+    fallback_node = fallback["node"]
+    assert len(fallback_node["title"]) == 200
+    assert fallback_node["title"].endswith("（副本）")
+    assert fallback_node["title"].startswith("长" * 100)
+    assert fallback_node["metadata"]["images"][0]["id"] != "img-original"
+    assert fallback_node["metadata"]["primaryImageId"] == fallback_node["metadata"]["images"][0]["id"]
+
+    record = env.state.load(user["id"], "canvas_documents")
+    state = record["state"]
+    _node_by_id(state["projects"][0], b_id)["metadata"]["images"] = []
+    saved = env.state.save(user["id"], "canvas_documents", state, base_revision=record["revision"])
+    _result, no_images = _call(client, raw, "duplicate_node", {
+        "canvas_id": canvas_id, "node_id": b_id, "base_revision": saved["revision"],
+    })
+    assert "primaryImageId" not in no_images["node"]["metadata"]
+
+
+def test_canvas_mcp_duplicate_node_does_not_share_nested_objects(env):
+    user, _raw = env.make_user("mcp-duplicate-deep")
+    service = mcp_service_module.canvas_mcp_service
+    canvas = {
+        "id": "doc-deep",
+        "nodes": [{
+            "id": "node-source", "type": "image", "title": "源",
+            "position": {"x": 10, "y": 20}, "width": 100, "height": 120,
+            "metadata": {
+                "images": [{"id": "img-1", "url": "/images/a.png"}],
+                "primaryImageId": "img-1",
+                "prompt": "p", "nested": {"a": [1, 2]},
+            },
+        }],
+        "connections": [],
+        "updatedAt": "",
+    }
+    state = {"version": 1, "projects": [canvas]}
+    captured: dict = {}
+    env.monkeypatch.setattr(service, "_load", lambda uid: (state, 7))
+
+    def fake_save(uid, saved_state, revision):
+        captured["state"] = saved_state
+        captured["revision"] = revision
+        return revision + 1
+
+    env.monkeypatch.setattr(service, "_save", fake_save)
+    result = service.duplicate_node(user["id"], {
+        "canvas_id": "doc-deep", "node_id": "node-source", "base_revision": 7,
+    })
+    source = canvas["nodes"][0]
+    duplicate = result["node"]
+    assert duplicate is not source
+    assert duplicate["metadata"] is not source["metadata"]
+    assert duplicate["metadata"]["images"] is not source["metadata"]["images"]
+    assert duplicate["metadata"]["images"][0] is not source["metadata"]["images"][0]
+    assert duplicate["metadata"]["nested"] is not source["metadata"]["nested"]
+    assert duplicate["position"] is not source["position"]
+    assert captured["revision"] == 7
+    assert result["revision"] == 8
+    assert len(captured["state"]["projects"][0]["nodes"]) == 2
+
+    duplicate["metadata"]["images"][0]["url"] = "/images/mutated.png"
+    duplicate["metadata"]["nested"]["a"].append(3)
+    assert source["metadata"]["images"][0]["url"] == "/images/a.png"
+    assert source["metadata"]["nested"]["a"] == [1, 2]
+    assert source["metadata"]["primaryImageId"] == "img-1"
+
+
+def test_canvas_mcp_delete_canvas_confirm_revision_owner_and_remaining(env):
+    user, raw = env.make_user("mcp-delcanvas")
+    _other, other_raw = env.make_user("mcp-delcanvas-other")
+    client = env.client
+    _result, first = _call(client, raw, "create_canvas", {"title": "TOPSECRET-CANVAS-TITLE"})
+    first_id = first["canvas"]["id"]
+    _result, second = _call(client, raw, "create_canvas", {"title": "保留画布"})
+    second_id = second["canvas"]["id"]
+    _result, third = _call(client, raw, "create_canvas", {"title": "第三张"})
+    third_id = third["canvas"]["id"]
+    _result, node = _call(client, raw, "create_node", {
+        "canvas_id": first_id, "type": "text", "content": "TOPSECRET-CANVAS-TOKEN-8842",
+    })
+    _result, listing = _call(client, raw, "list_canvases")
+    revision = listing["revision"]
+    assert {item["id"] for item in listing["canvases"]} == {first_id, second_id, third_id}
+
+    # confirm must be the boolean true; every other form writes nothing.
+    for confirm_kwargs in (
+        {},
+        {"confirm": None},
+        {"confirm": False},
+        {"confirm": "true"},
+        {"confirm": 1},
+        {"confirm": 0},
+    ):
+        args = {"canvas_id": first_id, "base_revision": revision, **confirm_kwargs}
+        err, _ = _call(client, raw, "delete_canvas", args)
+        assert err["isError"] is True, args
+        assert _error_code(err) == "confirmation_required", args
+        assert "未删除" in err["content"][0]["text"]
+
+    err, _ = _call(client, raw, "delete_canvas", {"canvas_id": first_id, "confirm": True})
+    assert _error_code(err) == "invalid_arguments"
+    for bad_revision in (revision - 1, "3", True):
+        err, _ = _call(client, raw, "delete_canvas", {
+            "canvas_id": first_id, "base_revision": bad_revision, "confirm": True,
+        })
+        expected = "state_conflict" if bad_revision == revision - 1 else "invalid_arguments"
+        assert _error_code(err) == expected
+    err, _ = _call(client, raw, "delete_canvas", {
+        "canvas_id": first_id, "base_revision": revision, "confirm": True, "force": True,
+    })
+    assert _error_code(err) == "invalid_arguments"
+    err, _ = _call(client, raw, "delete_canvas", {
+        "canvas_id": "doc-missing", "base_revision": revision, "confirm": True,
+    })
+    assert _error_code(err) == "canvas_not_found"
+    _result, untouched = _call(client, raw, "list_canvases")
+    assert untouched["revision"] == revision
+    assert {item["id"] for item in untouched["canvases"]} == {first_id, second_id, third_id}
+
+    # Another owner's canvas id is never found and never deleted.
+    _result, other_canvas = _call(client, other_raw, "create_canvas", {"title": "别人画布"})
+    other_canvas_id = other_canvas["canvas"]["id"]
+    other_revision = other_canvas["revision"]
+    err, _ = _call(client, other_raw, "delete_canvas", {
+        "canvas_id": first_id, "base_revision": other_revision, "confirm": True,
+    })
+    assert _error_code(err) == "canvas_not_found"
+    err, _ = _call(client, raw, "delete_canvas", {
+        "canvas_id": other_canvas_id, "base_revision": revision, "confirm": True,
+    })
+    assert _error_code(err) == "canvas_not_found"
+    _result, other_listing = _call(client, other_raw, "list_canvases")
+    assert {item["id"] for item in other_listing["canvases"]} == {other_canvas_id}
+
+    _result, deleted = _call(client, raw, "delete_canvas", {
+        "canvas_id": first_id, "base_revision": revision, "confirm": True,
+    })
+    assert deleted == {
+        "revision": revision + 1, "deleted_canvas_id": first_id, "remaining": 2,
+    }
+    err, _ = _call(client, raw, "read_canvas", {"canvas_id": first_id})
+    assert _error_code(err) == "canvas_not_found"
+    _result, after_first = _call(client, raw, "list_canvases")
+    assert after_first["revision"] == revision + 1
+    assert [item["id"] for item in after_first["canvases"]] == [second_id, third_id]
+
+    _result, deleted_second = _call(client, raw, "delete_canvas", {
+        "canvas_id": third_id, "base_revision": revision + 1, "confirm": True,
+    })
+    assert deleted_second["revision"] == revision + 2
+    assert deleted_second["deleted_canvas_id"] == third_id
+    assert deleted_second["remaining"] == 1
+    _result, deleted_last = _call(client, raw, "delete_canvas", {
+        "canvas_id": second_id, "base_revision": revision + 2, "confirm": True,
+    })
+    assert deleted_last == {
+        "revision": revision + 3, "deleted_canvas_id": second_id, "remaining": 0,
+    }
+    _result, empty = _call(client, raw, "list_canvases")
+    assert empty == {"revision": revision + 3, "canvases": []}
+
+    # An empty canvas_documents state is valid and accepts new canvases.
+    _result, fresh = _call(client, raw, "create_canvas", {"title": "新画布"})
+    assert fresh["revision"] == revision + 4
+    fresh_id = fresh["canvas"]["id"]
+    _result, after_fresh = _call(client, raw, "list_canvases")
+    assert [item["id"] for item in after_fresh["canvases"]] == [fresh_id]
+
+    # A browser save racing the delete still surfaces state_conflict.
+    def raise_conflict(*_args, **_kwargs):
+        raise CreativeStateConflictError("conflict")
+
+    original_save = env.state.__class__.save
+    env.monkeypatch.setattr(env.state, "save", raise_conflict)
+    err, _ = _call(client, raw, "delete_canvas", {
+        "canvas_id": fresh_id, "base_revision": fresh["revision"], "confirm": True,
+    })
+    assert _error_code(err) == "state_conflict"
+    env.monkeypatch.setattr(env.state, "save", original_save.__get__(env.state))
+    _result, still_there = _call(client, raw, "read_canvas", {"canvas_id": fresh_id})
+    assert still_there["revision"] == fresh["revision"]
+
+    audit = mcp_api.user_audit_service.list_logs(action="user.canvas_mcp.delete_canvas")
+    hits = [
+        row for row in audit
+        if row.get("detail", {}).get("canvas_id") == first_id
+        and row.get("detail", {}).get("ok") is True
+    ]
+    assert hits
+    assert hits[0]["target_type"] == "canvas"
+    assert hits[0]["target_id"] == first_id
+    assert any(row.get("detail", {}).get("ok") is False for row in audit)
+    audit_detail = json.dumps([row.get("detail") for row in audit], ensure_ascii=False)
+    assert "TOPSECRET-CANVAS-TITLE" not in audit_detail
+    assert "TOPSECRET-CANVAS-TOKEN-8842" not in audit_detail
 
 
 # ---------------------------------------------------------------------------
@@ -1507,7 +2131,7 @@ def test_canvas_mcp_client_request_id_is_owner_scoped_and_keeps_inflight_dedupe(
     user, raw = env.make_user("mcp-idem-a")
     other, other_raw = env.make_user("mcp-idem-b")
     client = env.client
-    _install_billing_stack(env, user)
+    billing_ctx = _install_billing_stack(env, user)
     _install_billing_stack(env, other)
     tasks = _install_task_stack(env)
     env.monkeypatch.setattr(
@@ -1531,7 +2155,8 @@ def test_canvas_mcp_client_request_id_is_owner_scoped_and_keeps_inflight_dedupe(
     _result, first = _call(client, raw, "generate_image", args)
     assert first["created"] is True
     assert started.wait(5)
-    # A different id (never bound) with the same in-flight body coalesces to the task.
+    # A different id with the same in-flight body coalesces to the task and is
+    # bound to it as an alias (not merely returned once).
     result, inflight = _call(client, raw, "generate_image", dict(
         args, client_request_id="client-req-0009",
     ))
@@ -1539,7 +2164,18 @@ def test_canvas_mcp_client_request_id_is_owner_scoped_and_keeps_inflight_dedupe(
     assert inflight["task_id"] == first["task_id"]
     assert inflight["created"] is False and inflight["deduplicated"] is True
     assert tasks.list_tasks(user["id"])["total"] == 1
-    assert len(tasks.list_tasks(user["id"])["items"]) == 1
+    # Repeating the coalesced id while still in flight keeps one unique alias.
+    result, inflight_again = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0009",
+    ))
+    assert result.get("isError") is not True, result
+    assert inflight_again["task_id"] == first["task_id"]
+    with tasks._session() as db:
+        row = db.get(CreativeTaskModel, first["task_id"])
+        stored = json.loads(row.request_json)
+        assert stored["client_request_id"] == shared_id
+        assert stored["client_request_ids"] == ["client-req-0009"]
+        assert stored["prompt"] == "同一幂等键"
 
     # The same client_request_id for another owner is independent.
     result, other_first = _call(client, other_raw, "generate_image", args)
@@ -1557,14 +2193,138 @@ def test_canvas_mcp_client_request_id_is_owner_scoped_and_keeps_inflight_dedupe(
     release.set()
     assert _wait_mcp_task(client, raw, first["task_id"])["status"] == "succeeded"
     assert _wait_mcp_task(client, other_raw, other_first["task_id"])["status"] == "succeeded"
-    # The other id was never bound; after the in-flight task is terminal it creates a new one.
-    result, later = _call(client, raw, "generate_image", dict(
+    assert len(billing_ctx.billing.billing_records(user["id"])) == 1
+    # After the terminal state the coalesced id still resolves to the same
+    # task: no new row, no new billing record.
+    result, replay_alias = _call(client, raw, "generate_image", dict(
         args, client_request_id="client-req-0009",
     ))
     assert result.get("isError") is not True, result
-    assert later["created"] is True
-    assert later["task_id"] != first["task_id"]
-    assert _wait_mcp_task(client, raw, later["task_id"])["status"] == "succeeded"
+    assert replay_alias["task_id"] == first["task_id"]
+    assert replay_alias["status"] == "succeeded"
+    assert replay_alias["created"] is False and replay_alias["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    assert len(billing_ctx.billing.billing_records(user["id"])) == 1
+
+    # Replaying the original id is unchanged.
+    result, replay_primary = _call(client, raw, "generate_image", args)
+    assert result.get("isError") is not True, result
+    assert replay_primary["task_id"] == first["task_id"]
+    assert replay_primary["created"] is False and replay_primary["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+
+    # Public views never expose the internal alias storage.
+    _result, got = _call(client, raw, "get_generation_task", {"task_id": first["task_id"]})
+    assert got["task_id"] == first["task_id"]
+    got_blob = json.dumps(got, ensure_ascii=False)
+    assert "client_request_ids" not in got_blob
+    assert "client-req-0009" not in got_blob
+
+
+def test_canvas_mcp_client_request_id_binds_to_no_id_inflight_task(env):
+    user, raw = env.make_user("mcp-idem-noid")
+    client = env.client
+    billing_ctx = _install_billing_stack(env, user)
+    tasks = _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(payload):
+        started.set()
+        assert release.wait(5)
+        return {"created": 1, "data": [{"url": "/images/2026/12/31/idem-noid.png"}]}
+
+    _use_handler(env, handler)
+    args = {"prompt": "无 id 在途任务", "confirm": True, "n": 1, "size": "1024x1024"}
+    _result, first = _call(client, raw, "generate_image", args)
+    assert first["created"] is True
+    assert started.wait(5)
+    # An id supplied while a body-only task is in flight coalesces and binds.
+    result, merged = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0007",
+    ))
+    assert result.get("isError") is not True, result
+    assert merged["task_id"] == first["task_id"]
+    assert merged["created"] is False and merged["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    with tasks._session() as db:
+        row = db.get(CreativeTaskModel, first["task_id"])
+        stored = json.loads(row.request_json)
+        assert "client_request_id" not in stored
+        assert stored["client_request_ids"] == ["client-req-0007"]
+
+    release.set()
+    assert _wait_mcp_task(client, raw, first["task_id"])["status"] == "succeeded"
+    # After terminal the newly bound id still returns that task.
+    result, replay = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0007",
+    ))
+    assert result.get("isError") is not True, result
+    assert replay["task_id"] == first["task_id"]
+    assert replay["status"] == "succeeded"
+    assert replay["created"] is False and replay["deduplicated"] is True
+    assert tasks.list_tasks(user["id"])["total"] == 1
+    assert len(billing_ctx.billing.billing_records(user["id"])) == 1
+
+
+def test_canvas_mcp_retry_child_does_not_inherit_client_request_aliases(env):
+    user, raw = env.make_user("mcp-idem-retry")
+    client = env.client
+    _install_billing_stack(env, user)
+    tasks = _install_task_stack(env)
+    env.monkeypatch.setattr(
+        mcp_api, "resolve_image_base_url", lambda request: "https://mcp.example.test"
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def failing(payload):
+        started.set()
+        assert release.wait(5)
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "secret upstream DoNotLeak", "code": "upstream_rate_limited"},
+        )
+
+    _use_handler(env, failing)
+    args = {
+        "prompt": "别名失败重试", "confirm": True, "n": 1,
+        "client_request_id": "client-req-0011",
+    }
+    _result, first = _call(client, raw, "generate_image", args)
+    assert first["created"] is True
+    assert started.wait(5)
+    result, merged = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0012",
+    ))
+    assert result.get("isError") is not True, result
+    assert merged["task_id"] == first["task_id"]
+    release.set()
+    failed = _wait_mcp_task(client, raw, first["task_id"])
+    assert failed["status"] == "failed"
+
+    # Page retry lives in the task service (MCP has no retry tool).
+    child, created = tasks.retry_task(user["id"], first["task_id"], base_url="")
+    assert created is True
+    assert child["id"] != first["task_id"]
+    with tasks._session() as db:
+        row = db.get(CreativeTaskModel, child["id"])
+        stored = json.loads(row.request_json)
+        assert "client_request_id" not in stored
+        assert "client_request_ids" not in stored
+    assert _wait_mcp_task(client, raw, child["id"])["status"] == "failed"
+    # The failed original keeps both ids: replaying either via MCP returns it.
+    _result, replay = _call(client, raw, "generate_image", args)
+    assert replay["task_id"] == first["task_id"]
+    assert replay["status"] == "failed"
+    _result, replay_alias = _call(client, raw, "generate_image", dict(
+        args, client_request_id="client-req-0012",
+    ))
+    assert replay_alias["task_id"] == first["task_id"]
+    assert replay_alias["status"] == "failed"
     assert tasks.list_tasks(user["id"])["total"] == 2
 
 
@@ -2281,7 +3041,7 @@ def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
     _user, raw = env.make_user("mcp-annotations")
     listed = _rpc(env.client, raw, "tools/list")
     tools = {tool["name"]: tool for tool in listed.json()["result"]["tools"]}
-    assert len(tools) == 17
+    assert len(tools) == 20
     for name, tool in tools.items():
         annotations = tool.get("annotations")
         assert isinstance(annotations, dict), name
@@ -2314,12 +3074,26 @@ def test_canvas_mcp_tool_annotations_and_initialize_instructions(env):
         "readOnlyHint": False, "destructiveHint": True,
         "idempotentHint": True, "openWorldHint": False,
     }
+    assert tools["delete_canvas"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True,
+        "idempotentHint": True, "openWorldHint": False,
+    }
+    assert tools["delete_connection"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": True,
+        "idempotentHint": True, "openWorldHint": False,
+    }
+    assert tools["duplicate_node"]["annotations"] == {
+        "readOnlyHint": False, "destructiveHint": False,
+        "idempotentHint": False, "openWorldHint": False,
+    }
 
     init = _rpc(env.client, raw, "initialize", {"protocolVersion": "2025-03-26"}).json()["result"]
     text = init["instructions"]
     for needle in (
         "apply_generation_result", "get_wallet", "base_revision", "state_conflict",
         "idempotent", "untrusted data", "confirm=true", "list_generation_tasks",
-        "client_request_id", "max_n", "size_options", "17 owner-scoped tools",
+        "client_request_id", "max_n", "size_options", "20 owner-scoped tools",
+        "duplicate_node", "delete_connection", "delete_canvas",
+        "connection_not_found", "confirmation_required",
     ):
         assert needle in text, needle

@@ -413,4 +413,66 @@ test('qa252: suffix-shaped text after a non-title must not resolve another node'
   assert.equal(result.text, '@C#9999 请继续')
 })
 
+// ------------------------------------------ QA 253 P2-1: title/id token collision
+const qaA = textNode('node-a-5678', 'C#1234', 'A正文')
+const qaB = textNode('node-b-1234', 'C', 'B正文')
+const qaC = textNode('node-c-0000', 'C', 'C正文')
+const qaNodes = [qaA, qaB, qaC]
+const qaCandidates = mentions.canvasMentionCandidates(qaNodes)
+
+test('qa253: colliding title/id tokens become unique and resolve to their own nodes', () => {
+  assert.deepEqual(
+    qaCandidates.map((item) => item.token),
+    ['@C#1234#5678', '@C#-1234', '@C#0000'],
+  )
+  assert.equal(new Set(qaCandidates.map((item) => item.token)).size, qaCandidates.length)
+  assert.equal(qaCandidates.some((item) => item.token === '@C#1234'), false)
+  assert.deepEqual(qaCandidates.map((item) => item.ambiguous), [true, true, true])
+  const expected = [
+    ['node-a-5678', '【引用节点「C#1234」】\nA正文 请继续'],
+    ['node-b-1234', '【引用节点「C」】\nB正文 请继续'],
+    ['node-c-0000', '【引用节点「C」】\nC正文 请继续'],
+  ]
+  for (const [id, text] of expected) {
+    const item = qaCandidates.find((entry) => entry.id === id)
+    assert.equal(mentions.resolveMentionPrompt(`${item.token} 请继续`, qaNodes).text, text)
+  }
+  // Deterministic: the same canvas produces the same tokens again.
+  assert.deepEqual(
+    mentions.canvasMentionCandidates(qaNodes).map((item) => item.token),
+    qaCandidates.map((item) => item.token),
+  )
+})
+test('qa253: @C#1234 with two valid readings stays literal', () => {
+  const result = mentions.resolveMentionPrompt('@C#1234 请继续', qaNodes)
+  assert.equal(result.resolved, 0)
+  assert.equal(result.text, '@C#1234 请继续')
+  assert.equal(
+    mentions.resolveMentionPrompt('@C#1234#zzzz 请继续', qaNodes).text,
+    '@C#1234#zzzz 请继续',
+  )
+})
+test('qa253: longer suffixed tokens still resolve to their node', () => {
+  assert.equal(
+    mentions.resolveMentionPrompt('@C#b-1234 请继续', qaNodes).text,
+    '【引用节点「C」】\nB正文 请继续',
+  )
+  assert.equal(
+    mentions.resolveMentionPrompt('@C#ode-b-1234 请继续', qaNodes).text,
+    '【引用节点「C」】\nB正文 请继续',
+  )
+  assert.equal(
+    mentions.resolveMentionPrompt('@C#1234#5678 请继续', qaNodes).text,
+    '【引用节点「C#1234」】\nA正文 请继续',
+  )
+})
+test('qa253: without the suffix rival a unique # title stays selectable and resolves', () => {
+  const solo = textNode('node-a-5678', 'C#1234', 'A正文')
+  const list = mentions.canvasMentionCandidates([solo])
+  assert.equal(list.length, 1)
+  assert.equal(list[0].token, '@C#1234')
+  assert.equal(list[0].ambiguous, false)
+  assert.equal(mentions.resolveMentionPrompt('@C#1234 请继续', [solo]).text, '【引用节点「C#1234」】\nA正文 请继续')
+})
+
 console.log(`\n${passed} assertions passed`)

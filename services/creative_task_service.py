@@ -242,6 +242,25 @@ def _client_task_id(uid: str, client_request_id: str) -> str:
     return uuid.uuid5(_CLIENT_TASK_ID_NAMESPACE, name).hex
 
 
+def _client_request_aliases(request: dict[str, Any]) -> list[str]:
+    """Unique alias ids coalesced onto a task's request JSON."""
+    raw = request.get("client_request_ids")
+    if not isinstance(raw, list):
+        return []
+    aliases: list[str] = []
+    for item in raw:
+        if isinstance(item, str) and item and item not in aliases:
+            aliases.append(item)
+    return aliases
+
+
+def _request_binds_client_request_id(request: dict[str, Any], request_id: str) -> bool:
+    return (
+        request.get("client_request_id") == request_id
+        or request_id in _client_request_aliases(request)
+    )
+
+
 def _public_task(row: CreativeTaskModel) -> dict[str, Any]:
     request = _json_dict(row.request_json)
     result = _json_value(row.result_json) if str(row.result_json or "") else None
@@ -518,7 +537,12 @@ class CreativeTaskService:
     def get_task_by_client_request_id(
         self, user_id: object, client_request_id: object
     ) -> dict[str, Any] | None:
-        """Owner-scoped lookup of the task bound to a client idempotency key."""
+        """Owner-scoped lookup of the task bound to a client idempotency key.
+
+        The deterministic primary-key fast path covers ordinary submissions;
+        ids that coalesced onto an in-flight task are found by the alias
+        fallback in its request JSON.
+        """
         uid = _clean_user_id(user_id)
         request_id = validate_client_request_id(client_request_id)
         if request_id is None:
@@ -527,9 +551,63 @@ class CreativeTaskService:
             self._recover_stale_locked()
             with self._session() as db:
                 row = db.get(CreativeTaskModel, _client_task_id(uid, request_id))
-                if row is None or str(row.user_id or "") != uid:
+                if row is not None and str(row.user_id or "") == uid:
+                    return _public_task(row)
+                alias_row = self._find_task_by_client_request_alias(db, uid, request_id)
+                if alias_row is None:
                     return None
-                return _public_task(row)
+                return _public_task(alias_row)
+
+    @staticmethod
+    def _find_task_by_client_request_alias(
+        db: Any, uid: str, request_id: str
+    ) -> CreativeTaskModel | None:
+        """Fallback for ids coalesced onto another task's request JSON.
+
+        Runs only after the deterministic primary-key lookup missed.  SQL is
+        just a prefilter (escaped LIKE over the same owner's rows); the parsed
+        request JSON must bind the id exactly, so LIKE wildcards such as ``_``
+        or quoted id text inside a prompt can never produce a false match.
+        """
+        needle = json.dumps(request_id)  # includes quotes; ids cannot contain quotes
+        candidates = db.execute(
+            select(CreativeTaskModel)
+            .where(
+                CreativeTaskModel.user_id == uid,
+                CreativeTaskModel.request_json.contains(needle, autoescape=True),
+            )
+            .order_by(CreativeTaskModel.created_ns.asc())
+        ).scalars().all()
+        for candidate in candidates:
+            if _request_binds_client_request_id(
+                _json_dict(candidate.request_json), request_id
+            ):
+                return candidate
+        return None
+
+    @staticmethod
+    def _bind_client_request_alias(
+        db: Any, row: CreativeTaskModel, request_id: str
+    ) -> bool:
+        """Attach a coalesced id to an in-flight task without changing status.
+
+        The original ``client_request_id`` (if any) is preserved; aliases live
+        in ``client_request_ids``.  Returns True when request_json was changed.
+        """
+        request = _json_dict(row.request_json)
+        if _request_binds_client_request_id(request, request_id):
+            return False
+        aliases = _client_request_aliases(request)
+        aliases.append(request_id)
+        request["client_request_ids"] = aliases
+        updated = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+        if len(updated.encode("utf-8")) > MAX_TASK_REQUEST_BYTES:
+            raise CreativeTaskError(
+                "任务请求过大，请精简提示词后重试", code="task_request_too_large"
+            )
+        row.request_json = updated
+        db.commit()
+        return True
 
     # ----------------------------------------------------------- public write
     def create_task(self, user_id: object, request: object) -> tuple[dict[str, Any], bool]:
@@ -546,7 +624,8 @@ class CreativeTaskService:
         any status (queued/running/succeeded/failed) returns the original row
         with ``created=False`` without creating another billable task.  A
         different key with the same body still follows the in-flight
-        coalescing above.
+        coalescing above, and is recorded as an alias on the coalesced task
+        so replaying that key after a terminal state also returns that row.
         """
         uid = _clean_user_id(user_id)
         normalized = _normalize_request(request)
@@ -571,6 +650,14 @@ class CreativeTaskService:
                             code="client_request_id_conflict",
                             status_code=409,
                         )
+                if client_request_id:
+                    # The id may have coalesced onto an earlier in-flight task
+                    # and now live only as an alias there.
+                    alias_row = self._find_task_by_client_request_alias(
+                        db, uid, client_request_id
+                    )
+                    if alias_row is not None:
+                        return _public_task(alias_row), False
                 existing = db.execute(
                     select(CreativeTaskModel)
                     .where(
@@ -582,6 +669,11 @@ class CreativeTaskService:
                     .order_by(CreativeTaskModel.created_ns.desc())
                 ).scalars().first()
                 if existing is not None:
+                    if client_request_id:
+                        # The request coalesced onto an in-flight task.  Bind
+                        # the new id to that task so a later replay (including
+                        # after a terminal state) still resolves to it.
+                        self._bind_client_request_alias(db, existing, client_request_id)
                     return _public_task(existing), False
                 now = _now()
                 row = CreativeTaskModel(
@@ -640,8 +732,10 @@ class CreativeTaskService:
                     return _public_task(child), False
                 request = _json_dict(row.request_json)
                 # A retry child is a new task: the original client idempotency
-                # key stays with the original row and must not be re-attached.
+                # key/aliases stay with the original row and must not be
+                # re-attached.
                 request.pop("client_request_id", None)
+                request.pop("client_request_ids", None)
                 request["base_url"] = str(base_url or request.get("base_url") or "")
                 normalized = _normalize_request(request)
                 request_json = json.dumps(normalized, ensure_ascii=False, separators=(",", ":"))

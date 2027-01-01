@@ -74,5 +74,48 @@ assert.ok(view.includes('watch(maskSourceValid'), 'source image changes invalida
 // 2.8.52 P0 fix: the template click event must not be treated as a node id.
 assert.ok(view.includes("const expectedId = typeof expectedNodeId === 'string' ? expectedNodeId : ''"), 'generateForNode(expectedNodeId) P0 fix preserved')
 
+// QA 2.8.53 P2-3: a mask request records only the one image it actually sent.
+assert.ok(
+  view.includes("node.metadata.references = [{ kind: 'image' as const, url: maskDraft.sourceUrl }]"),
+  'mask request records only the uploaded primary image in metadata.references',
+)
+assert.equal(/if \(isEdit\) node\.metadata\.references = /.test(view), false, 'unconditional multi-reference metadata write is gone')
+assert.ok(
+  view.includes("} else if (isEdit) {\n    node.metadata.references = referenceUrls.map((url) => ({ kind: 'image' as const, url }))"),
+  'non-mask edit branch keeps the existing multi-reference metadata',
+)
+const maskRequestStart = view.indexOf('    if (maskDraft) {\n      // multipart like Klong')
+const maskRequestEnd = view.indexOf('    } else if (isEdit) {\n      result = await workshopApi.editByUrl', maskRequestStart)
+assert.ok(maskRequestStart > 0 && maskRequestEnd > maskRequestStart, 'mask request branch was found')
+const maskRequestBody = view.slice(maskRequestStart, maskRequestEnd)
+assert.ok(
+  maskRequestBody.includes("form.append('images', maskDraft.sourceFile, maskDraft.sourceFile.name)")
+    && maskRequestBody.includes("form.append('mask', maskDraft.mask, maskDraft.mask.name)"),
+  'mask payload only carries the source File + mask File',
+)
+assert.equal(maskRequestBody.includes('referenceUrls'), false, 'mask payload never iterates connected referenceUrls')
+
+// QA 2.8.53 P2-3: retry after a cleared mask must not silently send a paid edit.
+assert.ok(view.includes("const CANVAS_MASK_RETRY_BLOCKED = '蒙版已清除，请重新绘制蒙版后再生成；本次不会自动重试'"), 'retry guard has the explicit user-facing message')
+assert.ok(view.includes('function hasPendingMaskForNode(node: CanvasNodeData): boolean {'), 'pending-mask usability helper exists')
+const maskHelperBody = view.slice(view.indexOf('function hasPendingMaskForNode'), view.indexOf('function hasPendingMaskForNode') + 700)
+assert.ok(
+  maskHelperBody.includes('mask.nodeId !== node.id')
+    && maskHelperBody.includes('canvasMaskSourceMatches(mask, {')
+    && maskHelperBody.includes('imageId: activeImageId(node)')
+    && maskHelperBody.includes('imageUrl: absoluteImageUrl(primaryImage(node))'),
+  'pending-mask helper revalidates the node id and current primary image',
+)
+const retryStart = view.indexOf('async function retryGenerationForNode')
+const retryEnd = view.indexOf('watch(\n  () => selectedActionNode.value?.id', retryStart)
+assert.ok(retryStart > 0 && retryEnd > retryStart, 'retryGenerationForNode was found')
+const retryBody = view.slice(retryStart, retryEnd)
+assert.ok(retryBody.includes("node.metadata.imageEditMode === 'mask' && !hasPendingMaskForNode(node)"), 'retry blocks when a mask edit lost its pending mask')
+assert.ok(retryBody.includes('genError.value = CANVAS_MASK_RETRY_BLOCKED'), 'retry shows the explanation in the generator panel')
+assert.ok(
+  retryBody.indexOf('CANVAS_MASK_RETRY_BLOCKED') < retryBody.indexOf('await generateForNode(node.id)'),
+  'guard returns before the automatic paid generate',
+)
+
 console.log('PASS Canvas mask entry / request / lifecycle static contract')
 console.log('\nCanvas mask SFC + static contract checks passed')

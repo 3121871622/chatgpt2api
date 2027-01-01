@@ -812,6 +812,24 @@ def create_router() -> APIRouter:
         if not model or model == "auto":
             model = "gpt-image-2"
         decision = creative_invocation_service.ensure_operation(uid, IMAGE_EDIT, model)
+        # The browser hides mask controls for models without the capability, but
+        # a direct multipart request can still include one.  Reject it before a
+        # LoggedCall exists (or any upstream call) so an unsupported mask can
+        # neither be billed nor sent.  Missing capability metadata keeps the
+        # historical permissive default and never blocks mask-free edits.
+        decision_capabilities = decision.get("capabilities")
+        if (
+            mask_sources
+            and isinstance(decision_capabilities, dict)
+            and decision_capabilities.get("supports_mask") is False
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "error": "当前模型不支持蒙版局部重绘，请更换模型",
+                    "code": "mask_not_supported",
+                },
+            )
         payload["model"] = model
         payload["response_format"] = "url"
         payload["stream"] = False

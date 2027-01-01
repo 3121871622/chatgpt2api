@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import math
 import uuid
@@ -69,6 +70,10 @@ DEFAULT_TASK_LIST_LIMIT = 20
 MAX_TASK_LIST_LIMIT = 50
 CLIENT_REQUEST_ID_PATTERN = r"^[A-Za-z0-9._:-]{8,128}$"
 _BASE64_RESULT_KEYS = {"b64_json", "b64", "base64", "data_base64"}
+DUPLICATE_DEFAULT_OFFSET = 60
+MAX_DUPLICATE_OFFSET = 10_000
+MAX_DUPLICATE_COORD = 1_000_000
+DUPLICATE_TITLE_SUFFIX = "（副本）"
 
 
 class CanvasMcpError(ValueError):
@@ -130,6 +135,24 @@ def _non_negative_int(value: object, name: str) -> int:
     return value
 
 
+def _base_revision_arg(args: dict[str, Any]) -> int:
+    """Read the mandatory optimistic-lock revision shared by the new write tools."""
+    if "base_revision" not in args or args.get("base_revision") is None:
+        raise CanvasMcpError(
+            "缺少参数 base_revision（先用 read_canvas 获取 revision）", "invalid_arguments"
+        )
+    return _non_negative_int(args["base_revision"], "base_revision")
+
+
+def _state_conflict(base_revision: int, revision: int) -> CanvasMcpError:
+    return CanvasMcpError(
+        f"画布版本不一致（state_conflict）：base_revision={base_revision}，"
+        f"当前 revision={revision}；请先重新 read_canvas，再重试本次修改",
+        "state_conflict",
+        409,
+    )
+
+
 def _id_list(value: object, name: str, *, min_items: int, max_items: int) -> list[str]:
     if not isinstance(value, list):
         raise CanvasMcpError(f"{name} 必须是字符串数组", "invalid_arguments")
@@ -173,6 +196,15 @@ def _node_box(node: dict[str, Any]) -> tuple[float, float, float, float]:
 def _compact_number(value: float) -> int | float:
     """Keep integer coordinates as ints, like the browser's JSON output."""
     return int(value) if float(value).is_integer() else value
+
+
+def _duplicate_title(value: object) -> str:
+    """Return a readable copy title that always ends with the copy suffix."""
+    base = value.strip() if isinstance(value, str) else ""
+    base = base or "未命名节点"
+    if base.endswith(DUPLICATE_TITLE_SUFFIX):
+        base = base[: -len(DUPLICATE_TITLE_SUFFIX)].rstrip() or "未命名节点"
+    return f"{base[: MAX_TITLE - len(DUPLICATE_TITLE_SUFFIX)]}{DUPLICATE_TITLE_SUFFIX}"
 
 
 def _validate_local_image_url(url: object, base_url: str = "") -> str:
@@ -494,6 +526,32 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "delete_canvas",
+        "description": (
+            "永久删除当前账号的一张画布（整份 CanvasDocument：节点、连线、标题、视口）。"
+            "必须给 canvas_id、base_revision，并显式传入 confirm=true；confirm 缺失或不是 true 返回 "
+            "confirmation_required 且不删除任何画布。base_revision 必须等于 read_canvas/list_canvases "
+            "返回的当前 revision，不一致返回 state_conflict 且不删除。成功 revision+1，返回 "
+            "{revision, deleted_canvas_id, remaining}（remaining 是删除后该账号剩余的画布数，删最后一张也合法）。"
+            "只删 canvas_documents 里的这张画布，不删生图任务、图片资产或任何其他用户的数据；"
+            "别人的 canvas_id 一律 canvas_not_found。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "base_revision": {"type": "integer", "minimum": 0},
+                "confirm": {
+                    "type": "boolean",
+                    "enum": [True],
+                    "description": "必须为 true：表示已确认永久删除整张画布及其全部内容",
+                },
+            },
+            "required": ["canvas_id", "base_revision", "confirm"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "create_node",
         "description": "在画布中创建 text 或 image 节点。text 用 content 存文本；image 必须给本站 /images/ 的 image_url。",
         "inputSchema": {
@@ -537,6 +595,41 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "duplicate_node",
+        "description": (
+            "按 canvas_id + node_id + base_revision 复制一个非 group 节点：深拷贝 type、宽高与 metadata，"
+            "生成新的 node id，title 追加「（副本）」，position 偏移（默认 offset_x=offset_y=60，"
+            "各自范围 ±10000，结果坐标须在 ±1000000 内）。metadata.images 的每个图片项分配新 image id，"
+            "primaryImageId 映射到新 id（映射不到时回退到第一张新图；没有图片则移除该字段），"
+            "其余 metadata（prompt、appliedGenerationTaskIds、groupId 等）原样深拷贝："
+            "只复制引用不复制图片文件，原节点的 metadata 与 image id 不变。"
+            "不复制连线（原连线保持原样），不改变原节点。group 节点不支持复制（invalid_arguments）；"
+            "base_revision 必须等于当前 revision，过期返回 state_conflict 且不写入；成功 revision+1。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "node_id": {"type": "string"},
+                "base_revision": {"type": "integer", "minimum": 0},
+                "offset_x": {
+                    "type": "number",
+                    "minimum": -MAX_DUPLICATE_OFFSET,
+                    "maximum": MAX_DUPLICATE_OFFSET,
+                    "default": DUPLICATE_DEFAULT_OFFSET,
+                },
+                "offset_y": {
+                    "type": "number",
+                    "minimum": -MAX_DUPLICATE_OFFSET,
+                    "maximum": MAX_DUPLICATE_OFFSET,
+                    "default": DUPLICATE_DEFAULT_OFFSET,
+                },
+            },
+            "required": ["canvas_id", "node_id", "base_revision"],
+            "additionalProperties": False,
+        },
+    },
+    {
         "name": "connect_nodes",
         "description": "创建一条从 from_node_id 指向 to_node_id 的有向连线（相同连线已存在时幂等返回）。",
         "inputSchema": {
@@ -557,6 +650,27 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {"canvas_id": {"type": "string"}, "node_id": {"type": "string"}},
             "required": ["canvas_id", "node_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "delete_connection",
+        "description": (
+            "按 canvas_id + connection_id + base_revision 删除一条连线：只删这条 edge，不删两端节点、"
+            "不清 groupId、不改其它连线。base_revision 必须等于当前 revision，不一致返回 state_conflict "
+            "且不写入。连线不存在、属于别人的画布或不属于该画布统一返回 connection_not_found。"
+            "成功 revision+1，返回 {revision, canvas_id, connection_id, deleted, remaining_connections}。"
+            "成功后再用旧 base_revision 重试仍返回 state_conflict；重新 read_canvas 后同一 connection_id "
+            "返回 connection_not_found（已删除，不会二次删除）。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "canvas_id": {"type": "string"},
+                "connection_id": {"type": "string"},
+                "base_revision": {"type": "integer", "minimum": 0},
+            },
+            "required": ["canvas_id", "connection_id", "base_revision"],
             "additionalProperties": False,
         },
     },
@@ -766,10 +880,13 @@ _TOOL_ANNOTATIONS: dict[str, dict[str, bool]] = {
     "read_canvas": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "create_canvas": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "update_canvas": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "delete_canvas": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "create_node": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "update_node": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+    "duplicate_node": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
     "connect_nodes": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "delete_node": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "delete_connection": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "group_nodes": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
     "ungroup_nodes": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
     "upload_reference": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
@@ -951,6 +1068,31 @@ class UserCanvasMcpService:
         saved_revision = self._save(uid, state, revision)
         return {"revision": saved_revision, "canvas": canvas}
 
+    def delete_canvas(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Permanently remove one owner-scoped canvas document behind confirm + revision guards."""
+        _reject_unknown_args(args, {"canvas_id", "base_revision", "confirm"})
+        if args.get("confirm") is not True:
+            raise CanvasMcpError(
+                "delete_canvas 会永久删除整张画布及其全部节点、连线与视口：必须显式传入 confirm=true；"
+                "本次未删除任何画布。",
+                "confirmation_required",
+            )
+        base_revision = _base_revision_arg(args)
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        if base_revision != revision:
+            raise _state_conflict(base_revision, revision)
+        canvas_id = str(canvas.get("id") or "")
+        state["projects"] = [
+            item for item in state.get("projects") or [] if item is not canvas
+        ]
+        saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "deleted_canvas_id": canvas_id,
+            "remaining": len(state["projects"]),
+        }
+
     def create_node(self, uid: str, args: dict[str, Any], *, base_url: str = "") -> dict[str, Any]:
         allowed = {"canvas_id", "type", "title", "content", "prompt", "image_url", "x", "y", "width", "height"}
         _reject_unknown_args(args, allowed)
@@ -1063,6 +1205,100 @@ class UserCanvasMcpService:
         saved_revision = self._save(uid, state, revision)
         return {"revision": saved_revision, "canvas_id": str(canvas.get("id") or ""), "node": node}
 
+    def duplicate_node(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Deep-copy one non-group node with fresh node/image ids under a revision guard."""
+        allowed = {"canvas_id", "node_id", "base_revision", "offset_x", "offset_y"}
+        _reject_unknown_args(args, allowed)
+        base_revision = _base_revision_arg(args)
+        offset_x = _number(
+            args.get("offset_x"), "offset_x",
+            default=DUPLICATE_DEFAULT_OFFSET,
+            low=-MAX_DUPLICATE_OFFSET, high=MAX_DUPLICATE_OFFSET,
+        )
+        offset_y = _number(
+            args.get("offset_y"), "offset_y",
+            default=DUPLICATE_DEFAULT_OFFSET,
+            low=-MAX_DUPLICATE_OFFSET, high=MAX_DUPLICATE_OFFSET,
+        )
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        source = self._node(canvas, args.get("node_id"))
+        if base_revision != revision:
+            raise _state_conflict(base_revision, revision)
+        source_id = str(source.get("id") or "")
+        if str(source.get("type") or "") == "group":
+            raise CanvasMcpError(
+                "duplicate_node 不支持 group 节点：分组由成员 metadata.groupId 与包围盒共同决定；"
+                "请改为逐个复制组内成员后，再用 group_nodes 重新分组",
+                "invalid_arguments",
+            )
+        source_position = source.get("position") if isinstance(source.get("position"), dict) else {}
+        source_x, source_y = source_position.get("x"), source_position.get("y")
+        if not (_is_number(source_x) and _is_number(source_y)):
+            raise CanvasMcpError(
+                f"节点 {source_id} 的坐标数据异常，无法复制", "invalid_canvas_state", 409
+            )
+        new_x = float(source_x) + float(offset_x)
+        new_y = float(source_y) + float(offset_y)
+        if abs(new_x) > MAX_DUPLICATE_COORD or abs(new_y) > MAX_DUPLICATE_COORD:
+            raise CanvasMcpError(
+                "副本坐标超出范围（±1000000）；请减小 offset_x / offset_y", "invalid_arguments"
+            )
+        existing_ids = {
+            str(item.get("id") or "")
+            for item in canvas.get("nodes") or []
+            if isinstance(item, dict)
+        }
+        new_id = _new_id("node")
+        while new_id in existing_ids:
+            new_id = _new_id("node")
+        duplicate = copy.deepcopy(source)
+        duplicate["id"] = new_id
+        duplicate["title"] = _duplicate_title(source.get("title"))
+        position = duplicate.get("position")
+        if not isinstance(position, dict):
+            position = {}
+            duplicate["position"] = position
+        position["x"] = _compact_number(new_x)
+        position["y"] = _compact_number(new_y)
+        metadata = duplicate.get("metadata")
+        if not isinstance(metadata, dict):
+            metadata = {}
+            duplicate["metadata"] = metadata
+        image_id_map: dict[str, str] = {}
+        new_image_ids: list[str] = []
+        images = metadata.get("images")
+        if isinstance(images, list):
+            for image in images:
+                if not isinstance(image, dict):
+                    continue
+                new_image_id = _new_id("img")
+                old_image_id = image.get("id")
+                if isinstance(old_image_id, str) and old_image_id:
+                    image_id_map[old_image_id] = new_image_id
+                image["id"] = new_image_id
+                new_image_ids.append(new_image_id)
+        if "primaryImageId" in metadata:
+            old_primary = metadata.get("primaryImageId")
+            mapped_primary = image_id_map.get(old_primary) if isinstance(old_primary, str) else None
+            if mapped_primary:
+                metadata["primaryImageId"] = mapped_primary
+            elif new_image_ids:
+                metadata["primaryImageId"] = new_image_ids[0]
+            else:
+                metadata.pop("primaryImageId", None)
+        canvas["nodes"].append(duplicate)
+        canvas["updatedAt"] = _now_iso()
+        saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "canvas_id": str(canvas.get("id") or ""),
+            "source_node_id": source_id,
+            "new_node_id": new_id,
+            "node": duplicate,
+            "offset": {"x": offset_x, "y": offset_y},
+        }
+
     def connect_nodes(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
         _reject_unknown_args(args, {"canvas_id", "from_node_id", "to_node_id"})
         state, revision = self._load(uid)
@@ -1106,6 +1342,39 @@ class UserCanvasMcpService:
         canvas["updatedAt"] = _now_iso()
         saved_revision = self._save(uid, state, revision)
         return {"revision": saved_revision, "deleted_node_id": node_id, "removed_connections": before - len(canvas["connections"])}
+
+    def delete_connection(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Delete exactly one edge; never touches nodes, groups or other edges."""
+        _reject_unknown_args(args, {"canvas_id", "connection_id", "base_revision"})
+        base_revision = _base_revision_arg(args)
+        state, revision = self._load(uid)
+        canvas = self._canvas(state, args.get("canvas_id"))
+        connection_id = _text(
+            args.get("connection_id"), "connection_id", max_length=200, required=True
+        )
+        if base_revision != revision:
+            raise _state_conflict(base_revision, revision)
+        connections = canvas["connections"]
+        removed = next(
+            (
+                edge
+                for edge in connections
+                if isinstance(edge, dict) and str(edge.get("id") or "") == connection_id
+            ),
+            None,
+        )
+        if removed is None:
+            raise CanvasMcpError(f"未找到连线：{connection_id}", "connection_not_found", 404)
+        canvas["connections"] = [edge for edge in connections if edge is not removed]
+        canvas["updatedAt"] = _now_iso()
+        saved_revision = self._save(uid, state, revision)
+        return {
+            "revision": saved_revision,
+            "canvas_id": str(canvas.get("id") or ""),
+            "connection_id": connection_id,
+            "deleted": True,
+            "remaining_connections": len(canvas["connections"]),
+        }
 
     def group_nodes(self, uid: str, args: dict[str, Any]) -> dict[str, Any]:
         _reject_unknown_args(args, {"canvas_id", "node_ids", "title"})
@@ -1820,14 +2089,20 @@ class UserCanvasMcpService:
             return self.create_canvas(uid, args)
         if name == "update_canvas":
             return self.update_canvas(uid, args)
+        if name == "delete_canvas":
+            return self.delete_canvas(uid, args)
         if name == "create_node":
             return self.create_node(uid, args, base_url=base_url)
         if name == "update_node":
             return self.update_node(uid, args, base_url=base_url)
+        if name == "duplicate_node":
+            return self.duplicate_node(uid, args)
         if name == "connect_nodes":
             return self.connect_nodes(uid, args)
         if name == "delete_node":
             return self.delete_node(uid, args)
+        if name == "delete_connection":
+            return self.delete_connection(uid, args)
         if name == "group_nodes":
             return self.group_nodes(uid, args)
         if name == "ungroup_nodes":

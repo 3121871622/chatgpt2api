@@ -552,3 +552,60 @@ def test_client_request_id_persists_across_service_instances_and_isolates_owner(
     assert other_task["id"] != task["id"]
     assert fresh.list_tasks(ctx.user["id"])["total"] == 1
     assert fresh.list_tasks(other["id"])["total"] == 1
+
+
+def test_client_request_id_binds_to_inflight_task_and_survives_terminal(
+    tmp_path, monkeypatch
+):
+    ctx = _setup(tmp_path, monkeypatch, max_workers=2)
+    client = _client(ctx)
+    started = threading.Event()
+    release = threading.Event()
+
+    def handler(payload):
+        started.set()
+        assert release.wait(5)
+        return _good_result("/images/tasks/alias-bound.png")
+
+    _set_handler(monkeypatch, handler)
+    base = {
+        "model": "gpt-image-2", "prompt": "在途别名绑定", "n": 1,
+        "size": None, "quality": "auto", "base_url": "",
+    }
+    first, created = ctx.tasks.create_task(ctx.user["id"], base)
+    assert created is True
+    assert started.wait(5)
+    # No-id in-flight task: the id coalesces and is recorded as an alias.
+    merged, merged_created = ctx.tasks.create_task(
+        ctx.user["id"], dict(base, client_request_id="alias_req_0001")
+    )
+    assert merged_created is False
+    assert merged["id"] == first["id"]
+    with ctx.tasks._session() as db:
+        row = db.get(CreativeTaskModel, first["id"])
+        stored = json.loads(row.request_json)
+        assert stored["client_request_ids"] == ["alias_req_0001"]
+        assert "client_request_id" not in stored
+
+    release.set()
+    assert _wait_for_task(client, first["id"])["status"] == "succeeded"
+    assert len(ctx.billing.billing_records(ctx.user["id"])) == 1
+
+    fresh = CreativeTaskService(max_workers=1)
+    _SERVICES.append(fresh)
+    assert fresh.get_task_by_client_request_id(
+        ctx.user["id"], "alias_req_0001"
+    )["id"] == first["id"]
+    # create_task's own alias fallback (not just the MCP-side lookup) returns
+    # the original task after the terminal state.
+    replay, replay_created = fresh.create_task(
+        ctx.user["id"], dict(base, client_request_id="alias_req_0001")
+    )
+    assert replay_created is False
+    assert replay["id"] == first["id"]
+    assert fresh.list_tasks(ctx.user["id"])["total"] == 1
+    assert len(ctx.billing.billing_records(ctx.user["id"])) == 1
+    # LIKE wildcards in a non-matching id never resolve to the alias row.
+    assert fresh.get_task_by_client_request_id(
+        ctx.user["id"], "aliasXreqX0001"
+    ) is None

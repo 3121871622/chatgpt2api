@@ -158,12 +158,15 @@ def _tool_audit(
 ) -> None:
     canvas_id = str(args.get("canvas_id") or "")[:160]
     node_id = str(args.get("node_id") or "")[:160]
+    connection_id = str(args.get("connection_id") or "")[:160]
     task_id = str(task_id or args.get("task_id") or "")[:160]
     detail: dict[str, Any] = {"tool": tool_name[:80], "ok": bool(ok)}
     if canvas_id:
         detail["canvas_id"] = canvas_id
     if node_id:
         detail["node_id"] = node_id
+    if connection_id:
+        detail["connection_id"] = connection_id
     if task_id:
         detail["task_id"] = task_id
     if error:
@@ -222,11 +225,18 @@ async def _handle_message(
             "capabilities": {"tools": {"listChanged": False}},
             "serverInfo": {"name": "qingmeng-canvas", "version": str(getattr(config, "app_version", "") or "")},
             "instructions": (
-                "This server exposes 17 owner-scoped tools. "
+                "This server exposes 20 owner-scoped tools. "
                 "Read the user's infinite canvas with list_canvases/read_canvas. "
                 "Write through create_canvas/update_canvas/create_node/update_node/connect_nodes/"
                 "delete_node/group_nodes/ungroup_nodes; upload_reference stores local image bytes. "
-                "update_canvas and apply_generation_result require base_revision from read_canvas; on state_conflict, "
+                "duplicate_node deep-copies one non-group node with a new node id, fresh image ids and a "
+                "（副本） title (default +60/+60 position offset; connections are not copied; group nodes are "
+                "rejected). delete_connection removes exactly one edge without touching its nodes; an unknown "
+                "or already-deleted edge returns connection_not_found. delete_canvas permanently deletes one "
+                "canvas and requires confirm=true plus base_revision; a missing/false confirm returns "
+                "confirmation_required and writes nothing. "
+                "update_canvas, apply_generation_result, duplicate_node, delete_connection and delete_canvas "
+                "require base_revision from read_canvas; on state_conflict, "
                 "re-read and retry rather than reusing stale ids/revisions. "
                 "group_nodes follows the browser group geometry and sets child metadata.groupId; "
                 "ungroup_nodes clears those references. "
