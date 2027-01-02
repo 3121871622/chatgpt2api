@@ -54,6 +54,7 @@ from services.log_service import (
 from services.storage.base import (
     StorageBackend,
     StorageMutation,
+    StorageMutationResult,
     StorageRevisionConflictError,
 )
 from utils.diagnostics import diagnostic_excerpt, sanitize_diagnostic_text
@@ -482,6 +483,21 @@ class AccountService:
             # pool read).  Fair hand-off bounds a waiter to the holders queued
             # ahead of it instead of starving it.
             fair=True,
+        )
+        # Serializes account WRITERS (the in-memory mutation plus its storage
+        # write).  Readers never take this gate.  A writer acquires the gate
+        # first, then the account lock, mutates the in-memory view, and may
+        # drop the account lock while the database round-trip runs (see
+        # ``_mutate_accounts_storage``): no other writer can mutate the view
+        # meanwhile, so the persistence/diff invariants are unchanged, while
+        # get_account()/list/selection no longer queue behind DB latency.
+        # Lock order is write gate -> account lock -> image slot lock.
+        # FIFO like the account lock: a burst of image completions must not
+        # let a late writer barge ahead of one already queued for its save.
+        self._write_gate = _FairReentrantLock(
+            "account-write",
+            slow_seconds=1.0,
+            on_slow=self._on_account_write_gate_slow,
         )
         self._oauth_refresh_flights_lock = Lock()
         self._oauth_refresh_flights: dict[_CredentialGeneration, Future[str]] = {}
@@ -1164,7 +1180,7 @@ class AccountService:
             # Only the short publish section holds the account lock (and then
             # the image lock inside it): validate revision -> swap references ->
             # migrate leases/aliases -> notify.
-            with self._lock:
+            with self._write_gate, self._lock:
                 if (
                     self._accounts_revision != expected_revision
                     or self._store_version != expected_store_version
@@ -1195,6 +1211,42 @@ class AccountService:
                 if token not in baseline or baseline[token] != account
             ),
             delete_keys=tuple(token for token in baseline if token not in desired),
+            expected_revision=revision,
+        )
+
+    @staticmethod
+    def _account_mutation_for_tokens(
+        baseline: dict[str, dict],
+        desired: dict[str, dict],
+        revision: str,
+        tokens: Iterable[str],
+    ) -> StorageMutation:
+        """Diff only the rows a caller knows it changed (O(changed rows)).
+
+        ``_apply_image_result`` and other single-account runtime writers used
+        the whole-pool diff, which compares every account in the pool under
+        the global account lock (measured ~10 ms at 8.5k accounts) for one
+        changed row.  Rows not named here stay pending for the next full save,
+        the same contract as ``_save_account_row_locked``.
+        """
+        selected = {
+            str(token or "").strip()
+            for token in tokens
+            if str(token or "").strip()
+        }
+        upserts: list[dict] = []
+        delete_keys: list[str] = []
+        for token in selected:
+            if token not in desired:
+                if token in baseline:
+                    delete_keys.append(token)
+                continue
+            account = desired[token]
+            if token not in baseline or baseline[token] != account:
+                upserts.append(deepcopy(account))
+        return StorageMutation(
+            upserts=tuple(upserts),
+            delete_keys=tuple(delete_keys),
             expected_revision=revision,
         )
 
@@ -1460,24 +1512,69 @@ class AccountService:
                 preserve_index=True,
             )
 
+    def _mutate_accounts_storage(
+        self,
+        mutation: StorageMutation,
+        *,
+        release_lock: bool,
+    ) -> StorageMutationResult:
+        """Run one account storage mutation under the write gate.
+
+        Callers hold ``_write_gate`` and ``_lock``.  With ``release_lock`` the
+        account lock is dropped for the duration of the database round-trip:
+        the gate still excludes every other account writer, so the in-memory
+        view cannot change while the row snapshot is being persisted, but
+        readers (get_account / list / image selection) and other writers
+        waiting on the gate no longer queue behind PostgreSQL latency.
+        """
+        if not release_lock:
+            return self.storage.mutate_accounts(mutation)
+        if not self._write_gate._is_owned():
+            # Every writer must acquire the gate before the account lock; a
+            # future save path that forgets it would let another writer mutate
+            # the in-memory row while this snapshot is in flight.
+            raise RuntimeError(
+                "account write gate must be held before releasing the account lock"
+            )
+        self._lock.release()
+        try:
+            return self.storage.mutate_accounts(mutation)
+        finally:
+            self._lock.acquire()
+
     def _save_accounts(
         self,
         *,
         expected_credential_generation: _CredentialGeneration | None = None,
         conflict_existing_tokens: set[str] | None = None,
+        release_lock: bool = False,
+        tokens: Iterable[str] | None = None,
     ) -> bool:
         last_conflict: StorageRevisionConflictError | None = None
+        if tokens is not None:
+            tokens = tuple(tokens)
         for attempt in range(self._STORAGE_MUTATION_MAX_ATTEMPTS):
-            mutation = self._account_mutation(
-                self._persisted_accounts,
-                self._accounts,
-                self._accounts_revision,
-            )
+            if tokens is None:
+                mutation = self._account_mutation(
+                    self._persisted_accounts,
+                    self._accounts,
+                    self._accounts_revision,
+                )
+            else:
+                mutation = self._account_mutation_for_tokens(
+                    self._persisted_accounts,
+                    self._accounts,
+                    self._accounts_revision,
+                    tokens,
+                )
             if not mutation.upserts and not mutation.delete_keys:
                 self._prune_token_aliases_locked()
                 return True
             try:
-                result = self.storage.mutate_accounts(mutation)
+                result = self._mutate_accounts_storage(
+                    mutation,
+                    release_lock=release_lock,
+                )
             except StorageRevisionConflictError as exc:
                 last_conflict = exc
                 if attempt + 1 >= self._STORAGE_MUTATION_MAX_ATTEMPTS:
@@ -1634,12 +1731,22 @@ class AccountService:
             return True
         return False
 
-    def _save_account_row_locked(self, access_token: str) -> bool:
+    def _save_account_row_locked(
+        self,
+        access_token: str,
+        *,
+        release_lock: bool = True,
+    ) -> bool:
         """Persist one account row without diffing the whole pool.
 
         ``mark_text_used`` runs on every chat request; going through the full
         ``_save_accounts`` diff means comparing every account in the pool.  A
         single-row mutation keeps that path O(1) for large pools.
+
+        Runtime-stat callers (image cooldowns, last-used timestamps) release
+        the account lock around the storage round-trip while the write gate
+        still excludes every other writer, so readers are not queued behind
+        PostgreSQL latency.  Credential/backfill callers pass ``False``.
         """
         for attempt in range(self._STORAGE_MUTATION_MAX_ATTEMPTS):
             account = self._accounts.get(access_token)
@@ -1651,7 +1758,10 @@ class AccountService:
                 expected_revision=self._accounts_revision,
             )
             try:
-                result = self.storage.mutate_accounts(mutation)
+                result = self._mutate_accounts_storage(
+                    mutation,
+                    release_lock=release_lock,
+                )
             except StorageRevisionConflictError:
                 if attempt + 1 >= self._STORAGE_MUTATION_MAX_ATTEMPTS:
                     self._restore_accounts_after_save_error()
@@ -2264,7 +2374,7 @@ class AccountService:
         terminal: bool = False,
     ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        with self._write_gate, self._lock:
             resolved = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(resolved)
             if current is None:
@@ -2519,7 +2629,7 @@ class AccountService:
         )
         # Account mutation + image lease migration are one critical section;
         # lock order is account lock -> image slot lock.
-        with self._lock, self._image_slot_condition:
+        with self._write_gate, self._lock, self._image_slot_condition:
             old_token = self._resolve_access_token_locked(old_access_token)
             current = self._accounts.get(old_token)
             if current is None:
@@ -3603,6 +3713,10 @@ class AccountService:
         """Log slow image-slot lock waits/holds under a distinct event name."""
         logger.warning({"event": "image_slot_lock_slow", **event})
 
+    def _on_account_write_gate_slow(self, event: dict) -> None:
+        """Log writer serialization (DB round-trips) separately from readers."""
+        logger.warning({"event": "account_write_gate_slow", **event})
+
     def _notify_image_slot_waiters(self) -> None:
         """Wake image slot waiters; safe while holding or not holding the image lock."""
         with self._image_slot_condition:
@@ -4385,7 +4499,7 @@ class AccountService:
     def mark_text_used(self, access_token: str) -> None:
         if not access_token:
             return
-        with self._lock:
+        with self._write_gate, self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -4396,6 +4510,8 @@ class AccountService:
             if account is None:
                 return
             self._accounts[access_token] = account
+            # Runtime timestamp only: keep the in-memory state committed and
+            # let readers proceed while the row write is in flight.
             self._save_account_row_locked(access_token)
 
     def remove_invalid_token(
@@ -5267,7 +5383,7 @@ class AccountService:
         """Temporarily cool down an account after a very slow image stream."""
         if int(stream_ms or 0) < threshold_ms:
             return False
-        with self._lock:
+        with self._write_gate, self._lock:
             account = self._accounts.get(str(token or ""))
             if account is None:
                 return False
@@ -5327,7 +5443,7 @@ class AccountService:
         normalized = str(failure_code or "")
         if normalized not in {"no_image_generated", "image_quota_exhausted"}:
             return False
-        with self._lock:
+        with self._write_gate, self._lock:
             account = self._accounts.get(str(token or ""))
             if account is None:
                 return False
@@ -5783,7 +5899,7 @@ class AccountService:
         credentials that are already present.
         """
         updated = 0
-        with self._lock:
+        with self._write_gate, self._lock:
             for payload in payloads or []:
                 if not isinstance(payload, dict):
                     continue
@@ -5810,7 +5926,8 @@ class AccountService:
                     continue
                 self._accounts[token] = account
                 try:
-                    self._save_account_row_locked(token)
+                    # Credential backfill: keep "visible == durable" ordering.
+                    self._save_account_row_locked(token, release_lock=False)
                     updated += 1
                 except Exception:
                     continue
@@ -5913,7 +6030,7 @@ class AccountService:
                 "可能粘贴了多余内容，请检查后重试"
             )
 
-        with self._lock:
+        with self._write_gate, self._lock:
             added = 0
             # Existing rows whose stored record actually changed because of this
             # import (new refresh_token / metadata).  These were counted as
@@ -6097,7 +6214,7 @@ class AccountService:
             len(requested_tokens),
         )
         deferred_gateway_leases: list[str] = []
-        with self._lock:
+        with self._write_gate, self._lock:
             target_tokens: list[str] = []
             candidate_ids: list[str] = []
             missing_tokens: list[str] = []
@@ -6247,7 +6364,7 @@ class AccountService:
             len(requested_tokens),
         )
 
-        with self._lock:
+        with self._write_gate, self._lock:
             requested: list[tuple[str, str]] = []
             missing_tokens: list[str] = []
             auto_remove_events: list[tuple[str, str]] = []
@@ -6394,7 +6511,7 @@ class AccountService:
         expected_remote_check_marker: _RemoteCheckMarker | None = None,
         preserve_disabled: bool = False,
     ) -> dict | None:
-        with self._lock:
+        with self._write_gate, self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -6538,6 +6655,12 @@ class AccountService:
                 self._accounts[next_access_token] = account
                 saved = self._save_accounts(
                     expected_credential_generation=expected_generation,
+                    # Non-rotation, non-credential updates (remote-check
+                    # results, timestamps, memory state) may let readers run
+                    # during the DB round-trip.  Credential changes keep the
+                    # stronger "visible == durable" ordering.
+                    release_lock=not refresh_token_changed,
+                    tokens=(next_access_token,),
                 )
                 if not saved:
                     return None
@@ -6597,7 +6720,7 @@ class AccountService:
         expected_remote_check_marker: _RemoteCheckMarker | None = None,
     ) -> bool:
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        with self._write_gate, self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -6643,6 +6766,8 @@ class AccountService:
                 self._accounts[access_token] = account
                 saved = self._save_accounts(
                     expected_credential_generation=expected_generation,
+                    release_lock=True,
+                    tokens=(access_token,),
                 )
                 if not saved:
                     return False
@@ -6670,7 +6795,7 @@ class AccountService:
     ) -> bool:
         _ = quiet
         now = datetime.now(timezone.utc)
-        with self._lock:
+        with self._write_gate, self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -6839,7 +6964,7 @@ class AccountService:
         if not access_token:
             return False
         now = datetime.now(timezone.utc).isoformat()
-        with self._lock:
+        with self._write_gate, self._lock:
             access_token = self._resolve_access_token_locked(access_token)
             current = self._accounts.get(access_token)
             if current is None:
@@ -6868,6 +6993,8 @@ class AccountService:
             self._accounts[access_token] = account
             saved = self._save_accounts(
                 expected_credential_generation=expected_generation,
+                release_lock=True,
+                tokens=(access_token,),
             )
             if not saved:
                 return False
@@ -7306,98 +7433,118 @@ class AccountService:
         now = datetime.now(timezone.utc)
         should_verify_after_failure = False
         consumed_quota = success if quota_consumed is None else bool(quota_consumed)
-        # Account stats + image slot release are one transaction; lock order is
-        # account lock -> image slot lock.
-        with self._lock, self._image_slot_condition:
-            access_token = self._resolve_access_token_locked(access_token)
-            gateway_lease_token, had_local_slot = self._release_image_slot_locked(
-                access_token,
-                lookup_tokens=(original_access_token,),
-            )
-            release_info["lease"] = gateway_lease_token
-            if had_local_slot and not gateway_lease_token:
-                # Local/bypass slot with no gateway mapping: keep the existing
-                # best-effort fallback to the resolved token.
-                release_info["fallback"] = access_token
-            try:
-                current = self._accounts.get(access_token)
-                if current is None:
-                    return None
-                expected_generation = None
-                if expected_access_token is not None and expected_refresh_token is not None:
-                    expected_generation = (
-                        str(expected_access_token or "").strip(),
-                        str(expected_refresh_token or "").strip(),
-                        str(expected_last_token_refresh_at or "").strip(),
+        result: dict | None = None
+        # Account stats + image slot release are one transaction; lock order
+        # is write gate -> account lock -> image slot lock.
+        #
+        # 2027-01-02 production burst (max_wait 6,752ms, every slow_hold in
+        # _apply_image_result): this function used to keep BOTH locks across
+        # _save_accounts()'s whole-pool diff + PostgreSQL round-trip.  Every
+        # completion then held the account lock (and the image lock) while
+        # waiting on the database, and the next _apply_image_result queued on
+        # the account lock and then on the image lock.  The in-memory
+        # transaction (slot release + stats + selection-index update) still
+        # happens atomically under both locks; only the persistence
+        # round-trip moved out of the image lock and out of the account lock
+        # (the write gate keeps all account writers serialized, so no other
+        # writer can mutate the row snapshot while it is being saved).
+        with self._write_gate, self._lock:
+            with self._image_slot_condition:
+                try:
+                    access_token = self._resolve_access_token_locked(access_token)
+                    gateway_lease_token, had_local_slot = self._release_image_slot_locked(
+                        access_token,
+                        lookup_tokens=(original_access_token,),
                     )
-                    if (
-                        self._credential_generation(access_token, current)
-                        != expected_generation
-                    ):
+                    release_info["lease"] = gateway_lease_token
+                    if had_local_slot and not gateway_lease_token:
+                        # Local/bypass slot with no gateway mapping: keep the existing
+                        # best-effort fallback to the resolved token.
+                        release_info["fallback"] = access_token
+                    current = self._accounts.get(access_token)
+                    if current is None:
                         return None
-                next_item = dict(current)
-                next_item["last_used_at"] = now.isoformat()
-                image_quota_unknown = bool(next_item.get("image_quota_unknown"))
-                if success:
-                    next_item["success"] = int(next_item.get("success") or 0) + 1
-                if consumed_quota:
-                    if not image_quota_unknown:
-                        current_quota = max(0, int(next_item.get("quota") or 0))
-                        next_item["quota"] = max(0, current_quota - 1)
-                        if current_quota <= 1:
-                            # 本地扣减到 0 只能说明“展示值需要远程刷新”，不能直接证明账号已限流。
-                            # 下一次调度会进入远程预检，由 get_user_info 的结果决定是否写入“限流”。
+                    expected_generation = None
+                    if expected_access_token is not None and expected_refresh_token is not None:
+                        expected_generation = (
+                            str(expected_access_token or "").strip(),
+                            str(expected_refresh_token or "").strip(),
+                            str(expected_last_token_refresh_at or "").strip(),
+                        )
+                        if (
+                            self._credential_generation(access_token, current)
+                            != expected_generation
+                        ):
+                            return None
+                    next_item = dict(current)
+                    next_item["last_used_at"] = now.isoformat()
+                    image_quota_unknown = bool(next_item.get("image_quota_unknown"))
+                    if success:
+                        next_item["success"] = int(next_item.get("success") or 0) + 1
+                    if consumed_quota:
+                        if not image_quota_unknown:
+                            current_quota = max(0, int(next_item.get("quota") or 0))
+                            next_item["quota"] = max(0, current_quota - 1)
+                            if current_quota <= 1:
+                                # 本地扣减到 0 只能说明“展示值需要远程刷新”，不能直接证明账号已限流。
+                                # 下一次调度会进入远程预检，由 get_user_info 的结果决定是否写入“限流”。
+                                next_item["image_quota_unknown"] = True
+                                next_item["last_quota_estimated_empty_at"] = now.isoformat()
+                        if next_item.get("status") == "限流":
+                            # 上游已经消耗图片额度，说明远程额度已恢复。
+                            next_item["status"] = "正常"
                             next_item["image_quota_unknown"] = True
-                            next_item["last_quota_estimated_empty_at"] = now.isoformat()
-                    if next_item.get("status") == "限流":
-                        # 上游已经消耗图片额度，说明远程额度已恢复。
-                        next_item["status"] = "正常"
-                        next_item["image_quota_unknown"] = True
-                        next_item["restore_at"] = None
-                if not success and failure is not None and failure.verify_account:
-                    next_item["fail"] = int(next_item.get("fail") or 0) + 1
-                    self._mark_remote_check_pending(
+                            next_item["restore_at"] = None
+                    if not success and failure is not None and failure.verify_account:
+                        next_item["fail"] = int(next_item.get("fail") or 0) + 1
+                        self._mark_remote_check_pending(
+                            next_item,
+                            "image_failure",
+                            now.isoformat(),
+                            scope="image",
+                        )
+                        should_verify_after_failure = True
+                    failure_code = str(getattr(failure, "code", "") or "")
+                    record_image_health(
                         next_item,
-                        "image_failure",
-                        now.isoformat(),
-                        scope="image",
+                        success=success,
+                        failure_code=failure_code,
+                        capabilities=capabilities,
+                        duration_ms=duration_ms,
                     )
-                    should_verify_after_failure = True
-                failure_code = str(getattr(failure, "code", "") or "")
-                record_image_health(
-                    next_item,
-                    success=success,
-                    failure_code=failure_code,
-                    capabilities=capabilities,
-                    duration_ms=duration_ms,
-                )
-                record_egress_result(
-                    next_item,
-                    success=success,
-                    failure_code=failure_code,
-                )
-                if success:
-                    upstream_circuit.record(True)
-                elif failure_code in UPSTREAM_FAILURE_CODES:
-                    upstream_circuit.record(False)
-                account = self._normalize_account(next_item)
-                if account is None:
-                    return None
-                self._accounts[access_token] = account
-                saved = self._save_accounts(
-                    expected_credential_generation=expected_generation,
-                )
-                if not saved:
-                    should_verify_after_failure = False
-                    return None
-                access_token = self._resolve_access_token_locked(access_token)
-                persisted = self._accounts.get(access_token)
-                if persisted is None:
-                    should_verify_after_failure = False
-                    return None
-                result = dict(persisted)
-            finally:
-                self._image_slot_condition.notify_all()
+                    record_egress_result(
+                        next_item,
+                        success=success,
+                        failure_code=failure_code,
+                    )
+                    if success:
+                        upstream_circuit.record(True)
+                    elif failure_code in UPSTREAM_FAILURE_CODES:
+                        upstream_circuit.record(False)
+                    account = self._normalize_account(next_item)
+                    if account is None:
+                        return None
+                    self._accounts[access_token] = account
+                finally:
+                    self._image_slot_condition.notify_all()
+            # Image lock is free again: selections can use the released
+            # slot and already see the stats above.  Persisting the row
+            # keeps the account lock only until _save_accounts drops it
+            # around the DB round-trip (see _mutate_accounts_storage).
+            saved = self._save_accounts(
+                expected_credential_generation=expected_generation,
+                release_lock=True,
+                tokens=(access_token,),
+            )
+            if not saved:
+                should_verify_after_failure = False
+                return None
+            access_token = self._resolve_access_token_locked(access_token)
+            persisted = self._accounts.get(access_token)
+            if persisted is None:
+                should_verify_after_failure = False
+                return None
+            result = dict(persisted)
         if should_verify_after_failure:
             scheduled = self._schedule_account_refresh_after_image_failure(
                 access_token,

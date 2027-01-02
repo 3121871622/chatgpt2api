@@ -472,6 +472,12 @@ def test_openai_image_edit_mask_capability_missing_keeps_permissive_default(
     monkeypatch.setattr(
         model_profile_service, "get_detail", get_detail_without_capabilities
     )
+    # QA257: the catalog now resolves effective capabilities through the batch
+    # map.  Return no metadata from there too so the portal gate exercises its
+    # shared-helper fallback; missing capabilities must still stay permissive.
+    monkeypatch.setattr(
+        model_profile_service, "get_capabilities_map", lambda models: {}
+    )
     response = client.post(
         "/api/user/workshop/edit",
         data={"model": "seedream-5.5", "prompt": "把背景改成海边", "n": "1", "quality": "auto"},

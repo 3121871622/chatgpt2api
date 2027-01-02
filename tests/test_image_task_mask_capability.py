@@ -268,3 +268,30 @@ def test_image_task_edit_mask_gate_is_identity_independent(env):
     assert allowed.status_code == 200, allowed.text
     assert len(env.service.submitted) == 1
     assert env.service.submitted[0]["identity"]["role"] == "admin"
+
+
+def test_image_task_edit_alias_mask_lookup_runs_once_per_request(env):
+    # QA257 P2-4: raw + plan-prefixed base candidates resolve in one lookup
+    # instead of one get_capabilities_case_insensitive call per candidate.
+    model_profile_service.save_profile(
+        "codex-gpt-image-2", {"capabilities": {"supports_mask": False}}
+    )
+    calls: list[str] = []
+    real_single = model_profile_service.get_capabilities_case_insensitive
+
+    def spy_single(model):
+        calls.append(str(model))
+        return real_single(model)
+
+    env.monkeypatch.setattr(
+        model_profile_service, "get_capabilities_case_insensitive", spy_single
+    )
+    response = _post_edit(env, model="PLUS-CODEX-GPT-IMAGE-2", with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert calls == ["PLUS-CODEX-GPT-IMAGE-2"]
+    assert env.events["logged_call_calls"] == 0
+    assert env.events["filter_calls"] == 0
+    assert env.service.reserve_calls == 0
+    assert env.service.submitted == []

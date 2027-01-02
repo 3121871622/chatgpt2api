@@ -98,6 +98,19 @@
           >AI 文本</button>
           <button v-if="canGroupSelection" type="button" class="up-btn up-btn--sm" title="打组 (Ctrl+G)" @click="groupSelected">分组</button>
           <button v-if="selectedGroups.length" type="button" class="up-btn up-btn--sm" title="解组 (Ctrl+Shift+G)" @click="ungroupSelected">解组</button>
+          <span class="up-cwork__arrangeentry" :title="arrangeTriggerTitle">
+            <button
+              ref="arrangeButtonRef"
+              type="button"
+              class="up-btn up-btn--sm up-cwork__arrange-trigger"
+              :disabled="!canAlignSelection"
+              :title="arrangeTriggerTitle"
+              :aria-label="arrangeTriggerAriaLabel"
+              :aria-expanded="arrangeOpen"
+              aria-controls="canvas-arrange-panel"
+              @click="toggleArrangePanel"
+            >对齐 <span aria-hidden="true">▾</span></button>
+          </span>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" @click="openSelectedExpand">扩图</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" title="本地 2×/4× 超分，不扣费" @click="openSelectedUpscale">超分</button>
           <button v-if="selectedImageUrl" type="button" class="up-btn up-btn--sm" :disabled="cutoutOpening" title="本地纯色背景抠图，不扣费" @click="openSelectedCutout">{{ cutoutOpening ? '打开中…' : '抠图' }}</button>
@@ -530,6 +543,52 @@
       <p>没有找到这张画布。</p>
       <RouterLink :to="{ name: 'canvas-library' }" class="up-btn">返回画布库</RouterLink>
     </div>
+    <Teleport to="body">
+      <div
+        v-if="arrangeOpen"
+        id="canvas-arrange-panel"
+        ref="arrangePanelRef"
+        class="up-cwork__arrange"
+        role="group"
+        aria-label="对齐与等距分布"
+        :style="{ left: `${arrangePanelPosition.left}px`, top: `${arrangePanelPosition.top}px` }"
+        @pointerdown.stop
+        @keydown="onArrangePanelKeydown"
+        @focusout="onArrangeFocusOut"
+      >
+        <div class="up-cwork__arrangehead">
+          <strong>对齐</strong>
+          <small>至少 2 个顶层节点</small>
+        </div>
+        <div class="up-cwork__arrangegrid is-align" role="group" aria-label="对齐方式">
+          <span v-for="option in ALIGN_OPTIONS" :key="option.mode" class="up-cwork__arrangecell" :title="alignActionTitle(option)">
+            <button
+              type="button"
+              class="up-cwork__arrangeitem"
+              :disabled="!canAlignSelection"
+              :title="alignActionTitle(option)"
+              @click="applySelectionAlign(option.mode)"
+            >{{ option.label }}</button>
+          </span>
+        </div>
+        <div class="up-cwork__arrangehead">
+          <strong>等距分布</strong>
+          <small>至少 3 个，首尾不动</small>
+        </div>
+        <div class="up-cwork__arrangegrid is-distribute" role="group" aria-label="等距分布方式">
+          <span v-for="option in DISTRIBUTE_OPTIONS" :key="option.axis" class="up-cwork__arrangecell" :title="distributeActionTitle(option)">
+            <button
+              type="button"
+              class="up-cwork__arrangeitem"
+              :disabled="!canDistributeSelection"
+              :title="distributeActionTitle(option)"
+              @click="applySelectionDistribute(option.axis)"
+            >{{ option.label }}</button>
+          </span>
+        </div>
+        <p class="up-cwork__arrangehint">分组随组移动，组内相对位置、连线与内容不变；仅改选中节点坐标，可撤销。</p>
+      </div>
+    </Teleport>
     <AppDialog :open="shortcutsOpen" title="画布快捷键" eyebrow="CANVAS SHORTCUTS" width="580px" @close="shortcutsOpen = false">
       <div class="up-cwork__shortcuts">
         <p>画布获得焦点时生效；在输入框/文本域内不会触发。拖动节点时按住 <kbd>Alt</kbd> 可临时关闭吸附。</p>
@@ -680,7 +739,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
-import { toastError, toastSuccess } from '../toast'
+import { toastError, toastInfo, toastSuccess } from '../toast'
 import AppDialog from '../components/AppDialog.vue'
 import CanvasAngleDialog from '../components/canvas/CanvasAngleDialog.vue'
 import CanvasCompareDialog from '../components/canvas/CanvasCompareDialog.vue'
@@ -729,6 +788,8 @@ import type { CanvasSliceResult } from '../canvas/slice'
 import { applyAngleResultToNode, angleSourceProblem } from '../canvas/angle'
 import type { CanvasAngleResult } from '../canvas/angle'
 import { selectCanvasCompare } from '../canvas/compareImages'
+import { CANVAS_ALIGN_MIN_NODES, CANVAS_DISTRIBUTE_MIN_NODES, alignNodes, arrangeableNodeIds, distributeNodes } from '../canvas/arrange'
+import type { CanvasAlignMode, CanvasArrangePlan, CanvasDistributeAxis } from '../canvas/arrange'
 import { buildMaskCompositeAudit } from '../canvas/maskComposite'
 import type { CanvasMaskCompositeAudit } from '../canvas/maskComposite'
 import { compositeMaskedResults } from '../canvas/maskCompositeClient'
@@ -843,6 +904,10 @@ const mcpGuideOpen = ref(false)
 const mcpCopied = ref('')
 const snapGuides = ref<Array<{ axis: 'x' | 'y'; value: number }>>([])
 const contextMenu = ref<{ nodeId: string; x: number; y: number } | null>(null)
+const arrangeOpen = ref(false)
+const arrangeButtonRef = ref<HTMLButtonElement | null>(null)
+const arrangePanelRef = ref<HTMLDivElement | null>(null)
+const arrangePanelPosition = ref({ left: 8, top: 8 })
 let minimapPointerId: number | null = null
 let minimapGrab: { x: number; y: number } | null = null
 const mcpEndpoint = computed(() => `${window.location.origin}/api/user/canvas/mcp`)
@@ -1001,6 +1066,15 @@ const contextNode = computed(() => contextMenu.value
   : null)
 const canGroupSelection = computed(() =>
   selectedNodes.value.length >= 2 && selectedNodes.value.every((node) => node.type !== 'group'))
+const arrangeableCount = computed(() => arrangeableNodeIds(doc.value?.nodes || [], selectedIds.value).length)
+const canAlignSelection = computed(() => arrangeableCount.value >= CANVAS_ALIGN_MIN_NODES)
+const canDistributeSelection = computed(() => arrangeableCount.value >= CANVAS_DISTRIBUTE_MIN_NODES)
+const arrangeTriggerTitle = computed(() => {
+  if (canDistributeSelection.value) return '对齐或等距分布选中的顶层节点（分组随组移动，可撤销）'
+  if (canAlignSelection.value) return '对齐选中的 2 个顶层节点（再选 1 个顶层节点可等距分布；可撤销）'
+  return '至少选中 2 个顶层节点后可对齐；分组内的子节点随组移动，不单独参与对齐'
+})
+const arrangeTriggerAriaLabel = computed(() => `对齐与等距分布，可调整 ${arrangeableCount.value} 个顶层节点`)
 const selectedImageUrl = computed(() => selectedActionNode.value ? primaryImage(selectedActionNode.value) : '')
 const selectedImageDownloadName = computed(() => {
   const node = selectedActionNode.value
@@ -2327,6 +2401,151 @@ function selectEdge(edge: { id: string }): void {
   selectedIds.value = []
   selectedEdgeId.value = selectedEdgeId.value === edge.id ? '' : edge.id
 }
+const ALIGN_OPTIONS: ReadonlyArray<{ mode: CanvasAlignMode; label: string; hint: string }> = [
+  { mode: 'left', label: '左对齐', hint: '左边线对齐到选区最左' },
+  { mode: 'center-x', label: '水平居中', hint: '水平中心对齐到选区中线' },
+  { mode: 'right', label: '右对齐', hint: '右边线对齐到选区最右' },
+  { mode: 'top', label: '上对齐', hint: '上边线对齐到选区最上' },
+  { mode: 'center-y', label: '垂直居中', hint: '垂直中心对齐到选区中线' },
+  { mode: 'bottom', label: '下对齐', hint: '下边线对齐到选区最下' },
+]
+const DISTRIBUTE_OPTIONS: ReadonlyArray<{ axis: CanvasDistributeAxis; label: string; hint: string }> = [
+  { axis: 'horizontal', label: '水平等距', hint: '左右间隙相等，首尾保持不动' },
+  { axis: 'vertical', label: '垂直等距', hint: '上下间隙相等，首尾保持不动' },
+]
+function alignActionTitle(option: { label: string; hint: string }): string {
+  if (!canAlignSelection.value) return '至少选中 2 个顶层节点后可对齐；分组内的子节点随组移动，不单独参与对齐'
+  return `${option.label}：${option.hint}（分组随组移动，组内相对位置不变；可撤销）`
+}
+function distributeActionTitle(option: { label: string; hint: string }): string {
+  if (!canDistributeSelection.value) return '至少选中 3 个顶层节点后可等距分布，首尾节点保持不动'
+  return `${option.label}：${option.hint}（分组随组移动，组内相对位置不变；可撤销）`
+}
+/** Anchor the popover inside the visual viewport so 390px layouts never scroll sideways. */
+function updateArrangePanelPosition(): void {
+  const trigger = arrangeButtonRef.value
+  if (!trigger) return
+  const rect = trigger.getBoundingClientRect()
+  const viewportWidth = window.innerWidth || document.documentElement.clientWidth || 0
+  const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0
+  const panelWidth = Math.min(232, Math.max(120, viewportWidth - 16))
+  const panelHeight = arrangePanelRef.value?.offsetHeight || 236
+  const left = Math.min(Math.max(8, rect.right - panelWidth), Math.max(8, viewportWidth - panelWidth - 8))
+  let top = rect.bottom + 6
+  if (top + panelHeight > viewportHeight - 8) top = Math.max(8, rect.top - panelHeight - 6)
+  arrangePanelPosition.value = { left: Math.round(left), top: Math.round(top) }
+}
+function restoreArrangeFocus(): void {
+  void nextTick(() => {
+    const trigger = arrangeButtonRef.value
+    if (!arrangeOpen.value && trigger && !trigger.disabled) trigger.focus()
+  })
+}
+function closeArrangePanel(restoreFocus = false): void {
+  if (arrangeOpen.value) arrangeOpen.value = false
+  if (restoreFocus) restoreArrangeFocus()
+}
+async function toggleArrangePanel(): Promise<void> {
+  if (arrangeOpen.value) {
+    closeArrangePanel(true)
+    return
+  }
+  if (!canAlignSelection.value) return
+  updateArrangePanelPosition()
+  arrangeOpen.value = true
+  await nextTick()
+  updateArrangePanelPosition()
+  const first = arrangePanelRef.value?.querySelector<HTMLButtonElement>('button:not(:disabled)')
+  first?.focus()
+}
+function onArrangePanelKeydown(event: KeyboardEvent): void {
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeArrangePanel(true)
+    return
+  }
+  if (!['ArrowRight', 'ArrowDown', 'ArrowLeft', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+  const panel = arrangePanelRef.value
+  if (!panel) return
+  const buttons = Array.from(panel.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+  if (!buttons.length) return
+  const currentIndex = buttons.findIndex((button) => button === document.activeElement)
+  let nextIndex = currentIndex
+  if (event.key === 'Home') nextIndex = 0
+  else if (event.key === 'End') nextIndex = buttons.length - 1
+  else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % buttons.length
+  else nextIndex = currentIndex < 0 ? buttons.length - 1 : (currentIndex - 1 + buttons.length) % buttons.length
+  event.preventDefault()
+  buttons[nextIndex]?.focus()
+}
+function onCanvasOutsidePointerDown(event: PointerEvent): void {
+  if (!arrangeOpen.value) return
+  const target = event.target as Node | null
+  if (!target) return
+  if (arrangePanelRef.value?.contains(target) || arrangeButtonRef.value?.contains(target)) return
+  arrangeOpen.value = false
+}
+function onArrangeFocusOut(event: FocusEvent): void {
+  if (!arrangeOpen.value) return
+  const next = event.relatedTarget as Node | null
+  if (next && (arrangePanelRef.value?.contains(next) || arrangeButtonRef.value?.contains(next))) return
+  arrangeOpen.value = false
+}
+function onCanvasWindowResize(): void {
+  if (arrangeOpen.value) closeArrangePanel(true)
+}
+function commitArrangePlan(plan: CanvasArrangePlan, message: string): void {
+  const current = doc.value
+  if (!current) return
+  const byId = new Map(current.nodes.map((node) => [node.id, node]))
+  const moves = plan.moves.filter((move) => {
+    const node = byId.get(move.id)
+    return !!node && (node.position.x !== move.x || node.position.y !== move.y)
+  })
+  closeArrangePanel()
+  if (!moves.length) {
+    // Selection was already arranged (or changed meanwhile): no document
+    // write, no undo snapshot, no save.
+    restoreArrangeFocus()
+    toastInfo('所选节点已是该排列，未改动画布')
+    return
+  }
+  // One undo snapshot for the whole batch, before any node is touched. The
+  // existing deep watcher on `doc` schedules the regular debounced save.
+  remember()
+  for (const move of moves) {
+    const node = byId.get(move.id)
+    if (!node) continue
+    node.position.x = move.x
+    node.position.y = move.y
+  }
+  // Selection, edges, groupId/parentId, content and viewport stay untouched.
+  restoreArrangeFocus()
+  toastSuccess(message)
+}
+function applySelectionAlign(mode: CanvasAlignMode): void {
+  const current = doc.value
+  if (!current || !canAlignSelection.value) return
+  const plan = alignNodes(current.nodes, selectedIds.value, mode)
+  const label = ALIGN_OPTIONS.find((option) => option.mode === mode)?.label || '对齐'
+  commitArrangePlan(plan, `已${label} ${plan.unitIds.length} 个顶层节点`)
+}
+function applySelectionDistribute(axis: CanvasDistributeAxis): void {
+  const current = doc.value
+  if (!current || !canDistributeSelection.value) return
+  const plan = distributeNodes(current.nodes, selectedIds.value, axis)
+  const label = DISTRIBUTE_OPTIONS.find((option) => option.axis === axis)?.label || '等距'
+  if (plan.blockedReason === 'insufficient-space') {
+    // Overlapping boxes have negative free space: leave the document, undo
+    // stack and save flow untouched and explain why the batch was refused.
+    closeArrangePanel()
+    restoreArrangeFocus()
+    toastError('所选节点在该方向重叠，无法等距分布；请先拉开首尾节点')
+    return
+  }
+  commitArrangePlan(plan, `已${label}分布 ${plan.unitIds.length} 个顶层节点（首尾保持不动）`)
+}
 function groupSelected(): void {
   const current = doc.value
   if (!current) return
@@ -3618,6 +3837,12 @@ function onKeyDown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
   if (shortcutsOpen.value || prefsDialogOpen.value || mcpGuideOpen.value || promptReverseOpen.value || upscaleOpen.value || cropOpen.value || sliceOpen.value || angleOpen.value || imageInfoOpen.value || compareOpen.value || textDialogOpen.value || conflictDialogOpen.value || maskEditorOpen.value) return
+  if (arrangeOpen.value && event.key === 'Escape') {
+    event.preventDefault()
+    closeArrangePanel(true)
+    return
+  }
+  if (target?.closest('#canvas-arrange-panel')) return
   const mod = event.ctrlKey || event.metaKey
   if (mod && event.key.toLowerCase() === 'a' && doc.value?.nodes.length) {
     event.preventDefault()
@@ -3798,6 +4023,7 @@ async function loadDoc(): Promise<void> {
   closeCanvasTextDialog()
   cutoutOpening.value = false
   resetMaskState()
+  arrangeOpen.value = false
   selectedIds.value = []
   selectedEdgeId.value = ''
   undoStack.value = []
@@ -3821,6 +4047,7 @@ function onVisibility(): void {
   if (document.visibilityState === 'hidden' && saveTimer !== null) void persist()
 }
 function onBeforeUnmount(): void {
+  arrangeOpen.value = false
   angleOpen.value = false
   imageInfoOpen.value = false
   closeCompareDialog()
@@ -3839,6 +4066,8 @@ function onBeforeUnmount(): void {
   window.removeEventListener('pointercancel', onPointerEnd)
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('paste', onPaste)
+  window.removeEventListener('resize', onCanvasWindowResize)
+  document.removeEventListener('pointerdown', onCanvasOutsidePointerDown)
   document.removeEventListener('visibilitychange', onVisibility)
   if (saveTimer !== null) void persist()
 }
@@ -3847,6 +4076,7 @@ onBeforeRouteLeave(async () => {
 })
 
 watch(doc, () => { if (ready) scheduleSave() }, { deep: true })
+watch(canAlignSelection, (allowed) => { if (!allowed && arrangeOpen.value) arrangeOpen.value = false })
 watch(workspaceId, () => { if (ready) { void persist().then(() => loadDoc()) } else { void loadDoc() } })
 watch(generationPrefsUid, () => { refreshGenerationPrefs() }, { immediate: true })
 
@@ -3856,6 +4086,8 @@ onMounted(() => {
   window.addEventListener('pointercancel', onPointerEnd)
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('paste', onPaste)
+  window.addEventListener('resize', onCanvasWindowResize)
+  document.addEventListener('pointerdown', onCanvasOutsidePointerDown)
   document.addEventListener('visibilitychange', onVisibility)
   void loadDoc()
 })
@@ -3986,6 +4218,22 @@ onMounted(() => {
 .up-cwork__contextmenu button, .up-cwork__contextmenu a { display: block; width: 100%; box-sizing: border-box; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: hsl(var(--foreground)); font: inherit; font-size: 12px; line-height: 1.35; text-align: left; text-decoration: none; cursor: pointer; }
 .up-cwork__contextmenu button:hover, .up-cwork__contextmenu a:hover { background: hsl(var(--muted)); }
 .up-cwork__contextmenu .is-danger { color: hsl(var(--destructive)); }
+.up-cwork__arrange { position: fixed; z-index: 40; display: flex; flex-direction: column; gap: 6px; width: min(232px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto; box-sizing: border-box; padding: 8px; border: 1px solid hsl(var(--border)); border-radius: 10px; background: hsl(var(--card)); box-shadow: 0 16px 42px hsl(var(--foreground) / .18); pointer-events: auto; }
+.up-cwork__arrangehead { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.up-cwork__arrangehead strong { color: hsl(var(--foreground)); font-size: 11px; }
+.up-cwork__arrangehead small { color: hsl(var(--muted-foreground)); font-size: 10px; white-space: nowrap; }
+.up-cwork__arrangegrid { display: grid; gap: 4px; }
+.up-cwork__arrangegrid.is-align { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.up-cwork__arrangegrid.is-distribute { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.up-cwork__arrangecell { display: flex; min-width: 0; }
+.up-cwork__arrangeitem { width: 100%; min-width: 0; min-height: 32px; padding: 4px 2px; border: 1px solid hsl(var(--border)); border-radius: 6px; background: hsl(var(--background)); color: hsl(var(--foreground)); font: inherit; font-size: 11px; line-height: 1.2; white-space: nowrap; cursor: pointer; }
+.up-cwork__arrangeitem:hover:not(:disabled) { border-color: hsl(var(--primary) / .45); background: hsl(var(--primary) / .08); color: hsl(var(--primary)); }
+.up-cwork__arrangeitem:focus-visible { outline: 2px solid hsl(var(--primary)); outline-offset: 1px; }
+.up-cwork__arrangeitem:disabled { cursor: not-allowed; opacity: .45; }
+.up-cwork__arrangehint { margin: 0; color: hsl(var(--muted-foreground)); font-size: 10px; line-height: 1.45; }
+.up-cwork__arrangeentry { display: inline-flex; flex: none; }
+.up-cwork__arrange-trigger { flex: none; white-space: nowrap; }
+.up-cwork__arrange-trigger[aria-expanded="true"] { border-color: hsl(var(--primary) / .5); background: hsl(var(--primary) / .08); color: hsl(var(--primary)); }
 .up-cwork__zoom { position: absolute; top: 72px; right: 16px; z-index: 4; display: flex; align-items: center; gap: 6px; padding: 6px; border: 1px solid hsl(var(--border)); border-radius: 9px; background: hsl(var(--card) / .9); box-shadow: 0 4px 18px hsl(var(--foreground) / .07); backdrop-filter: blur(10px); }
 .up-cwork__zoom input[type="range"] { width: 110px; accent-color: hsl(var(--primary)); }
 .up-cwork__zoomnum { width: 38px; color: hsl(var(--muted-foreground)); font-size: 11px; text-align: center; }
@@ -4100,5 +4348,7 @@ onMounted(() => {
   .up-cwork__top-left { flex: 1; min-width: 0; }
   .up-cwork__shortcutgrid { grid-template-columns: 1fr; gap: 2px 0; }
   .up-cwork__shortcutgrid > span:nth-child(even) { margin-bottom: 7px; }
+  .up-cwork__arrange { gap: 8px; padding: 10px; }
+  .up-cwork__arrangeitem { min-height: 40px; font-size: 12px; }
 }
 </style>

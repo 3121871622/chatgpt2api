@@ -30,6 +30,11 @@ function test(name, fn) {
   passed += 1
   console.log(`PASS ${name}`)
 }
+async function testAsync(name, fn) {
+  await fn()
+  passed += 1
+  console.log(`PASS ${name}`)
+}
 
 const origin = 'https://genbox.test'
 
@@ -129,6 +134,235 @@ test('erase multipart body carries images + mask, n=1 and no image_url', () => {
   assert.throws(() => erase.genboxEraseForm({ prompt: '移除路人', model: 'edit-mask', image, imageName: 's.png', mask: null, maskName: 'm.png' }), /蒙版/)
 })
 
+// ------------------------------------------- runtime: version source read (P2-2)
+const MAX = erase.GENBOX_ERASE_MAX_SOURCE_BYTES
+const sourceMessage = () => erase.GENBOX_ERASE_SOURCE_MESSAGE
+
+function imageResponse(bytes = [1, 2, 3, 4], type = 'image/png', status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    async blob() { return new Blob([new Uint8Array(bytes)], { type }) },
+  }
+}
+
+function recordingFetch(handler) {
+  const calls = []
+  const impl = async (input, init) => {
+    calls.push({ input, init })
+    return handler(input, init, calls.length)
+  }
+  impl.calls = calls
+  return impl
+}
+
+// The fake form mirrors what the view's commit hook does: drop prompt / annotations / undo
+// and switch the current source + editor File.  Failure must leave all of it untouched.
+function makeEditingForm() {
+  return {
+    sourceId: 'src-old',
+    sourcePreview: '/images/old.png',
+    prompt: '把背景换成海边，保留人物',
+    annotations: [{ id: 'a1', x: 12.5, y: 40, text: '保留人物' }],
+    undo: ['snapshot-0', 'snapshot-1'],
+    redo: ['snapshot-redo'],
+    editor: null,
+    loading: false,
+    error: '',
+    commits: 0,
+  }
+}
+
+function formSnapshot(form) {
+  return {
+    sourceId: form.sourceId,
+    sourcePreview: form.sourcePreview,
+    prompt: form.prompt,
+    annotations: structuredClone(form.annotations),
+    undo: [...form.undo],
+    redo: [...form.redo],
+    editor: form.editor,
+    commits: form.commits,
+  }
+}
+
+function switchHooks(form, options = {}) {
+  const loadingEvents = []
+  return {
+    loadingEvents,
+    hooks: {
+      isCurrent: options.isCurrent || (() => true),
+      canCommit: options.canCommit,
+      setLoading: (loading) => { loadingEvents.push(loading); form.loading = loading },
+      setError: (message) => { form.error = message },
+      commit: (file) => {
+        form.commits += 1
+        // The view calls useAsSource(...) + openEraseEditor(file) here; both only run on success.
+        form.sourceId = 'src-new'
+        form.sourcePreview = '/images/result.png'
+        form.prompt = ''
+        form.annotations = []
+        form.undo = ['after-switch']
+        form.redo = []
+        form.editor = { sourceId: 'src-new', sourceFile: file }
+      },
+    },
+  }
+}
+
+await testAsync('loader: fetches the gated same-origin URL with credentials and builds a File', async () => {
+  const fetchMock = recordingFetch(() => imageResponse([1, 2, 3, 4], 'image/png'))
+  const file = await erase.genboxEraseLoadSourceFile('/images/result.png?x=1', origin, fetchMock)
+  assert.equal(fetchMock.calls.length, 1)
+  assert.equal(fetchMock.calls[0].input, `${origin}/images/result.png?x=1`)
+  assert.deepEqual(fetchMock.calls[0].init, { credentials: 'same-origin' })
+  assert.equal(file instanceof File, true)
+  assert.equal(file.name, 'genbox-erase-source.png')
+  assert.equal(file.type, 'image/png')
+  assert.equal(file.size, 4)
+  assert.deepEqual([...new Uint8Array(await file.arrayBuffer())], [1, 2, 3, 4])
+
+  for (const [type, name] of [['image/jpeg', 'genbox-erase-source.jpg'], ['image/webp', 'genbox-erase-source.webp'], ['image/gif', 'genbox-erase-source.gif'], ['image/avif', 'genbox-erase-source.png']]) {
+    const typed = await erase.genboxEraseLoadSourceFile('/images/a', origin, async () => imageResponse([9], type))
+    assert.equal(typed.name, name)
+    assert.equal(typed.type, type)
+  }
+})
+
+await testAsync('loader: URL gate rejects external links before any fetch', async () => {
+  const fetchMock = recordingFetch(() => imageResponse())
+  for (const bad of ['https://evil.test/a.png', '//evil.test/a.png', 'javascript:alert(1)', 'data:image/png;base64,AA==', 'blob:https://genbox.test/x', '']) {
+    await assert.rejects(() => erase.genboxEraseLoadSourceFile(bad, origin, fetchMock), /同源图片/)
+  }
+  assert.equal(fetchMock.calls.length, 0, 'no network request for a rejected source')
+})
+
+await testAsync('loader: 404 / non-image / oversized / network failures reject with user-facing reasons', async () => {
+  await assert.rejects(
+    () => erase.genboxEraseLoadSourceFile('/images/gone.png', origin, async () => imageResponse([], 'text/html', 404)),
+    /底图读取失败（404）/,
+  )
+  await assert.rejects(
+    () => erase.genboxEraseLoadSourceFile('/images/page.png', origin, async () => ({ ok: true, status: 200, async blob() { return new Blob(['<html>not an image</html>'], { type: 'text/html' }) } })),
+    /底图内容不是图片/,
+  )
+  await assert.rejects(
+    () => erase.genboxEraseLoadSourceFile('/images/huge.png', origin, async () => ({ ok: true, status: 200, async blob() { return { type: 'image/png', size: MAX + 1 } } })),
+    /底图不能超过 50MB/,
+  )
+  await assert.rejects(
+    () => erase.genboxEraseLoadSourceFile('/images/down.png', origin, async () => { throw new TypeError('Failed to fetch') }),
+    /Failed to fetch/,
+  )
+  // Exactly at the cap is not rejected by the size check (only > MAX is).
+  const atCap = await erase.genboxEraseLoadSourceFile('/images/cap.png', origin, async () => ({ ok: true, status: 200, async blob() { return { type: 'image/png', size: MAX } } }))
+  assert.equal(atCap instanceof File, true)
+})
+
+await testAsync('version switch: 404 / non-image / oversized / network failures keep prompt, annotations, undo and source unchanged', async () => {
+  const cases = [
+    { name: '404', fetch: async () => imageResponse([], 'text/html', 404), error: /底图读取失败（404）/ },
+    { name: '500', fetch: async () => imageResponse([], 'image/png', 500), error: /底图读取失败（500）/ },
+    { name: 'non-image', fetch: async () => ({ ok: true, status: 200, async blob() { return new Blob(['<html>'], { type: 'text/html' }) } }), error: /底图内容不是图片/ },
+    { name: 'oversized', fetch: async () => ({ ok: true, status: 200, async blob() { return { type: 'image/png', size: MAX + 1 } } }), error: /底图不能超过 50MB/ },
+    { name: 'network', fetch: async () => { throw new TypeError('Failed to fetch') }, error: /AI 消除底图读取失败，请重试/ },
+  ]
+  for (const item of cases) {
+    const form = makeEditingForm()
+    const initial = formSnapshot(form)
+    const fetchMock = recordingFetch(item.fetch)
+    const { hooks, loadingEvents } = switchHooks(form)
+    const outcome = await erase.genboxEraseSwitchVersionSource('/images/result.png', origin, hooks, fetchMock)
+    assert.equal(outcome, 'failed', `${item.name}: outcome`)
+    assert.equal(fetchMock.calls.length, 1, `${item.name}: one fetch attempt, no retry`)
+    assert.equal(form.commits, 0, `${item.name}: the success commit never runs`)
+    assert.equal(form.loading, false, `${item.name}: loading is cleared`)
+    assert.deepEqual(loadingEvents, [true, false], `${item.name}: loading toggles once`)
+    assert.match(form.error, item.error, `${item.name}: the failure is reported, not swallowed`)
+    assert.deepEqual(formSnapshot(form), initial, `${item.name}: source / prompt / annotations / undo stack are unchanged`)
+  }
+})
+
+await testAsync('version switch: external URL fails before fetching and touches nothing', async () => {
+  const form = makeEditingForm()
+  const initial = formSnapshot(form)
+  const fetchMock = recordingFetch(() => imageResponse())
+  const { hooks, loadingEvents } = switchHooks(form)
+  const outcome = await erase.genboxEraseSwitchVersionSource('https://evil.test/images/a.png', origin, hooks, fetchMock)
+  assert.equal(outcome, 'failed')
+  assert.equal(fetchMock.calls.length, 0, 'external links are never fetched')
+  assert.deepEqual(loadingEvents, [], 'the gate fails before the loading state starts')
+  assert.equal(form.error, sourceMessage())
+  assert.deepEqual(formSnapshot(form), initial)
+})
+
+await testAsync('version switch: success commits exactly once with the fetched File, then switches the form', async () => {
+  const form = makeEditingForm()
+  const fetchMock = recordingFetch(() => imageResponse([1, 2, 3, 4, 5, 6, 7], 'image/webp'))
+  const { hooks, loadingEvents } = switchHooks(form)
+  const outcome = await erase.genboxEraseSwitchVersionSource('/images/result.png', origin, hooks, fetchMock)
+  assert.equal(outcome, 'switched')
+  assert.equal(fetchMock.calls.length, 1, 'the source is fetched exactly once')
+  assert.deepEqual(loadingEvents, [true, false])
+  assert.equal(form.commits, 1, 'commit runs exactly once')
+  assert.equal(form.error, '', 'a successful switch shows no error')
+  assert.equal(form.loading, false)
+  assert.equal(form.sourceId, 'src-new')
+  assert.equal(form.sourcePreview, '/images/result.png')
+  assert.equal(form.prompt, '')
+  assert.deepEqual(form.annotations, [])
+  assert.deepEqual(form.undo, ['after-switch'])
+  assert.equal(form.editor.sourceId, 'src-new')
+  assert.equal(form.editor.sourceFile instanceof File, true)
+  assert.equal(form.editor.sourceFile.name, 'genbox-erase-source.webp')
+  assert.equal(form.editor.sourceFile.type, 'image/webp')
+  assert.equal(form.editor.sourceFile.size, 7)
+  assert.equal(fetchMock.calls.length, 1, 'the committed File is reused, never refetched')
+})
+
+await testAsync('version switch: a stale attempt (source/version switched meanwhile) never commits or shows an error', async () => {
+  const form = makeEditingForm()
+  let current = true
+  const initial = formSnapshot(form)
+  const fetchMock = recordingFetch(async () => { current = false; return imageResponse() })
+  const { hooks, loadingEvents } = switchHooks(form, { isCurrent: () => current })
+  const outcome = await erase.genboxEraseSwitchVersionSource('/images/result.png', origin, hooks, fetchMock)
+  assert.equal(outcome, 'stale')
+  assert.equal(form.commits, 0, 'stale success never switches the form')
+  assert.equal(form.error, '', 'a stale attempt does not overwrite the newer state with an error')
+  assert.deepEqual(loadingEvents, [true, false])
+  assert.equal(form.loading, false)
+  assert.deepEqual(formSnapshot(form), initial)
+
+  // A stale failure likewise reports nothing and leaves the newer form alone.
+  const form2 = makeEditingForm()
+  let current2 = true
+  const initial2 = formSnapshot(form2)
+  const fetchMock2 = recordingFetch(async () => { current2 = false; return imageResponse([], 'text/html', 404) })
+  const staleHooks = switchHooks(form2, { isCurrent: () => current2 })
+  const outcome2 = await erase.genboxEraseSwitchVersionSource('/images/gone.png', origin, staleHooks.hooks, fetchMock2)
+  assert.equal(outcome2, 'stale')
+  assert.equal(form2.commits, 0)
+  assert.equal(form2.error, '')
+  assert.deepEqual(formSnapshot(form2), initial2)
+})
+
+await testAsync('version switch: a paid call that started meanwhile blocks the switch (skipped)', async () => {
+  const form = makeEditingForm()
+  const initial = formSnapshot(form)
+  const fetchMock = recordingFetch(() => imageResponse())
+  const { hooks } = switchHooks(form, { canCommit: () => false })
+  const outcome = await erase.genboxEraseSwitchVersionSource('/images/result.png', origin, hooks, fetchMock)
+  assert.equal(outcome, 'skipped')
+  assert.equal(fetchMock.calls.length, 1)
+  assert.equal(form.commits, 0, 'the source is not switched under an in-flight paid call')
+  assert.equal(form.error, '')
+  assert.equal(form.loading, false)
+  assert.deepEqual(formSnapshot(form), initial)
+  // An empty URL is skipped before any hook or fetch runs.
+  assert.equal(await erase.genboxEraseSwitchVersionSource('  ', origin, hooks, recordingFetch(() => imageResponse())), 'skipped')
+})
+
 // --------------------------------------------------- SFC compile + contracts
 for (const file of [viewPath, editorPath]) {
   const source = await readFile(file, 'utf8')
@@ -160,7 +394,7 @@ const helper = await readFile(helperPath, 'utf8')
 // Entries: current source image + the latest result; both guarded by busy state.
 assert.match(view, /<div v-if="sourcePreview" class="up-genboxedit__erasebar"/, 'source toolbar exposes AI 消除 only with a source image')
 assert.match(view, /<button v-if="latest\.after"[^>]*data-erase-entry="version"/, 'version actions expose AI 消除 only with a result image')
-assert.ok(view.includes('data-erase-entry="source"') && view.includes('@click="openEraseEditor"'), 'source entry opens the mask editor')
+assert.ok(view.includes('data-erase-entry="source"') && view.includes('@click="openEraseEditor()"'), 'source entry opens the mask editor')
 assert.ok(view.includes('@click="eraseFromVersion(latest.after)"'), 'version entry reuses the latest result as the erase source')
 assert.ok(view.includes(':disabled="running || eraseLoading"'), 'entries are disabled while a paid call / source fetch is in flight')
 assert.equal((view.match(/@click="startErase"/g) || []).length, 1, 'only the explicit 开始消除 button calls startErase')
@@ -175,14 +409,20 @@ assert.ok(editor.includes("title: '在线画蒙版'") && editor.includes("eyebro
 assert.ok(editor.includes('existingMask?: File | null'), 'the shared existingMask prop is preserved')
 
 // Same-origin read: only local File or a same-origin URL, never a URL upload field.
+// URL gate + fetch + blob type/size checks live in the shared helper so the
+// source toolbar and the version entry enforce exactly the same rules.
 const openStart = view.indexOf('async function openEraseEditor')
 const openEnd = view.indexOf('\nfunction applyEraseMask', openStart)
 const openBody = view.slice(openStart, openEnd)
-assert.ok(openBody.includes('genboxEraseSourceUrl(sourceUrl.value, window.location.origin)'), 'source fetch uses the same-origin URL gate')
-assert.ok(openBody.includes("fetch(url, { credentials: 'same-origin' })"), 'the source is fetched with same-origin credentials')
-assert.ok(openBody.includes('blob.type.startsWith(\'image/\')'), 'the fetched blob must be an image')
-assert.ok(openBody.includes('GENBOX_ERASE_MAX_SOURCE_BYTES'), 'the fetched source is size-capped')
+assert.ok(openBody.includes('genboxEraseLoadSourceFile(sourceUrl.value, window.location.origin)'), 'source URL reads go through the shared same-origin loader')
+assert.ok(openBody.includes('let file = prefetched || sourceFile.value'), 'a File handed over by the version entry is reused (never fetched twice)')
+assert.equal(openBody.includes('fetch('), false, 'the view never fetches directly: the helper owns the network read')
 assert.equal(openBody.includes('workshopApi'), false, 'opening the mask editor never calls the paid edit API')
+assert.ok(helper.includes('const url = genboxEraseSourceUrl(rawUrl, origin)'), 'the shared loader applies the same-origin URL gate before fetching')
+assert.ok(helper.includes('read(url, { credentials: \'same-origin\' })'), 'the shared loader fetches with same-origin credentials')
+assert.ok(helper.includes('blob.type.startsWith(\'image/\')'), 'the fetched blob must be an image')
+assert.ok(helper.includes('GENBOX_ERASE_MAX_SOURCE_BYTES'), 'the fetched source is size-capped at 50MB')
+assert.equal(helper.slice(helper.indexOf('export async function genboxEraseLoadSourceFile'), helper.indexOf('export interface GenBoxEraseVersionSourceHooks')).includes('workshopApi'), false, 'reading the source never calls the paid edit API')
 
 // Applying a mask only readies the confirmation panel: still no paid request.
 const applyStart = view.indexOf('function applyEraseMask')
@@ -213,7 +453,7 @@ assert.ok(view.includes('currentSourceId: currentSourceId.value'))
 assert.ok(view.includes('supportsMask: eraseSupportsMask.value'))
 assert.ok(view.includes('const eraseBlock = computed(() => genboxEraseBlockReason({'))
 assert.ok(view.includes('const eraseSupportsMask = computed(() => !!eraseActiveModel.value && eraseCapabilities.value.supports_mask)'))
-assert.ok(view.includes(':disabled="!!eraseBlock || running || eraseBusy"'), '开始消除 is disabled while the guard blocks')
+assert.ok(view.includes(':disabled="!!eraseBlock || running || eraseBusy || eraseLoading"'), '开始消除 is disabled while the guard blocks or a source read is in flight')
 
 // The paid request is built only inside startErase and only after the explicit click.
 const startStart = view.indexOf('async function startErase')
@@ -241,6 +481,37 @@ assert.ok(catchBody.includes('保留蒙版再试'), 'failure copy explains the m
 assert.equal(catchBody.includes('clearEraseDraft'), false, 'failure never clears the applied mask')
 assert.equal(catchBody.includes('workshopApi'), false, 'failure never auto-retries the paid call')
 
+// P2-2: the version entry reads + validates the image BEFORE switching source.
+const versionStart = view.indexOf('async function eraseFromVersion')
+const versionEnd = view.indexOf('\nfunction saveLatest', versionStart)
+assert.ok(versionStart > 0 && versionEnd > versionStart, 'eraseFromVersion body was found')
+const versionBody = view.slice(versionStart, versionEnd)
+assert.ok(versionBody.includes('await genboxEraseSwitchVersionSource(url, window.location.origin, {'), 'version entry delegates to the fetch-before-switch helper')
+assert.equal((versionBody.match(/useAsSource\(/g) || []).length, 1, 'exactly one source switch: the success commit')
+const commitIndex = versionBody.indexOf('commit: async (file) => {')
+const useIndex = versionBody.indexOf("useAsSource(url, '来自上一个改图结果', false)")
+const editorIndex = versionBody.indexOf('await openEraseEditor(file)')
+assert.ok(commitIndex > 0 && useIndex > commitIndex, 'useAsSource only runs inside commit (after the fetch + validation succeeded)')
+assert.ok(editorIndex > useIndex, 'the fetched File is handed to the editor (no second fetch)')
+assert.equal(versionBody.includes('fetch('), false, 'the view entry itself never fetches; the helper owns the read')
+assert.equal(versionBody.includes('nextTick()') && versionBody.indexOf('await nextTick()') > useIndex, true, 'the watcher clears the old source state before the editor opens')
+assert.equal(/prompt\.value\s*=|annotations\.value\s*=|resetAnnotationState\(|initHistory\(|sourceStates\.clear/.test(versionBody), false, 'the version entry never clears prompt / annotations / undo directly')
+assert.ok(versionBody.includes('isCurrent: () => seq === eraseLoadSeq'), 'a source / version switch or unmount makes the attempt stale')
+assert.ok(versionBody.includes('canCommit: () => !running.value'), 'a paid call started meanwhile blocks the switch')
+assert.ok(versionBody.includes('setLoading: (loading) => { if (seq === eraseLoadSeq) eraseLoading.value = loading }'), 'loading is mirrored only for the current attempt')
+assert.ok(versionBody.includes('setError: (message) => { if (seq === eraseLoadSeq) eraseError.value = message }'), 'failure only sets the error for the current attempt')
+assert.equal(versionBody.includes('eraseError.value = \'\''), true, 'starting a new read clears the previous error')
+assert.equal((versionBody.match(/eraseError\.value = /g) || []).length, 2, 'only clear + setError touch the erase error in the version entry')
+assert.ok(helper.includes('export async function genboxEraseSwitchVersionSource('), 'the helper owns the read-before-commit ordering')
+assert.ok(helper.includes('await genboxEraseLoadSourceFile(url, origin, fetchImpl)'), 'the helper reads the version image first')
+assert.ok(helper.includes('if (!hooks.isCurrent()) return \'stale\''), 'stale attempts never commit or report errors')
+assert.ok(helper.includes('await hooks.commit(file)'), 'commit runs once, after the bytes were validated')
+assert.ok(helper.includes('return \'switched\''), 'success is only reported after commit')
+const switchHelper = helper.slice(helper.indexOf('export async function genboxEraseSwitchVersionSource('), helper.indexOf('/** Only the submitted copy gets the repaint instruction'))
+assert.equal(switchHelper.indexOf('hooks.commit(file)') > switchHelper.indexOf('await genboxEraseLoadSourceFile(url, origin, fetchImpl)'), true, 'commit is strictly after the read')
+assert.equal(switchHelper.split('hooks.commit(').length - 1, 1, 'commit is invoked exactly once')
+assert.equal(switchHelper.split('genboxEraseLoadSourceFile(').length - 1, 1, 'the version image is fetched exactly once')
+
 // Lifecycle: source / version switch + unmount clear the draft and its object URL.
 assert.ok(view.includes('watch(currentSourceId, () => {'))
 assert.ok(view.includes('watch(activeId, () => { clearEraseState() })'), 'switching versions clears the pending mask')
@@ -258,5 +529,5 @@ assert.ok(view.includes('.up-genboxedit__erasepreviews { display: grid; grid-tem
 assert.ok(view.includes('  .up-genboxedit__erasecontrols { grid-template-columns: 1fr; }'), '390px: the three erase selects stack')
 assert.ok(view.includes('aria-label="AI 消除确认"') && view.includes('aria-label="AI 消除"'), 'erase regions have accessible names')
 
-console.log(`PASS ${passed} pure helper assertions + SFC view contract`)
+console.log(`PASS ${passed} pure helper + runtime assertions + SFC view contract`)
 console.log('\nGenBox AI 消除 SFC + static contract checks passed')

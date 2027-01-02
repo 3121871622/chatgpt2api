@@ -101,7 +101,7 @@
             :aria-busy="eraseLoading"
             :title="eraseDraft ? '重新打开蒙版编辑器，调整已涂抹的消除区域' : '在底图上圈选要移除的对象；应用蒙版并确认后才会调用模型'"
             data-erase-entry="source"
-            @click="openEraseEditor"
+            @click="openEraseEditor()"
           >
             <UiIcon :name="eraseLoading ? 'loader' : 'sparkles'" :size="14" />{{ eraseLoading ? '读取底图…' : 'AI 消除' }}
           </button>
@@ -114,7 +114,7 @@
               <p class="up-kicker">AI ERASE · 确认后才计费</p>
               <h3>AI 消除（蒙版已就绪）</h3>
             </div>
-            <button type="button" class="up-linkbtn" :disabled="running || eraseBusy" @click="clearEraseDraft">清除蒙版</button>
+            <button type="button" class="up-linkbtn" :disabled="running || eraseBusy || eraseLoading" @click="clearEraseDraft">清除蒙版</button>
           </div>
           <div class="up-genboxedit__erasepreviews">
             <figure>
@@ -160,8 +160,8 @@
           <p class="up-field__hint">使用当前账号余额计费；调用失败不扣费（以平台调用账单为准）。只上传当前底图和蒙版，页面上的红色批注不会发送。</p>
           <div v-if="eraseBlock" class="up-alert up-alert--warning" role="alert"><UiIcon name="alert" :size="15" /><div class="up-alert__body">{{ eraseBlock }}</div></div>
           <div class="up-genboxedit__eraseactions">
-            <button type="button" class="up-btn up-btn--sm" :disabled="running || eraseBusy" @click="openEraseEditor">重新涂抹</button>
-            <button type="button" class="up-btn up-btn--primary" :disabled="!!eraseBlock || running || eraseBusy" data-erase-confirm @click="startErase">
+            <button type="button" class="up-btn up-btn--sm" :disabled="running || eraseBusy || eraseLoading" @click="openEraseEditor()">重新涂抹</button>
+            <button type="button" class="up-btn up-btn--primary" :disabled="!!eraseBlock || running || eraseBusy || eraseLoading" data-erase-confirm @click="startErase">
               <UiIcon :name="eraseBusy ? 'loader' : 'sparkles'" :size="16" />{{ eraseBusy ? '正在消除…' : '开始消除' }}
             </button>
           </div>
@@ -225,7 +225,7 @@
         <p v-else-if="imageModelsLoaded && !imageModels.length && !imageModelsError" class="up-field__hint">{{ imageModelsEmptyMessage }}</p>
         <div class="up-genboxedit__foot">
           <span class="up-field__hint">使用当前账号余额计费，失败不扣费；助手优化按文本模型 token 计费。</span>
-          <button type="button" class="up-btn up-btn--primary" :disabled="running || !prompt.trim() || !modelAvailable || (!sourceFile && !sourceUrl)" @click="generate">
+          <button type="button" class="up-btn up-btn--primary" :disabled="running || eraseLoading || !prompt.trim() || !modelAvailable || (!sourceFile && !sourceUrl)" @click="generate">
             <UiIcon :name="running ? 'loader' : 'sparkles'" :size="16" />{{ running ? (eraseBusy ? '正在消除…' : '正在改图…') : '生成改图' }}
           </button>
         </div>
@@ -304,12 +304,11 @@ import GenBoxTransformDialog from '../components/genbox/GenBoxTransformDialog.vu
 import ImageDropOverlay from '../components/ImageDropOverlay.vue'
 import {
   GENBOX_ERASE_DEFAULT_PROMPT,
-  GENBOX_ERASE_MAX_SOURCE_BYTES,
   GENBOX_ERASE_PROMPT_MAX,
-  GENBOX_ERASE_SOURCE_MESSAGE,
   genboxEraseBlockReason,
   genboxEraseForm,
-  genboxEraseSourceUrl,
+  genboxEraseLoadSourceFile,
+  genboxEraseSwitchVersionSource,
 } from '../components/genbox/genboxErase'
 import type { LocalImageEditResult } from '../components/genbox/genboxImageOps'
 import PageHead from '../components/PageHead.vue'
@@ -1169,7 +1168,7 @@ function normalizedSource(): string {
   try { return new URL(url, window.location.origin).href } catch { return url }
 }
 async function generate(): Promise<void> {
-  if (running.value) return
+  if (running.value || eraseLoading.value) return
   const text = prompt.value.trim()
   if (!text) { error.value = '请输入修改要求'; return }
   if (!modelAvailable.value) { error.value = imageModelsEmptyMessage.value || '当前没有可用图像模型'; return }
@@ -1242,7 +1241,7 @@ function closeEraseEditor(): void {
   eraseEditor.value = null
 }
 
-async function openEraseEditor(): Promise<void> {
+async function openEraseEditor(prefetched?: File): Promise<void> {
   if (running.value || eraseLoading.value) return
   if (!sourcePreview.value) { eraseError.value = '请先选择底图，再使用 AI 消除'; return }
   eraseError.value = ''
@@ -1266,19 +1265,13 @@ async function openEraseEditor(): Promise<void> {
   const before = sourceFile.value ? (sourceObjectUrl.value || normalized) : normalized
   eraseLoading.value = true
   try {
-    let file = sourceFile.value
+    // eraseFromVersion already read + validated this File; reuse it instead of
+    // fetching the same version image a second time.
+    let file = prefetched || sourceFile.value
     if (!file) {
       // The mask editor must paint on real bytes. Only the local File or a
       // same-origin URL may be fetched; external links are never proxied here.
-      const url = genboxEraseSourceUrl(sourceUrl.value, window.location.origin)
-      if (!url) throw new Error(GENBOX_ERASE_SOURCE_MESSAGE)
-      const response = await fetch(url, { credentials: 'same-origin' })
-      if (!response.ok) throw new Error(`底图读取失败（${response.status}），请重新选择底图`)
-      const blob = await response.blob()
-      if (!blob.type.startsWith('image/')) throw new Error('底图内容不是图片，无法涂抹消除蒙版')
-      if (blob.size > GENBOX_ERASE_MAX_SOURCE_BYTES) throw new Error('底图不能超过 50MB')
-      const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : blob.type === 'image/gif' ? 'gif' : 'png'
-      file = new File([blob], `genbox-erase-source.${extension}`, { type: blob.type || 'image/png' })
+      file = await genboxEraseLoadSourceFile(sourceUrl.value, window.location.origin)
     }
     if (seq !== eraseLoadSeq) return
     if (currentSourceId.value !== sourceId || sourcePreview.value !== preview) return
@@ -1326,7 +1319,7 @@ function applyEraseMask(file: File): void {
 }
 
 async function startErase(): Promise<void> {
-  if (running.value || eraseBusy.value) return
+  if (running.value || eraseBusy.value || eraseLoading.value) return
   const draft = eraseDraft.value
   if (!draft) return
   const block = eraseBlock.value
@@ -1373,13 +1366,24 @@ async function startErase(): Promise<void> {
 
 async function eraseFromVersion(url: string): Promise<void> {
   if (running.value || eraseLoading.value || !url) return
-  if (!genboxEraseSourceUrl(url, window.location.origin)) {
-    eraseError.value = GENBOX_ERASE_SOURCE_MESSAGE
-    return
-  }
-  useAsSource(url, '来自上一个改图结果', false)
-  await nextTick()
-  await openEraseEditor()
+  // Read + validate the version image FIRST. `useAsSource` (which clears the
+  // prompt, annotations, undo stack and other source states) only runs inside
+  // `commit`, i.e. after the fetch succeeded; a 404 / non-image / oversized
+  // response leaves the current source and form exactly as they were.
+  const seq = ++eraseLoadSeq
+  eraseError.value = ''
+  await genboxEraseSwitchVersionSource(url, window.location.origin, {
+    isCurrent: () => seq === eraseLoadSeq,
+    canCommit: () => !running.value,
+    setLoading: (loading) => { if (seq === eraseLoadSeq) eraseLoading.value = loading },
+    setError: (message) => { if (seq === eraseLoadSeq) eraseError.value = message },
+    commit: async (file) => {
+      useAsSource(url, '来自上一个改图结果', false)
+      await nextTick()
+      // Hand the already-fetched File to the editor so it does not refetch.
+      await openEraseEditor(file)
+    },
+  })
 }
 
 function saveLatest(): void {

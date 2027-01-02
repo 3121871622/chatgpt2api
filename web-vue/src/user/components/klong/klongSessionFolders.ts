@@ -13,9 +13,11 @@
  *
  * 这里全部是纯函数或 localStorage 读写：不依赖 Vue，方便 Node 断言。
  */
-import { readCreativeItem, writeCreativeItem } from '../../creativeStorage'
+import { KLONG_SESSION_FOLDERS_KEY, readCreativeItem, writeCreativeItem } from '../../creativeStorage'
 
-export const KLONG_SESSION_FOLDERS_KEY = 'qm_klong_session_folders_v1'
+// The key constant lives in creativeStorage so the logout purge registry owns
+// it; re-exported here to keep this module's public surface unchanged.
+export { KLONG_SESSION_FOLDERS_KEY }
 export const KLONG_SESSION_FOLDERS_LIMIT = 50
 export const KLONG_SESSION_FOLDER_NAME_MAX = 40
 export const KLONG_SESSION_FOLDER_ID_MAX = 80

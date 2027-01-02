@@ -8,6 +8,42 @@
 > 更新时间精确到分钟；历史条目按镜像构建时间回填，缺少构建记录的旧版本分钟位记为 00:00。
 > 版本号更正（2026-12-26）：此前误记的 1.2.0 / 1.2.1 分别更正为 **2.0.0 / 2.0.1**。旧 Docker 镜像 tag 保留作历史备份，并补 2.0.0 / 2.0.1 别名。
 
+## [2.8.59] 2027-01-03 00:37 — QA257 P2 清零 + account_lock 持久化去锁 + Canvas 对齐/等距 + 登出清理全量登记
+
+### Changed
+
+- `services/account_service.py`：线上 2.8.58（8.5k 账号 / PostgreSQL）在图片慢流集中收尾时出现 account_lock 慢等待突发；根因是 `_apply_image_result` 持 account + image 锁执行全池 diff 与 `storage.mutate_accounts` 往返。新增 FIFO 写闸门 `_write_gate`，全部 15 处账号写路径统一 `write_gate → account → image_slot` 顺序；`_mutate_accounts_storage(release_lock=True)` 仅在非凭据运行态写的 `storage.mutate_accounts` 往返期间释放 `_lock`（gate 全程持有，finally 重取）；`_save_accounts(tokens=...)` 只 diff/upsert 目标行，不再在锁内扫 8.5k 池。`_apply_image_result` 的槽释放/配额/健康度/selection-index 更新与 `notify_all` 仍在 gate + account + image 内原子完成，退出两锁后再持久化并重读 persisted 行；凭据刷新/轮换、增删、批量与 invalid-token 等结构性写路径继续锁内 commit，保持提交前不可见。新增 `account_write_gate_slow` 慢日志事件。基准（8.5k 池，SQLite + 注入 20/80ms 写延迟模拟 PG 提交串行）：80ms 场景 slow_waits 45→0、max_wait 2338ms→2–3ms；20ms 场景 max_wait 794ms→3–4ms，`get_account` p99 ≤0.6ms；6 组基准 persisted_missing/wrong_success 均为 0。生产 PostgreSQL 延迟分布仍需上线后观察。
+- `web-vue/src/user/creativeStorage.ts`：`KLONG_SESSION_FOLDERS_KEY` 移入 creativeStorage 并登记 `LEGACY_CREATIVE_STORAGE_KEYS`，`klongSessionFolders.ts` 改为引用并 re-export（无循环依赖）。登出清理补齐 6 个此前遗漏的 per-uid key：Klong 会话文件夹、Klong 提示词收藏、创意工坊收藏、Canvas 生成偏好、Canvas 文档、Canvas 409 冲突恢复稿；注册表共 18 个 key，`creativeStorage.test.mjs` 扫描 `src/**` 的 `qm_*_vN` 字面量防止后续漏登记。
+- `services/model_profile_service.py` / `services/creative_catalog_service.py`：`capability_candidates`、`effective_capabilities_from_rows`、`get_capabilities_map` 统一处理 raw / `split_image_model` base / `auto → gpt-image-2` / casefold；`get_capabilities_map` 改为按候选 casefold 的 `WHERE lower(trim(model)) IN (...)` 定点查询（保留重复行 explicit false 胜出与首候选字段继承，无缓存）。`resolve_for_invoke` 返回 effective capabilities 并带内部 `capabilities_effective` 标记；`list_catalog` 单次候选查询解析全目录能力。`api/user_workshop.py` mask 门禁只在 `capabilities_effective=True` 时信任 `supports_mask`，否则回退 `_model_supports_mask(model)`；请求内 import 上移。portal 带 mask 别名请求由 3 条 capability SQL 降为候选 1 条 + PK 1 条，full_scan 0。
+
+### Fixed
+
+- **QA257 P2-1**：base `codex-gpt-image-2` 的 `supports_mask=false` 现在对 `plus-/team-/pro-` 前缀与大小写别名、`auto` 同样反映在 `list_catalog` / `resolve_for_invoke` 的 capabilities 中；GenBox AI 消除与 Canvas 局部重绘不再展示必被服务端 400 的别名模型。原有 API-key/portal mask 门禁（400 `mask_not_supported`、0 上游/0 扣费）与显式 true 放行保持。
+- **QA257 P2-2**：`GenBoxEditView.vue` 版本区 AI 消除改为 `genboxEraseSwitchVersionSource` 先校验 URL → fetch → image 类型/≤50MB → File，成功后才 `useAsSource`/打开编辑器；404/500/非图片/超限/网络失败只报错，当前底图、prompt、批注与 undo/redo 均保留；编辑器复用已取 File 不二次 fetch；预取期间禁用生成/清除/重新涂抹/开始消除，`isCurrent`/`canCommit` 丢弃过期结果。
+- **QA257 P2-3**：显式登出 `purgeCreativeStorageForUser(uid)` 现在清除当前 uid 的全部 18 个创意存储桶（URL 编码 uid；其他 uid、未登记 key 与 legacy 非 scoped key 不受影响）；登出后纯本地数据（收藏/文件夹/偏好/冲突草稿等）不再残留。
+- **QA257 P2-4**：`api/image_tasks.py` 的 mask helper 改为单次 effective capability 调用；`api/user_workshop.py` 移除请求内 import 与按候选重复查询，masked portal 别名请求最多一次候选 capability 读取。
+- **QA258 P2-1**：`canvas/arrange.ts` 等距分布在自由空间不足（`gap < 0`，重叠/混合尺寸）时返回 no-op 与 `blockedReason:'insufficient-space'`，不再把中间节点移到末节点之外；`CanvasWorkbenchView` 显示中文错误 toast、关闭面板并恢复焦点，不写 doc、不入 undo、不触发保存；补 500/50/10 与 1000/50/50 两组回归。
+- **QA258 P2-2/P2-3**：旧 profile service 仅实现 `get_detail` 时 `capabilities_effective=false`，portal mask 门禁回退 `_model_supports_mask(model)`，不会因默认 `supports_mask=true` 放行别名；补 2 个注入式回归（仍 400/0 上游/0 扣费）。`get_capabilities_map` 定点查询避免将全表行读入 Python（full_scan=0）。
+
+### Added
+
+- **Canvas 选中节点对齐与等距分布**：新增 `web-vue/src/user/canvas/arrange.ts`（`arrangeableNodeIds` / `alignNodes` / `distributeNodes`）；选中工具栏新增「对齐 ▾」弹出面板，≥2 个顶层节点可左/水平居中/右/上/垂直居中/下对齐，≥3 个可水平/垂直等距（首尾不动、等间隙、像素取整）；选中分组作为单个单元，组内子节点按同一 dx/dy 随动，组内相对位置、parentId、连线、选择与其他节点不变；面板 Teleport 定位、键盘方向键/Home/End/Esc/外部点击/焦点返回、390px 视口内 clamp、10px 字号（type scale 内）、移除语义不符的 `aria-haspopup`；操作走现有 undo/redo 与 600ms 防抖保存，无网络/模型/扣费。
+- **测试**：新增 `tests/test_account_lock_persistence_offload.py`（6 并发/锁外持久化/回滚/行子集/冲突重试）、`tests/test_catalog_alias_mask_capabilities.py`（13 别名/门禁/旧 profile 回退/查询计数）、`web-vue/src/user/canvas/arrange.test.mjs`（27）、`arrangeViewSfc.test.mjs`（9）、`web-vue/src/user/creativeStorage.test.mjs`（8）；扩充 `genboxErase.test.mjs` 运行时失败/切源用例与 alias mask gate 测试。`web-vue/package.json` 的 `test:unit` 30→33 个脚本。
+
+### Verification
+
+- `pytest -q -p no:cacheprovider`（最终工作树）：**1652 passed, 1 skipped in 192.76s**（skip 为既有 console assets not built）；`tests/test_api_smoke.py::test_changelog_endpoint` 通过。
+- `node` test:unit 33/33 逐条通过（原 30 + `arrange.test.mjs` 27、`arrangeViewSfc.test.mjs` 9、`creativeStorage.test.mjs` 8；`genboxErase.test.mjs` 新增 8 个运行时失败/切源用例；`creativeStorage.test.mjs` coverage guard 扫描 18 个 `qm_*_vN` 全部登记）；`npx tsc --noEmit`、`npm run build`（icons:check + tsc + admin/user vite build）通过。
+- QA258 只读审查：P0=0、P1=0、P2=4（Canvas 负自由空间、旧 profile 门禁回退、capability 全表读、ignored 新测试）；前 3 项已修复并复核通过，2 个新 pytest 文件在本提交中 `git add -f` 入库。账号锁专项静态/并发审计未发现 P0/P1；6 组回归基准（8.5k 池/注入 20–80ms 写延迟）persisted_missing=0、wrong_success=0。
+- 2.8.59 真实浏览器（Edge + SSH 隧道，测试账号与数据已清理）：`/version`=2.8.59；Canvas 选中工具栏「对齐」面板键盘首焦点=左对齐、方向键移至水平居中、Esc 关闭并回焦触发按钮；选中「分组 + 左侧节点」左对齐后组 x=300→60（dx=-240），两个子节点 x 同步 -240、y 不变，未选中节点位置不变；撤销后组恢复 x=300；选中 3 个顶层单元（60/300/1200）水平等距后为 60/510/1200（相邻 gap 均 110px），组随动 +210、组内相对位置不变；390px 视口 panel rect left=8/right=240、`scrollWidth=390` 无横向溢出；0 JS 异常、0 console error。截图 `migration_20261220/verify_259_canvas_align_1440.png`、`verify_259_canvas_align_390.png`，日志 `verify_259_align.log`。`/` 404、`/user` 200、`/api/user/auth/config` 200；`/user` auth config 与 `/status` 正常。
+- 最终镜像 `qingmeng/qingmeng-gpt:2.8.59` digest `sha256:89d009a258c63cfb7408692a8043bcc6f4ac7bc572140e9e5abf3a92e9893926`，容器 healthy，`/version` 2.8.59；DB 快照 `/root/qingmeng_before_339.sql.gz` 35,507,165 B（`gzip -t` 通过、`/root/qm_pgdump_202.err` 为空），backup tag `qingmeng/qingmeng-gpt:2.8.59-pre-210-20270102-163655`；候选包 44,610,877 B、SHA256 `E2166295D64C53AF7FC9F103FBCD6D4D4440E8745DECB0CC57517F433A263E92`。
+
+### Compatibility / Migration
+
+- 无数据库 schema 或 HTTP 响应破坏性变更；capability 解析新增的 `capabilities_effective` 为内部 resolve 决策字段，HTTP 路由元数据不暴露；旧 profile 注入路径回退到共享 mask helper。`/api/user/pricing` 仍沿用精确 `get_detail` capabilities，不在本次目录/消除能力修复范围内。
+- 登出清理范围新增 6 个 per-uid 本地 key：显式登出后这些本地数据（文件夹/收藏/偏好/Canvas 文档与未解决 409 冲突恢复稿）不保留；服务端已保存的 Canvas/画布库数据会在重新登录后从服务端加载。需要跨登出保留的本地草稿应显式导出。
+- 新增账号写路径不变量：任何会修改 `_accounts` 的新代码必须先获取 `_write_gate` 再获取 `_lock`（`_mutate_accounts_storage(release_lock=True)` 会断言 gate 归属）；读者路径不取 gate。`account_lock_slow` 与新 `account_write_gate_slow` 需在上线后一并观察。
+
 ## [2.8.58] 2027-01-02 01:45 — Canvas 生成偏好/前后对比/蒙版锁区 + Klong 提示词分类 + 全站拖入图片 + GenBox 扩图跟手
 
 - **Canvas 生成偏好（GN-11）**：新增按 uid 的 `qm_canvas_generation_prefs_v1@uid`（creativeStorage，坏 JSON/坏字段容错）；`CanvasGenerationPreferences = {useLast,last:{model,size,count,quality}}`。`openGenerator` 非 retry 且新节点无 metadata.model/size/count/quality 时，若开启「新节点沿用上次成功生成参数」则用 last：模型不存在→items[0]、尺寸不在 capabilities→size_options[0]、count clamp 1..4/max_n、quality 白名单；已有 metadata 永不覆盖，retry 永远走原逻辑。`generateForNode` 成功（generate/editByUrl/mask）后写实际请求快照到 last（失败/取消不写；请求前快照 uid 防切账号写错桶；写前重读保留期间 toggle/clear）。顶栏「偏好」→ `CanvasGenerationPrefsDialog`（AppDialog，开关/摘要/清除已记住参数，即时保存，无模型/计费）；`generationPreferences.test` 31 + `generationPrefsSfc` 合同。

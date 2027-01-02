@@ -7,9 +7,9 @@ automatic kind and the API request example shown in the user model plaza.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Iterable
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from services import user_portal_service as portal
 from services.model_detail_service import model_detail
@@ -34,6 +34,10 @@ CAPABILITY_FIELDS = (
     "output_formats",
 )
 
+# Candidate names are queried in bounded IN lists so large model catalogues
+# never exceed a backend's bind-parameter limit.
+_CAPABILITY_LOOKUP_CHUNK = 500
+
 
 class ModelProfileError(ValueError):
     pass
@@ -53,6 +57,32 @@ def default_model_capabilities() -> dict[str, Any]:
         "supports_stream": False,
         "output_formats": ["png"],
     }
+
+
+def capability_candidates(model: object) -> tuple[str, ...]:
+    """Model names whose capability override rows apply to *model*.
+
+    Mirrors the image-routing aliases used by the mask gates: the requested
+    spelling, the plan-prefixed codex base model (``plus-codex-gpt-image-2`` ->
+    ``codex-gpt-image-2``) and ``auto`` -> ``gpt-image-2``.  Callers match the
+    candidates against override rows case-insensitively; the first candidate
+    with rows supplies the non-mask fields and any explicit
+    ``supports_mask=False`` on any candidate wins.
+    """
+    from utils.helper import split_image_model
+
+    raw = str(model or "").strip()
+    if not raw:
+        return ()
+    candidates: list[str] = [raw]
+    seen = {raw.casefold()}
+    _, base_model = split_image_model(raw)
+    if base_model and base_model.casefold() not in seen:
+        candidates.append(base_model)
+        seen.add(base_model.casefold())
+    if raw.casefold() == "auto" and "gpt-image-2" not in seen:
+        candidates.append("gpt-image-2")
+    return tuple(candidates)
 
 
 def _capability_int(value: object, *, label: str, low: int, high: int) -> int:
@@ -358,36 +388,98 @@ class ModelProfileService:
             detail["request_parameters"] = _default_request_parameters(detail)
         return detail
 
+    @classmethod
+    def effective_capabilities_from_rows(
+        cls,
+        model: object,
+        rows_by_folded: dict[str, list[ModelCapabilitiesModel]],
+    ) -> dict[str, Any]:
+        """Resolve effective capabilities for *model* from preloaded rows.
+
+        Alias candidates come from :func:`capability_candidates`.  The most
+        specific candidate with override rows supplies the non-mask fields;
+        an explicit ``supports_mask=False`` on any candidate (or on any
+        case-variant duplicate row) wins, so a plan-prefixed alias, ``auto`` or
+        a differently-cased spelling can never present mask support that the
+        mask gates would reject.  Missing metadata keeps the permissive default.
+        """
+        chosen: dict[str, Any] | None = None
+        explicit_false = False
+        for candidate in capability_candidates(model):
+            matches = rows_by_folded.get(candidate.casefold()) or []
+            if not matches:
+                continue
+            if chosen is None:
+                chosen = cls._capabilities_from_row(matches[0])
+            if any(not bool(row.supports_mask) for row in matches):
+                explicit_false = True
+        if chosen is None:
+            return default_model_capabilities()
+        if explicit_false:
+            chosen["supports_mask"] = False
+        return chosen
+
+    def get_capabilities_map(self, models: Iterable[object]) -> dict[str, dict[str, Any]]:
+        """Effective capabilities for each model name with targeted row reads.
+
+        Keys are the caller's stripped model names.  Only override rows whose
+        casefolded name matches one of the requested models' candidates (raw
+        spelling, plan-prefixed codex base model, ``auto`` -> gpt-image-2) are
+        fetched through ``lower(trim(model)) IN (...)`` instead of reading the
+        whole override table into Python.  Rows are read fresh on every call
+        (no cache), so an admin's capability change applies immediately.
+        """
+        keys = [str(model or "").strip() for model in models]
+        if not any(keys):
+            return {key: default_model_capabilities() for key in keys}
+        folded_candidates = sorted(
+            {
+                candidate.casefold()
+                for key in keys
+                for candidate in capability_candidates(key)
+            }
+        )
+        if not folded_candidates:
+            return {key: default_model_capabilities() for key in keys}
+        rows_by_folded: dict[str, list[ModelCapabilitiesModel]] = {}
+        with portal.user_portal_service.Session() as db:
+            for start in range(0, len(folded_candidates), _CAPABILITY_LOOKUP_CHUNK):
+                chunk = folded_candidates[start:start + _CAPABILITY_LOOKUP_CHUNK]
+                rows = db.execute(
+                    select(ModelCapabilitiesModel).where(
+                        func.lower(func.trim(ModelCapabilitiesModel.model)).in_(chunk)
+                    )
+                ).scalars().all()
+                for row in rows:
+                    folded = str(row.model or "").strip().casefold()
+                    if folded:
+                        rows_by_folded.setdefault(folded, []).append(row)
+        return {
+            key: self.effective_capabilities_from_rows(key, rows_by_folded)
+            for key in keys
+        }
+
     def get_capabilities_case_insensitive(self, model: object) -> dict[str, Any]:
-        """Resolve capability metadata for a model name case-insensitively.
+        """Resolve effective capability metadata for a model name.
 
         Image routes normalise model names case-insensitively before dispatch
         (``split_image_model`` / ``_image_model_slug``), so an override stored
         under the canonical spelling must also apply to a request that uses a
         different case.  The exact primary-key lookup in ``get_detail`` alone
         would miss that row and silently fall back to the permissive default.
+        The lookup also follows the canonical image-model aliases
+        (``auto`` -> gpt-image-2, plan-prefixed codex models -> their base
+        model) so the catalog and the mask gates share one candidate set.
 
-        Returns default capabilities when no row matches.  If several override
-        rows differ only by case, any explicit ``supports_mask=False`` wins so
-        a duplicate spelling can never make a masked edit allowed.
+        Returns default capabilities when no candidate has a row.  If several
+        matching rows differ only by case, any explicit ``supports_mask=False``
+        wins so a duplicate spelling can never make a masked edit allowed.
         """
         key = str(model or "").strip()
         if not key:
             return default_model_capabilities()
-        folded = key.casefold()
-        with portal.user_portal_service.Session() as db:
-            rows = db.execute(select(ModelCapabilitiesModel)).scalars().all()
-        matches = [
-            row
-            for row in rows
-            if str(row.model or "").strip().casefold() == folded
-        ]
-        if not matches:
-            return default_model_capabilities()
-        capabilities = self._capabilities_from_row(matches[0])
-        if any(not bool(row.supports_mask) for row in matches):
-            capabilities["supports_mask"] = False
-        return capabilities
+        resolved = self.get_capabilities_map([key]).get(key)
+        return resolved if isinstance(resolved, dict) else default_model_capabilities()
 
     def list_overrides(self) -> list[dict[str, Any]]:
         with portal.user_portal_service.Session() as db:

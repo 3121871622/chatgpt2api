@@ -50,6 +50,98 @@ export function genboxEraseSourceProblem(raw: string, origin: string): string {
   return genboxEraseSourceUrl(text, origin) ? '' : GENBOX_ERASE_SOURCE_MESSAGE
 }
 
+/** Fallback when the source read fails for a reason without a user-facing message. */
+export const GENBOX_ERASE_LOAD_FAILED_MESSAGE = 'AI 消除底图读取失败，请重试'
+
+/**
+ * Narrow fetch signature so node tests can inject a fake reader without a DOM.
+ * Production always calls the global fetch with same-origin credentials.
+ */
+export type GenBoxEraseFetch = (
+  input: string,
+  init: { credentials: 'same-origin' },
+) => Promise<Response>
+
+/**
+ * Read one same-origin image for the mask editor and turn it into a File.
+ *
+ * The URL gate runs first (external links are never fetched); the response
+ * must be ok, carry an `image/*` body and stay within the 50MB cap.  Only
+ * after every check passes is a File built, so callers can keep the current
+ * form state untouched until this resolves.
+ */
+export async function genboxEraseLoadSourceFile(
+  rawUrl: string,
+  origin: string,
+  fetchImpl?: GenBoxEraseFetch,
+): Promise<File> {
+  const url = genboxEraseSourceUrl(rawUrl, origin)
+  if (!url) throw new Error(GENBOX_ERASE_SOURCE_MESSAGE)
+  const read = fetchImpl || ((input: string, init: { credentials: 'same-origin' }) => fetch(input, init))
+  const response = await read(url, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`底图读取失败（${response.status}），请重新选择底图`)
+  const blob = await response.blob()
+  if (!blob.type.startsWith('image/')) throw new Error('底图内容不是图片，无法涂抹消除蒙版')
+  if (blob.size > GENBOX_ERASE_MAX_SOURCE_BYTES) throw new Error('底图不能超过 50MB')
+  const extension = blob.type === 'image/jpeg' ? 'jpg' : blob.type === 'image/webp' ? 'webp' : blob.type === 'image/gif' ? 'gif' : 'png'
+  return new File([blob], `genbox-erase-source.${extension}`, { type: blob.type || 'image/png' })
+}
+
+export interface GenBoxEraseVersionSourceHooks {
+  /** False once the attempt no longer matches the visible form (source / version switch). */
+  isCurrent: () => boolean
+  /** Extra guard checked right before switching, e.g. a paid call started meanwhile. */
+  canCommit?: () => boolean
+  /** Mirrors the read in the "读取底图…" busy state. */
+  setLoading: (loading: boolean) => void
+  /** Only called for a current attempt; the current source / prompt / annotations / undo stay as they were. */
+  setError: (message: string) => void
+  /** Switch the source and open the mask editor with the already-validated File. */
+  commit: (file: File) => void | Promise<void>
+}
+
+export type GenBoxEraseVersionSourceOutcome = 'switched' | 'failed' | 'stale' | 'skipped'
+
+function genboxEraseLoadErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  return message && /[\u3400-\u9fff]/.test(message) ? message : GENBOX_ERASE_LOAD_FAILED_MESSAGE
+}
+
+/**
+ * Version-panel「AI 消除」: read + validate the result image BEFORE touching
+ * the edit form.  `commit` (which resets prompt / annotations / undo and opens
+ * the editor) runs at most once and only after the bytes are in hand.  A 404,
+ * non-image, oversized or stale read only clears the loading flag; the current
+ * source and form state stay exactly as they were and only `setError` changes.
+ */
+export async function genboxEraseSwitchVersionSource(
+  url: string,
+  origin: string,
+  hooks: GenBoxEraseVersionSourceHooks,
+  fetchImpl?: GenBoxEraseFetch,
+): Promise<GenBoxEraseVersionSourceOutcome> {
+  if (!String(url ?? '').trim()) return 'skipped'
+  if (!genboxEraseSourceUrl(url, origin)) {
+    if (hooks.isCurrent()) hooks.setError(GENBOX_ERASE_SOURCE_MESSAGE)
+    return 'failed'
+  }
+  hooks.setLoading(true)
+  let file: File
+  try {
+    file = await genboxEraseLoadSourceFile(url, origin, fetchImpl)
+  } catch (err) {
+    hooks.setLoading(false)
+    if (!hooks.isCurrent()) return 'stale'
+    hooks.setError(genboxEraseLoadErrorMessage(err))
+    return 'failed'
+  }
+  hooks.setLoading(false)
+  if (!hooks.isCurrent()) return 'stale'
+  if (hooks.canCommit && !hooks.canCommit()) return 'skipped'
+  await hooks.commit(file)
+  return 'switched'
+}
+
 /** Only the submitted copy gets the repaint instruction; the editable prompt stays clean. */
 export function genboxErasePrompt(prompt: string): string {
   const text = String(prompt ?? '').trim()

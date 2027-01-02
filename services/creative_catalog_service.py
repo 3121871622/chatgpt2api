@@ -208,6 +208,26 @@ class CreativeCatalogService:
         group_code = _clean(group.get("code")) or "default"
         return (int(group_id) if group_id is not None else None), group_code
 
+    def _capabilities_map(self, models: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Effective capability metadata for *models* from targeted row reads.
+
+        The profile service resolves the same canonical alias candidates as the
+        mask gates (raw spelling, plan-prefixed codex base model,
+        ``auto`` -> gpt-image-2, case-insensitive, any explicit false wins).
+        Profile services injected by older callers that only implement
+        ``get_detail`` keep the previous exact-name capability view; resolve
+        reports that with ``capabilities_effective=False`` so gates do not
+        trust it.
+        """
+        keys = [_clean(model) for model in models]
+        if not any(keys):
+            return {}
+        resolver = getattr(self._profiles(), "get_capabilities_map", None)
+        if not callable(resolver):
+            return {}
+        resolved = resolver(keys) or {}
+        return resolved if isinstance(resolved, dict) else {}
+
     # -- public API -------------------------------------------------------
     def list_catalog(self, user_id: str, operation: object) -> dict[str, Any]:
         """Return callable models for *operation* in the user's current group."""
@@ -217,9 +237,18 @@ class CreativeCatalogService:
             raise HTTPException(status_code=401, detail={"error": "请先登录"})
 
         billing = self._billing()
+        profiles = self._profiles()
         group_id, group_code = self._group_context(uid)
         pricing_items = list(billing.pricing_for_user(uid) or [])
         channels = self._group_channels(self._channels().list_channels() or [], group_code)
+        # Targeted candidate lookup(s) resolve effective capabilities for every
+        # listed model (chunked for very large catalogues; including
+        # plan-prefixed/case aliases of a base model).
+        capabilities_by_model = self._capabilities_map(
+            _clean(item.get("model"))
+            for item in pricing_items
+            if item.get("enabled") is not False
+        )
 
         items: list[dict[str, Any]] = []
         for price_item in pricing_items:
@@ -231,7 +260,10 @@ class CreativeCatalogService:
             model_channels = [ch for ch in channels if self._channel_lists_model(ch, model)]
             if not model_channels:
                 continue
-            detail = self._profiles().get_detail(model) or {}
+            detail = profiles.get_detail(model) or {}
+            effective_capabilities = capabilities_by_model.get(model)
+            if isinstance(effective_capabilities, dict):
+                detail = {**detail, "capabilities": effective_capabilities}
             operations = self._callable_operations(
                 model=model, price_item=price_item, detail=detail, channels=model_channels
             )
@@ -241,6 +273,8 @@ class CreativeCatalogService:
             item = dict(price_item)
             for key, value in detail.items():
                 item.setdefault(key, value)
+            if isinstance(effective_capabilities, dict):
+                item["capabilities"] = effective_capabilities
             item["operations"] = list(operations)
             item["callable"] = True
             item["unavailable_reason"] = None
@@ -309,7 +343,10 @@ class CreativeCatalogService:
                 409, "model_not_available", "该模型暂无可用渠道，请稍后再试", model=model, operation=operation
             )
 
-        detail = self._profiles().get_detail(model) or {}
+        profiles = self._profiles()
+        detail = profiles.get_detail(model) or {}
+        effective_capabilities = self._capabilities_map([model]).get(model)
+        capabilities_effective = isinstance(effective_capabilities, dict)
         operations = self._callable_operations(
             model=model, price_item=price_item, detail=detail, channels=model_channels
         )
@@ -353,8 +390,20 @@ class CreativeCatalogService:
             # Model-level input capabilities are non-secret metadata already
             # exposed by list_catalog.  The invoke response carries the same
             # view so callers can enforce optional-input guards (e.g. masks)
-            # at the point where a model has been resolved.
-            "capabilities": detail.get("capabilities") or {},
+            # at the point where a model has been resolved.  It is the
+            # effective view (base/auto/case aliases resolved) so a gate that
+            # trusts the resolved decision blocks the same models as the
+            # dedicated mask helper.  ``capabilities_effective`` tells callers
+            # whether that effective resolution actually ran: an injected
+            # legacy profile service without ``get_capabilities_map`` falls
+            # back to the exact-name detail view, so gates must keep using
+            # their own candidate-resolving helper instead of trusting it.
+            "capabilities": (
+                effective_capabilities
+                if capabilities_effective
+                else (detail.get("capabilities") or {})
+            ),
+            "capabilities_effective": capabilities_effective,
         }
 
     @staticmethod

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.datastructures import UploadFile
 
 from api.image_inputs import parse_image_edit_request, read_image_sources
+from api.image_tasks import _model_supports_mask
 from api.support import require_admin, resolve_image_base_url
 from services.application_database import DEFAULT_DATA_DIR
 from services.content_filter import check_request
@@ -914,25 +915,35 @@ def create_router() -> APIRouter:
         # neither be billed nor sent.  Missing capability metadata keeps the
         # historical permissive default and never blocks mask-free edits.
         decision_capabilities = decision.get("capabilities")
-        # Mirror the API-key edit routes: an explicit false on the model
-        # profile's canonical name (or plan-prefixed codex base alias) blocks
-        # the mask, even when the alias has no profile row of its own.
-        from api.image_tasks import _model_supports_mask
-        if (
-            mask_sources
-            and (
-                (isinstance(decision_capabilities, dict)
-                    and decision_capabilities.get("supports_mask") is False)
-                or not _model_supports_mask(model)
+        # The resolved decision already carries the model's effective
+        # capabilities (case-insensitive, plan-prefixed codex base aliases and
+        # auto -> gpt-image-2 resolved; any explicit false wins), resolved with
+        # a single candidate lookup inside the catalog.  Trust that boolean only
+        # when the catalog reports the effective resolution ran; an injected
+        # legacy profile service without a candidate resolver falls back to the
+        # exact-name capabilities (an alias then still looks permissive), so in
+        # that case, or when no capability metadata was returned, the shared
+        # gate helper must perform the alias-aware check itself.
+        capabilities_effective = decision.get("capabilities_effective") is True
+        resolved_mask = (
+            decision_capabilities.get("supports_mask")
+            if isinstance(decision_capabilities, dict)
+            else None
+        )
+        if mask_sources:
+            mask_supported = (
+                resolved_mask
+                if capabilities_effective and isinstance(resolved_mask, bool)
+                else _model_supports_mask(model)
             )
-        ):
-            raise HTTPException(
-                status_code=400,
-                detail={
-                    "error": "当前模型不支持蒙版局部重绘，请更换模型",
-                    "code": "mask_not_supported",
-                },
-            )
+            if not mask_supported:
+                raise HTTPException(
+                    status_code=400,
+                    detail={
+                        "error": "当前模型不支持蒙版局部重绘，请更换模型",
+                        "code": "mask_not_supported",
+                    },
+                )
         payload["model"] = model
         payload["response_format"] = "url"
         payload["stream"] = False

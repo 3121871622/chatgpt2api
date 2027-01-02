@@ -11,17 +11,31 @@
 export const GENBOX_COMPARE_RUNS_KEY = 'qm_genbox_compare_runs_v1'
 export const GENBOX_EDIT_VERSIONS_KEY = 'qm_genbox_edit_versions_v1'
 export const GENBOX_EDIT_ACTIVE_KEY = 'qm_genbox_edit_versions_active_v1'
+/** Klong history-session folders; owned here so the purge registry covers every creative base key. */
+export const KLONG_SESSION_FOLDERS_KEY = 'qm_klong_session_folders_v1'
 
+/**
+ * Every per-user creative base key. `readCreativeItem` / `writeCreativeItem`
+ * append `@<uid>`; this registry drives both the one-time legacy shared-key
+ * purge and the per-user logout purge. Add every new `qm_*_vN` creative key
+ * here — `creativeStorage.test.mjs` scans the source and fails on a missing one.
+ */
 export const LEGACY_CREATIVE_STORAGE_KEYS = [
   'qm_genbox_library_v1',
   'qm_klong_agent_chat_v1',
   'qm_klong_sessions_v1',
+  KLONG_SESSION_FOLDERS_KEY,
+  'qm_klong_prompts_favorites_v1',
+  'qm_workshop_favorites_v1',
   'qm_workshop_canvas_rounds_v1',
   'qm_workshop_canvas_chat_v1',
   'qm_workshop_canvas_bg_v1',
   'qm_workshop_canvas_notes_v1',
   'qm_workshop_canvas_projects_v1',
   'qm_workshop_canvas_active_project_v1',
+  'qm_canvas_documents_v1',
+  'qm_canvas_documents_conflict_v1',
+  'qm_canvas_generation_prefs_v1',
   GENBOX_COMPARE_RUNS_KEY,
   GENBOX_EDIT_VERSIONS_KEY,
   GENBOX_EDIT_ACTIVE_KEY,

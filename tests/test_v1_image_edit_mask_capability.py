@@ -284,3 +284,31 @@ def test_v1_edit_mask_gate_applies_to_auto_and_all_key_roles(env, role, model):
     assert blocked.status_code == 400, blocked.text
     assert blocked.json()["detail"]["code"] == "mask_not_supported"
     assert env.events["run"] == 0
+
+
+def test_v1_edit_alias_mask_lookup_runs_once_per_request(env):
+    # QA257 P2-4: raw + plan-prefixed base candidates resolve in one lookup
+    # instead of one get_capabilities_case_insensitive call per candidate.
+    model_profile_service.save_profile(
+        "codex-gpt-image-2", {"capabilities": {"supports_mask": False}}
+    )
+    calls: list[str] = []
+    real_single = model_profile_service.get_capabilities_case_insensitive
+
+    def spy_single(model):
+        calls.append(str(model))
+        return real_single(model)
+
+    env.monkeypatch.setattr(
+        model_profile_service, "get_capabilities_case_insensitive", spy_single
+    )
+    response = _post_edit(env, model="PLUS-CODEX-GPT-IMAGE-2", with_mask=True)
+
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"]["code"] == "mask_not_supported"
+    assert calls == ["PLUS-CODEX-GPT-IMAGE-2"]
+    assert env.events["logged_call"] == 0
+    assert env.events["filter"] == 0
+    assert env.events["read"] == 0
+    assert env.events["quota"] == 0
+    assert env.events["run"] == 0

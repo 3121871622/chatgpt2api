@@ -40,9 +40,13 @@ console.log(`PASS KlongView.vue SFC compile (script + template + ${descriptor.st
 const view = source
 const module = await readFile(modulePath, 'utf8')
 const composable = await readFile(composablePath, 'utf8')
+const storageModule = await readFile(path.resolve(here, '../../creativeStorage.ts'), 'utf8')
 
 // ------------------------------------------------- pure module stays pure/scoped
-assert.ok(module.includes("KLONG_SESSION_FOLDERS_KEY = 'qm_klong_session_folders_v1'"), 'folders use the Klong-session-folder storage key')
+assert.ok(module.includes("import { KLONG_SESSION_FOLDERS_KEY, readCreativeItem, writeCreativeItem } from '../../creativeStorage'"), 'folders take the Klong-session-folder storage key from creativeStorage')
+assert.ok(module.includes('export { KLONG_SESSION_FOLDERS_KEY }'), 'the folder module keeps exporting the key constant')
+assert.ok(storageModule.includes("export const KLONG_SESSION_FOLDERS_KEY = 'qm_klong_session_folders_v1'"), 'creativeStorage owns the Klong-session-folder key literal')
+assert.ok(storageModule.includes('  KLONG_SESSION_FOLDERS_KEY,'), 'the folder key is registered for the logout purge')
 assert.ok(module.includes('readCreativeItem') && module.includes('writeCreativeItem'), 'folders reuse the owner-scoped creativeStorage helpers')
 assert.ok(module.includes('KLONG_SESSION_FOLDERS_LIMIT = 50'), 'folder list cap is 50')
 assert.ok(module.includes('KLONG_SESSION_FOLDER_NAME_MAX = 40'), 'folder name cap is documented')
